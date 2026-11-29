@@ -42,6 +42,9 @@ bool guest_io_note_read(int fd, std::size_t size, bool positioned);
 // A successful dup/dup2/dup3/fcntl(F_DUPFD): clears any previous state on new_fd (for dup2/dup3),
 // flushes tracked kernel position on old_fd and copies the log/APK flags.
 void guest_io_note_dup(int old_fd, int new_fd);
+// Prepares `fd` to be overwritten by dup2/dup3: flushes any dirty cached cursor back to the kernel
+// before deactivating the cache slot, so a failed dup2/dup3 leaves the kernel file offset intact.
+void guest_io_prepare_dup_target(int fd);
 // Total bytes read from plugin APK fds so far (for the hang watchdog's heartbeat).
 std::uint64_t guest_io_apk_bytes();
 

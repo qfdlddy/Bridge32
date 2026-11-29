@@ -51,9 +51,11 @@ done
 
 for src in "$ROOT"/guest/tests/*_dynamic.c; do
     name=$(basename "$src" .c)
-    libs=-llog
-    [ "$name" = zlib_dynamic ] && libs="$libs -lz"
-    "$CC" -O2 -Wall -o "$OUT/$name" "$src" $libs
+    if [ "$name" = zlib_dynamic ]; then
+        "$CC" -O2 -Wall -o "$OUT/$name" "$src" -llog -lz
+    else
+        "$CC" -O2 -Wall -o "$OUT/$name" "$src" -llog
+    fi
 done
 
 "$CC" -O2 -Wall -I"$ROOT/core/include" -o "$OUT/zbhost" \
@@ -99,14 +101,18 @@ done
 for asm in "$ROOT"/guest/stubs/gen/*.S; do
     lib=$(basename "$asm" .S)
     # A library's hand-written companion (guest/stubs/<lib>.S / .c) joins the same .so.
-    companion=""
-    extra_flags=""
-    if [ -f "$ROOT/guest/stubs/$lib.S" ]; then companion="$ROOT/guest/stubs/$lib.S"; fi
+    set -- -shared -nostdlib
     if [ -f "$ROOT/guest/stubs/${lib}_cache.c" ]; then
-        companion="$companion $ROOT/guest/stubs/${lib}_cache.c"
-        extra_flags="-fPIC -O2 -ffreestanding -fno-builtin -I$ROOT/core/include"
+        set -- "$@" -fPIC -O2 -ffreestanding -fno-builtin "-I$ROOT/core/include"
     fi
-    "$CC" -shared -nostdlib $extra_flags -Wl,-soname,"$lib.so" -o "$OUT/lib/$lib.so" "$asm" $companion
+    set -- "$@" "-Wl,-soname,$lib.so" -o "$OUT/lib/$lib.so" "$asm"
+    if [ -f "$ROOT/guest/stubs/$lib.S" ]; then
+        set -- "$@" "$ROOT/guest/stubs/$lib.S"
+    fi
+    if [ -f "$ROOT/guest/stubs/${lib}_cache.c" ]; then
+        set -- "$@" "$ROOT/guest/stubs/${lib}_cache.c"
+    fi
+    "$CC" "$@"
 done
 
 # End-to-end callback ALooper probe. -L precedes the NDK sysroot so -landroid resolves to the
@@ -115,7 +121,8 @@ done
     -o "$OUT/lib/libzblooperprobe.so" "$ROOT/guest/testlib/zblooperprobe.c" \
     -L"$OUT/lib" -landroid
 
-"$CC" -shared -O2 -Wall -Wl,-soname,libzbcompat.so -o "$OUT/lib/libzbcompat.so" "$ROOT/guest/compat/zbcompat.c"
+"$CC" -shared -fPIC -O2 -fno-builtin -Wall -Wextra -I"$ROOT/core/include" -Wl,-soname,libzbcompat.so \
+    -o "$OUT/lib/libzbcompat.so" "$ROOT/guest/compat/zbcompat.c" -ldl
 
 # EGL/window probe for egl_chain_test (Phase 7a Task 9). Built as a shared library so
 # LibraryRuntime can dlopen it and call its "main" symbol directly, the same way the
@@ -131,8 +138,9 @@ done
 # visible as `JNI_ERR returned from JNI_OnLoad` in a game. The check reads the built libraries with
 # llvm-nm from the same NDK, so put that toolchain on PATH for it rather than relying on the
 # caller's environment.
-if command -v python >/dev/null 2>&1; then
-    PATH="$TOOLCHAIN/bin:$PATH" python "$ROOT/tools/check_platform_exports.py" --libs "$OUT/lib"
+PYTHON=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+if [ -n "$PYTHON" ]; then
+    PATH="$TOOLCHAIN/bin:$PATH" "$PYTHON" "$ROOT/tools/check_platform_exports.py" --libs "$OUT/lib"
 fi
 
 echo "guest build ok"

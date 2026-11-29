@@ -24,14 +24,14 @@ constexpr std::int32_t kFlagImmutable = 0x04000000;
 // PluginContext keeps the launcher's identity - and whose class is the plugin's receiver. No such
 // receiver exists in this APK, so the alarm's broadcast used to be dropped. The relay runs the
 // named plugin receiver instead.
-constexpr const char* kRelayPackage = "com.zettabridge.launcher";
+constexpr const char* kDefaultRelayPackage = "com.bridge32.launcher";
 constexpr const char* kRelayReceiver = "com.zettabridge.launcher.PluginRelayReceiver";
 constexpr const char* kRelayClassExtra = "zb.relay.class";
 
 // Notifications need a channel from API 26 on; a guest that predates channels never sets one and
 // its notification is dropped. One bridge channel serves every translated guest.
 constexpr const char* kChannelId = "zb.plugin";
-constexpr const char* kChannelName = "ZettaBridge";
+constexpr const char* kChannelName = "Bridge32";
 constexpr std::int32_t kImportanceDefault = 3;
 
 // Local references created by a hook. They belong to the guest call's JNI frame, which lives far
@@ -79,8 +79,8 @@ std::string hex_flags(std::int32_t value) {
 // Reads a java.lang.String through the string functions of the backend.
 bool read_java_string(JniBackend& backend, JniBackend::Env env, JniBackend::Ref str, std::string& out) {
     if (str == 0) return false;
-    const std::int32_t length = backend.get_string_utf_length(env, str);
-    if (length < 0) return false;
+    const std::int32_t length = backend.get_string_length(env, str);
+    if (length < 0 || backend.exception_check(env)) return false;
     if (!backend.get_string_utf_region(env, str, 0, length, out)) return false;
     return !backend.exception_check(env);
 }
@@ -145,7 +145,10 @@ void HostJni::Impl::fix_pending_intent_flags(JniBackend::Env, const MethodRecord
 
 JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBackend::Ref intent) {
     if (intent == 0) return intent;
-    backend.ensure_local_capacity(env, 24);
+    if (backend.ensure_local_capacity(env, 24) != 0) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
     LocalRefs locals(backend, env);
 
     JniBackend::Ref intent_cls = 0;
@@ -161,13 +164,13 @@ JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBa
     }
     const JniBackend::Ref component =
         locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', intent, 0, get_component, nullptr).l);
-    if (component == 0) {
-        backend.exception_clear(env);
+    if (component == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return intent;
     }
     const JniBackend::Ref component_cls = locals.keep(backend.get_object_class(env, component));
-    if (component_cls == 0) {
-        backend.exception_clear(env);
+    if (component_cls == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return intent;
     }
     if (!method_of(backend, env, component_cls, "getClassName", "()Ljava/lang/String;", false, get_class_name) ||
@@ -176,8 +179,16 @@ JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBa
     }
     const JniBackend::Ref class_name =
         locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', component, 0, get_class_name, nullptr).l);
+    if (class_name == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
     const JniBackend::Ref package_name =
         locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', component, 0, get_package, nullptr).l);
+    if (package_name == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
     std::string target_class;
     std::string target_package;
     if (!read_java_string(backend, env, class_name, target_class) ||
@@ -185,9 +196,32 @@ JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBa
         if (backend.exception_check(env)) backend.exception_clear(env);
         return intent;
     }
+    // Resolve the running host package dynamically (works for com.bridge32.launcher as well as
+    // standalone exported APKs with arbitrary package names).
+    std::string host_package = kDefaultRelayPackage;
+    {
+        JniBackend::Ref at_cls = 0;
+        JniBackend::Id cur_pkg_id = 0;
+        if (find_class(backend, env, "android/app/ActivityThread", at_cls)) {
+            locals.keep(at_cls);
+            if (method_of(backend, env, at_cls, "currentPackageName", "()Ljava/lang/String;", true,
+                          cur_pkg_id)) {
+                const JniBackend::Ref cur_pkg = locals.keep(
+                    backend.call_method(env, JniCallKind::Static, 'L', 0, at_cls, cur_pkg_id, nullptr).l);
+                if (cur_pkg != 0 && !backend.exception_check(env)) {
+                    std::string resolved;
+                    if (read_java_string(backend, env, cur_pkg, resolved) && !resolved.empty()) {
+                        host_package = std::move(resolved);
+                    }
+                } else if (backend.exception_check(env)) {
+                    backend.exception_clear(env);
+                }
+            }
+        }
+    }
     // Only a component of this package is rewritten: it can only name plugin classes, and a
     // broadcast to any other package may be a working one this hook must not touch.
-    if (target_package != kRelayPackage || target_class.empty()) return intent;
+    if (target_package != host_package || target_class.empty()) return intent;
 
     JniBackend::Id copy_ctor = 0;
     JniBackend::Id put_extra = 0;
@@ -204,27 +238,42 @@ JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBa
     argument.l = intent;
     const JniBackend::Ref relay =
         locals.keep(backend.call_method(env, JniCallKind::NewObject, 'L', 0, intent_cls, copy_ctor, &argument).l);
-    if (relay == 0) {
-        backend.exception_clear(env);
+    if (relay == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return intent;
     }
     const JniBackend::Ref key = locals.keep(backend.new_string_utf(env, kRelayClassExtra));
+    if (key == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
     const JniBackend::Ref target = locals.keep(backend.new_string_utf(env, target_class.c_str()));
-    const JniBackend::Ref relay_package = locals.keep(backend.new_string_utf(env, kRelayPackage));
+    if (target == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
+    const JniBackend::Ref relay_package = locals.keep(backend.new_string_utf(env, host_package.c_str()));
+    if (relay_package == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return intent;
+    }
     const JniBackend::Ref relay_receiver = locals.keep(backend.new_string_utf(env, kRelayReceiver));
-    if (key == 0 || target == 0 || relay_package == 0 || relay_receiver == 0) {
-        backend.exception_clear(env);
+    if (relay_receiver == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return intent;
     }
     JValue arguments[2]{};
     arguments[0].l = key;
     arguments[1].l = target;
-    // Both setters return the intent itself; the reference is already owned by `relay`, so the
-    // result is dropped rather than tracked twice.
-    backend.call_method(env, JniCallKind::Virtual, 'L', relay, 0, put_extra, arguments);
+    // Each fluent setter allocates a fresh JNI local reference to `relay` that must be released.
+    locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', relay, 0, put_extra, arguments).l);
+    if (backend.exception_check(env)) {
+        backend.exception_clear(env);
+        return intent;
+    }
     arguments[0].l = relay_package;
     arguments[1].l = relay_receiver;
-    backend.call_method(env, JniCallKind::Virtual, 'L', relay, 0, set_class_name, arguments);
+    locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', relay, 0, set_class_name, arguments).l);
     if (backend.exception_check(env)) {
         backend.exception_clear(env);
         return intent;
@@ -239,7 +288,10 @@ JniBackend::Ref HostJni::Impl::relay_broadcast_intent(JniBackend::Env env, JniBa
 void HostJni::Impl::prepare_notification(JniBackend::Env env, JniBackend::Ref builder) {
     if (builder == 0) return;
     if (!receiver_is(backend, env, builder, "android/app/Notification$Builder")) return;
-    backend.ensure_local_capacity(env, 8);
+    if (backend.ensure_local_capacity(env, 8) != 0) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return;
+    }
     LocalRefs locals(backend, env);
     JniBackend::Ref builder_cls = 0;
     if (!find_class(backend, env, "android/app/Notification$Builder", builder_cls)) return;
@@ -264,7 +316,7 @@ void HostJni::Impl::prepare_notification(JniBackend::Env env, JniBackend::Ref bu
     }
     JValue argument{};
     argument.l = channel;
-    backend.call_method(env, JniCallKind::Virtual, 'L', builder, 0, set_channel, &argument);
+    locals.keep(backend.call_method(env, JniCallKind::Virtual, 'L', builder, 0, set_channel, &argument).l);
     if (backend.exception_check(env)) {
         backend.exception_clear(env);
         return;
@@ -277,18 +329,29 @@ void HostJni::Impl::prepare_notification(JniBackend::Env env, JniBackend::Ref bu
 void HostJni::Impl::ensure_notification_channel(JniBackend::Env env, JniBackend::Ref manager) {
     if (manager == 0) return;
     if (!receiver_is(backend, env, manager, "android/app/NotificationManager")) return;
-    static std::atomic<bool> attempted{false};
-    if (attempted.exchange(true)) return;
-    backend.ensure_local_capacity(env, 16);
+    static std::atomic<bool> initialized{false};
+    if (initialized.load(std::memory_order_acquire)) return;
+    static std::mutex channel_mutex;
+    std::lock_guard<std::mutex> lock(channel_mutex);
+    if (initialized.load(std::memory_order_relaxed)) return;
+    if (backend.ensure_local_capacity(env, 16) != 0) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return;
+    }
     LocalRefs locals(backend, env);
     JniBackend::Ref channel_cls = 0;
-    JniBackend::Ref manager_cls = 0;
-    if (!find_class(backend, env, "android/app/NotificationChannel", channel_cls) ||
-        !find_class(backend, env, "android/app/NotificationManager", manager_cls)) {
+    if (!find_class(backend, env, "android/app/NotificationChannel", channel_cls)) {
         runtime_report().note_jni_detail("notification-channel", "unavailable", true);
+        initialized.store(true, std::memory_order_release);
         return;
     }
     locals.keep(channel_cls);
+    JniBackend::Ref manager_cls = 0;
+    if (!find_class(backend, env, "android/app/NotificationManager", manager_cls)) {
+        runtime_report().note_jni_detail("notification-channel", "unavailable", true);
+        initialized.store(true, std::memory_order_release);
+        return;
+    }
     locals.keep(manager_cls);
     JniBackend::Id constructor = 0;
     JniBackend::Id create = 0;
@@ -297,12 +360,17 @@ void HostJni::Impl::ensure_notification_channel(JniBackend::Env env, JniBackend:
         !method_of(backend, env, manager_cls, "createNotificationChannel",
                    "(Landroid/app/NotificationChannel;)V", false, create)) {
         runtime_report().note_jni_detail("notification-channel", "unavailable", true);
+        initialized.store(true, std::memory_order_release);
         return;
     }
     const JniBackend::Ref id = locals.keep(backend.new_string_utf(env, kChannelId));
+    if (id == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return;
+    }
     const JniBackend::Ref name = locals.keep(backend.new_string_utf(env, kChannelName));
-    if (id == 0 || name == 0) {
-        backend.exception_clear(env);
+    if (name == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return;
     }
     JValue arguments[3]{};
@@ -311,8 +379,8 @@ void HostJni::Impl::ensure_notification_channel(JniBackend::Env env, JniBackend:
     arguments[2].i = kImportanceDefault;
     const JniBackend::Ref channel =
         locals.keep(backend.call_method(env, JniCallKind::NewObject, 'L', 0, channel_cls, constructor, arguments).l);
-    if (channel == 0) {
-        backend.exception_clear(env);
+    if (channel == 0 || backend.exception_check(env)) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
         return;
     }
     JValue argument{};
@@ -323,6 +391,7 @@ void HostJni::Impl::ensure_notification_channel(JniBackend::Env env, JniBackend:
         runtime_report().note_jni_detail("notification-channel", "create failed", true);
         return;
     }
+    initialized.store(true, std::memory_order_release);
     log("JNI NotificationManager.notify(): created channel %s", kChannelId);
     runtime_report().note_jni_detail("notification-channel", "created " + std::string(kChannelId), true);
 }
@@ -330,7 +399,10 @@ void HostJni::Impl::ensure_notification_channel(JniBackend::Env env, JniBackend:
 bool HostJni::Impl::post_legacy_notification(JniBackend::Env env, JniBackend::Ref activity,
                                             const JValue* values) {
     if (activity == 0) return false;
-    backend.ensure_local_capacity(env, 8);
+    if (backend.ensure_local_capacity(env, 8) != 0) {
+        if (backend.exception_check(env)) backend.exception_clear(env);
+        return false;
+    }
     LocalRefs locals(backend, env);
     // Only a real Activity owns a context a notification can be posted from. Any other receiver
     // keeps its own method.

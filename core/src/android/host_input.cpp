@@ -37,10 +37,12 @@ std::size_t HostInput::remove_queue(std::uint32_t handle) {
         for (const auto& [event, owner] : live_events_) {
             if (owner == handle) orphans.push_back(event);
         }
-        for (std::uint32_t event : orphans) live_events_.erase(event);
+        for (std::uint32_t event : orphans) {
+            live_events_.erase(event);
+            events_.remove(event);
+        }
         outstanding = orphans.size();
     }
-    for (std::uint32_t event : orphans) events_.remove(event);
     if (outstanding != 0) {
         log("input queue destroyed with %zu events the guest never finished", outstanding);
         runtime_report().note_jni_detail("input-events-dropped", std::to_string(outstanding), true);
@@ -164,7 +166,7 @@ bool HostInput::handle_host_call(std::uint32_t index, GuestThread& thread) {
     case ZB_INPUT_HC_AInputQueue_getEvent: {
         const std::uint32_t bad = regs[0];
         void* queue = live_queue(bad);
-        if (queue == nullptr) { regs[0] = 0; return reject("AInputQueue_getEvent", bad); }
+        if (queue == nullptr) { regs[0] = static_cast<std::uint32_t>(-1); return reject("AInputQueue_getEvent", bad); }
         // The guest gets the event as a handle written through its own pointer, which must be
         // writable before the backend is asked for an event we would then have to drop.
         std::uint8_t* out = runtime_.memory().host_ptr(regs[1], 4, kPageRead | kPageWrite);
@@ -177,10 +179,15 @@ bool HostInput::handle_host_call(std::uint32_t index, GuestThread& thread) {
         std::uint32_t handle = 0;
         if (event != nullptr) {
             handle = events_.add(from_pointer(event));
+        }
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            live_events_[handle] = bad;
-            ++events_gotten_;
-            // The guest just took an event, so this queue may announce itself again.
+            if (event != nullptr) {
+                live_events_[handle] = bad;
+                ++events_gotten_;
+            }
+            // Always clear `announced` when AInputQueue_getEvent is called (even if the queue is
+            // empty or drained) so subsequent events will re-announce and input can never stall.
             const auto attachment = attachments_.find(bad);
             if (attachment != attachments_.end()) {
                 for (auto& entry : attachment->second) entry.second.announced = false;
@@ -198,51 +205,81 @@ bool HostInput::handle_host_call(std::uint32_t index, GuestThread& thread) {
         return true;
     }
     case ZB_INPUT_HC_AInputQueue_preDispatchEvent: {
-        const std::uint32_t bad = regs[0];
-        void* queue = live_queue(bad);
-        const void* event = live_event(regs[1]);
-        if (queue == nullptr) { regs[0] = 0; return reject("AInputQueue_preDispatchEvent", bad); }
-        if (event == nullptr) { regs[0] = 0; return reject("AInputQueue_preDispatchEvent event", regs[1]); }
+        const std::uint32_t queue_handle = regs[0];
+        const std::uint32_t event_handle = regs[1];
+        void* queue = live_queue(queue_handle);
+        if (queue == nullptr) { regs[0] = 0; return reject("AInputQueue_preDispatchEvent", queue_handle); }
+        const void* event = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = live_events_.find(event_handle);
+            if (it != live_events_.end() && it->second == queue_handle) {
+                const std::optional<std::uint64_t> value = events_.get(event_handle);
+                if (value && *value != 0) event = as_pointer(*value);
+            }
+        }
+        if (event == nullptr) { regs[0] = 0; return reject("AInputQueue_preDispatchEvent event", event_handle); }
         const std::int32_t handled = backend_.queue_pre_dispatch(queue, const_cast<void*>(event));
         // A pre-dispatched event belongs to the framework now (the soft keyboard path): the guest
         // must not finish it, so its handle ends here.
         if (handled != 0) {
+            bool removed = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                live_events_.erase(regs[1]);
-                ++events_pre_dispatched_;
+                const auto it = live_events_.find(event_handle);
+                if (it != live_events_.end() && it->second == queue_handle) {
+                    live_events_.erase(it);
+                    events_.remove(event_handle);
+                    ++events_pre_dispatched_;
+                    removed = true;
+                }
             }
-            events_.remove(regs[1]);
-            report_queue_state();
+            if (removed) report_queue_state();
         }
         regs[0] = static_cast<std::uint32_t>(handled);
         return true;
     }
     case ZB_INPUT_HC_AInputQueue_finishEvent: {
-        void* queue = live_queue(regs[0]);
-        const void* event = live_event(regs[1]);
-        if (queue == nullptr) { regs[0] = 0; return reject("AInputQueue_finishEvent", regs[0]); }
-        if (event == nullptr) { regs[0] = 0; return reject("AInputQueue_finishEvent event", regs[1]); }
+        const std::uint32_t queue_handle = regs[0];
+        const std::uint32_t event_handle = regs[1];
+        const std::int32_t handled = static_cast<std::int32_t>(regs[2]);
+        void* queue = live_queue(queue_handle);
+        if (queue == nullptr) { regs[0] = 0; return reject("AInputQueue_finishEvent", queue_handle); }
+        void* event = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            live_events_.erase(regs[1]);
-            ++events_finished_;
+            const auto it = live_events_.find(event_handle);
+            if (it != live_events_.end() && it->second == queue_handle) {
+                live_events_.erase(it);
+                const std::optional<std::uint64_t> value = events_.remove(event_handle);
+                if (value && *value != 0) {
+                    event = as_pointer(*value);
+                    ++events_finished_;
+                }
+            }
         }
-        events_.remove(regs[1]);
-        backend_.queue_finish_event(queue, const_cast<void*>(event), static_cast<std::int32_t>(regs[2]));
+        if (event == nullptr) { regs[0] = 0; return reject("AInputQueue_finishEvent event", event_handle); }
+        backend_.queue_finish_event(queue, event, handled);
         report_queue_state();
         regs[0] = 0;
         return true;
     }
     case ZB_INPUT_HC_AInputEvent_release: {
-        const void* event = live_event(regs[0]);
-        if (event == nullptr) { regs[0] = 0; return reject("AInputEvent_release", regs[0]); }
+        const std::uint32_t event_handle = regs[0];
+        bool removed = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            live_events_.erase(regs[0]);
-            ++events_released_;
+            const auto it = live_events_.find(event_handle);
+            if (it != live_events_.end()) {
+                live_events_.erase(it);
+                const std::optional<std::uint64_t> value = events_.remove(event_handle);
+                if (value && *value != 0) {
+                    ++events_released_;
+                    removed = true;
+                }
+            }
         }
-        events_.remove(regs[0]);
+        if (!removed) { regs[0] = 0; return reject("AInputEvent_release", event_handle); }
         report_queue_state();
         regs[0] = 0;
         return true;
@@ -276,9 +313,9 @@ bool HostInput::handle_host_call(std::uint32_t index, GuestThread& thread) {
         // the guest recognizes its own source. Nothing of the host crosses here.
         backend_.queue_attach_looper(queue, static_cast<std::int32_t>(regs[2]),
                                      reinterpret_cast<void*>(static_cast<std::uintptr_t>(guest_data)), real_looper);
-        {
+        if (real_looper != 0) {
             std::lock_guard<std::mutex> lock(mutex_);
-            attachments_[queue_handle].try_emplace(
+            attachments_[queue_handle].insert_or_assign(
                 real_looper, Attachment{static_cast<std::int32_t>(regs[2]), guest_data});
         }
         char detail[192];

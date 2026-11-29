@@ -10,7 +10,7 @@
 namespace zb {
 
 std::optional<std::uint32_t> HostNativeActivity::copy_bytes(const void* data, std::size_t size) {
-    if (size == 0) return 0u;
+    if (data == nullptr || size == 0) return 0u;
     const std::optional<std::uint32_t> address = allocate_(size);
     if (!address) return std::nullopt;
     std::uint8_t* destination = runtime_.memory().host_ptr(*address, size, kPageRead | kPageWrite);
@@ -40,8 +40,12 @@ std::optional<std::uint32_t> HostNativeActivity::create(const Description& descr
     const std::optional<std::uint32_t> internal_path = copy_string(description.internal_data_path);
     const std::optional<std::uint32_t> external_path = copy_string(description.external_data_path);
     const std::optional<std::uint32_t> obb_path = copy_string(description.obb_path);
+    const bool has_saved_state =
+        saved_state != nullptr && saved_state_size != 0 && saved_state_size <= UINT32_MAX;
+    const std::uint32_t guest_saved_state_size =
+        has_saved_state ? static_cast<std::uint32_t>(saved_state_size) : 0u;
     const std::optional<std::uint32_t> state =
-        saved_state_size != 0 ? copy_bytes(saved_state, saved_state_size) : std::optional<std::uint32_t>(0u);
+        has_saved_state ? copy_bytes(saved_state, saved_state_size) : std::optional<std::uint32_t>(0u);
     const auto free_allocations = [&] {
         if (!deallocate_) return;
         if (state && *state != 0) deallocate_(*state);
@@ -82,11 +86,17 @@ std::optional<std::uint32_t> HostNativeActivity::create(const Description& descr
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        activities_[*activity] = Activity{*callbacks, *state, *internal_path, *external_path, *obb_path};
+        activities_[*activity] = Activity{*callbacks,
+                                          *state,
+                                          *internal_path,
+                                          *external_path,
+                                          *obb_path,
+                                          description.activity_handle,
+                                          description.asset_manager};
     }
 
     GuestCall call;
-    call.regs = {*activity, *state, static_cast<std::uint32_t>(saved_state_size), 0};
+    call.regs = {*activity, *state, guest_saved_state_size, 0};
     if (!call_(description.guest_on_create, call)) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -184,11 +194,15 @@ void* HostNativeActivity::save_instance_state(std::uint32_t guest_activity, std:
     std::memcpy(&size, size_memory, sizeof size);
     const std::uint32_t block = *returned;
     deallocate_(*size_word);
-    if (block == 0 || size == 0) return nullptr;
+    if (block == 0 || size == 0) {
+        if (block != 0) deallocate_(block);
+        return nullptr;
+    }
 
     const std::uint8_t* source = runtime_.memory().host_ptr(block, size, kPageRead);
     if (source == nullptr) {
         log("guest onSaveInstanceState returned %u bytes at an unreadable address 0x%08x", size, block);
+        deallocate_(block);
         return nullptr;
     }
     // The framework frees this with free(), so it must come from the host heap; the guest block
@@ -206,16 +220,21 @@ void* HostNativeActivity::save_instance_state(std::uint32_t guest_activity, std:
 
 void HostNativeActivity::destroy(std::uint32_t guest_activity) {
     Activity activity;
+    ResourceReleaser releaser;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto entry = activities_.find(guest_activity);
         if (entry == activities_.end()) return;
         activity = entry->second;
         activities_.erase(entry);
+        releaser = release_resources_;
     }
     for (std::uint32_t address : {activity.callbacks_table, activity.saved_state, activity.internal_path,
                                   activity.external_path, activity.obb_path, guest_activity}) {
         if (address != 0) deallocate_(address);
+    }
+    if (releaser) {
+        releaser(activity.activity_handle, activity.asset_manager);
     }
 }
 

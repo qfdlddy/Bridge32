@@ -144,8 +144,11 @@ case ZB_CONFIG_HC_AConfiguration_isBetterThan: {
     if (base == nullptr) { const std::uint32_t bad = regs[0]; regs[0] = regs[1] = 0; return reject("AConfiguration_isBetterThan", bad); }
     void* test = live_config(regs[1]);
     if (test == nullptr) { const std::uint32_t bad = regs[1]; regs[0] = regs[1] = 0; return reject("AConfiguration_isBetterThan", bad); }
-    void* requested = live_config(regs[2]);
-    if (requested == nullptr) { const std::uint32_t bad = regs[2]; regs[0] = regs[1] = 0; return reject("AConfiguration_isBetterThan", bad); }
+    void* requested = nullptr;
+    if (regs[2] != 0) {
+        requested = live_config(regs[2]);
+        if (requested == nullptr) { const std::uint32_t bad = regs[2]; regs[0] = regs[1] = 0; return reject("AConfiguration_isBetterThan", bad); }
+    }
     regs[0] = static_cast<std::uint32_t>(backend_.AConfiguration_isBetterThan(base, test, requested));
     return true;
 }

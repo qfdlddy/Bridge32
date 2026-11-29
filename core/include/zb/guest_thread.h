@@ -31,7 +31,8 @@ inline constexpr std::uint32_t kHostReturnAddress = 0xFFFF0F00;
 // leaves the interrupted syscall with EINTR. ZB_INTERRUPT_SIGNAL overrides the default.
 int host_interrupt_signal();
 
-// Translated-code cache of one JIT. Carrier JITs only run thread start-up and parking.
+// Per-thread translated-code cache sizes used when ZB_SHARED_CODE_CACHE=0 (private mode).
+// Under the default shared code cache, all threads share a single process-wide 128 MiB cache.
 inline constexpr std::size_t kDefaultCodeCacheSize = 128 * 1024 * 1024;
 inline constexpr std::size_t kWorkerCodeCacheSize = 64 * 1024 * 1024;
 inline constexpr std::size_t kCarrierCodeCacheSize = 2 * 1024 * 1024;
@@ -63,7 +64,8 @@ public:
     // committed (needed by guests whose SIGSEGV handlers resume, e.g. Mono). It disables
     // Dynarmic's GetSetElimination, which costs roughly 2x on integer-heavy code.
     GuestThread(GuestMemory& mem, Dynarmic::ExclusiveMonitor* monitor, std::size_t processor_id,
-                bool precise_faults = false, std::size_t code_cache_size = kDefaultCodeCacheSize);
+                bool precise_faults = false, std::size_t code_cache_size = kDefaultCodeCacheSize,
+                std::shared_ptr<Dynarmic::A32::SharedCodeCache> shared_code_cache = nullptr);
     ~GuestThread() override;
 
     std::array<std::uint32_t, 16>& regs();
@@ -72,8 +74,8 @@ public:
     void set_cpsr(std::uint32_t value);
     std::uint32_t fpscr() const;
     void set_fpscr(std::uint32_t value);
-    std::uint32_t tls() const { return tpidruro_; }
-    void set_tls(std::uint32_t value) { tpidruro_ = value; }
+    std::uint32_t tls() const;
+    void set_tls(std::uint32_t value);
     std::size_t processor_id() const { return processor_id_; }
 
     // Runs until a callback stops the JIT, or until post_signal() interrupts it (Interrupted).
@@ -86,6 +88,57 @@ public:
                                     const GuestStopHandler& handle_stop);
     // Drop translated code for [addr, addr + len). Safe to call from other host threads.
     void invalidate(std::uint32_t addr, std::uint64_t len);
+
+    // Live PC sampling for hang diagnostics. `request_pc_sample` is safe from any host thread: it
+    // asks the JIT to return from translated code at its next halt check, which is the only way to
+    // locate a thread that spins without ever reaching another syscall or host call (its cached
+    // registers then still describe the last call it made). The owning thread publishes the
+    // registers from run(); `read_pc_sample` reports the sample sequence number so a reader can
+    // tell a fresh sample from an older one.
+    void request_pc_sample();
+    bool read_pc_sample(std::uint32_t& pc, std::uint32_t& lr, std::uint32_t& sp,
+                        std::uint32_t& fp, std::uint32_t& cpsr, std::uint32_t& sequence) const;
+    // Lock-free diagnostic register snapshot published by the owning thread on every stop and
+    // live PC sample, allowing cross-thread samplers to read registers without racing with JIT.
+    struct DiagnosticRegs {
+        std::uint32_t pc = 0;
+        std::uint32_t lr = 0;
+        std::uint32_t sp = 0;
+        std::uint32_t fp = 0;
+        std::uint32_t cpsr = 0;
+        std::uint32_t arg[4] = {};
+    };
+    void publish_diagnostic_regs();
+    bool read_diagnostic_regs(DiagnosticRegs& out) const;
+    // True while this thread is inside Dynarmic's run loop, i.e. executing guest code rather than
+    // servicing a syscall/host call in C++. Diagnostics only.
+    bool is_executing_guest() const { return in_run_.load(std::memory_order_acquire); }
+
+    // Diagnostics only: which host-side phase this thread is in. A thread that stops making
+    // progress is either running translated code (kRun), sitting between stops in the dispatcher
+    // (kDispatch), or inside a host call (kHostCall). Nothing can read another thread's stack, so
+    // this is the only way the report can tell those apart; a thread that never re-enters kRun is
+    // stuck in our own C++ rather than in the guest program. `tag` carries the phase's subject
+    // (the stop kind and svc for kDispatch, the host-call index for kHostCall).
+    enum class HostPhase : int {
+        kNone = 0,
+        kRun = 1,
+        kDispatch = 2,
+        kHostCall = 3,
+        kCallGuest = 4,
+        kSyscall = 5,
+        kFault = 6,
+    };
+    void set_host_phase(HostPhase phase, std::uint32_t tag = 0) {
+        host_phase_tag_.store(tag, std::memory_order_relaxed);
+        host_phase_.store(static_cast<int>(phase), std::memory_order_release);
+    }
+    int host_phase() const { return host_phase_.load(std::memory_order_acquire); }
+    std::uint32_t host_phase_tag() const { return host_phase_tag_.load(std::memory_order_relaxed); }
+    // How many times this thread has entered translated code. Sampled twice, the difference says
+    // whether a stuck thread is cycling through the dispatcher (a fault or stop loop) or sitting
+    // inside one host call.
+    std::uint64_t run_entries() const { return run_entries_.load(std::memory_order_relaxed); }
 
     using FastSvcHandler = bool (*)(void* ctx, GuestThread& thread, std::uint32_t swi);
     void set_fast_svc_handler(FastSvcHandler handler, void* ctx) {
@@ -101,6 +154,7 @@ public:
     bool take_signal(std::uint64_t blocked, g::siginfo32& out);
     bool has_pending_signals(std::uint64_t blocked) const { return (pending_signals_.load() & ~blocked) != 0; }
     std::uint64_t pending_signals() const { return pending_signals_.load(); }
+    const std::atomic<std::uint64_t>* pending_signals_atomic() const { return &pending_signals_; }
 
     // Marks the thread as blocked in a host syscall made on the guest's behalf. post_signal()
     // then breaks that syscall with the reserved host signal, so a guest signal reaches a thread
@@ -111,6 +165,8 @@ public:
     bool blocking() const { return blocking_.load() != 0; }
     // Breaks this thread's blocking host syscall, if it is in one. Async-signal-safe.
     void interrupt();
+    // Halts JIT execution, wakes park(), and interrupts any blocking host syscall.
+    void request_stop();
 
     // Parking for a thread that waits inside a host call (library runtime service and carriers).
     // wake() and post_signal() change the token; park(token) sleeps only while the token is
@@ -122,7 +178,7 @@ public:
     void wake();
 
     // Emulated per-thread kernel state.
-    std::uint64_t sigmask = 0;
+    std::atomic<std::uint64_t> sigmask{0};
     // A syscall that ended in EINTR and can be restarted. The kernel restarts such a call by
     // itself when the handler that interrupted it was installed with SA_RESTART, and a guest that
     // trusts that does not retry: Unity treats an interrupted semaphore wait as a failure, and
@@ -139,7 +195,7 @@ public:
     int exit_status = 0;
     // Number of host-to-guest calls active on this thread (call() frames).
     int call_depth = 0;
-    // Code cache size for threads this thread clones; 0 selects kDefaultCodeCacheSize.
+    // Private-mode (ZB_SHARED_CODE_CACHE=0) code cache size for cloned children; 0 selects default.
     std::size_t child_code_cache_size = 0;
     // Host tid of the host thread running this guest thread.
     std::int32_t tid = 0;
@@ -147,21 +203,46 @@ public:
     // `tid` for regular guest pthreads, and temporarily holds the borrowing Java thread's tid
     // (such as UnityMain) inside Carrier::call(). Diagnostics only; signals still route by `tid`.
     std::atomic<std::int32_t> host_tid{0};
+    // True while this GuestThread is a parked carrier leased to a borrower, so process-directed
+    // signals skip it instead of stalling on a parked thread.
+    std::atomic<bool> leased_carrier{false};
 
     std::int32_t diagnostic_tid() const {
         const std::int32_t active = host_tid.load(std::memory_order_relaxed);
         return active != 0 ? active : tid;
     }
 
+    std::uint64_t unique_id() const { return unique_id_; }
+    // Resets per-thread state (registers, signals, halt flags, unique_id, GL slot pointers) while
+    // keeping the compiled Dynarmic code cache warm so a pooled borrower can serve a new carrier.
+    void reset_for_reuse();
+
     std::uint32_t gl_batch_addr() const { return gl_batch_addr_; }
     void set_gl_batch_addr(std::uint32_t addr) {
         gl_batch_addr_ = addr;
-        if (addr == 0) gl_batch_host_ptr_ = nullptr;
+        if (addr == 0) {
+            gl_batch_host_ptr_ = nullptr;
+            gl_batch_epoch_ = 0;
+        }
     }
     void* gl_batch_host_ptr() const { return gl_batch_host_ptr_; }
-    void set_gl_batch_host_ptr(void* ptr) { gl_batch_host_ptr_ = ptr; }
-    std::uint32_t gl_slot_addr() const { return gl_slot_addr_; }
-    void set_gl_slot_addr(std::uint32_t addr) { gl_slot_addr_ = addr; }
+    std::uint64_t gl_batch_epoch() const { return gl_batch_epoch_; }
+    void set_gl_batch_host_ptr(void* ptr, std::uint64_t epoch = 0) {
+        gl_batch_host_ptr_ = ptr;
+        gl_batch_epoch_ = epoch;
+    }
+    static constexpr std::size_t kMaxGlSlots = 2;
+    std::uint32_t gl_slot_addr() const { return gl_slot_addrs_[0]; }
+    const std::array<std::uint32_t, kMaxGlSlots>& gl_slot_addrs() const { return gl_slot_addrs_; }
+    void set_gl_slot_addr(std::uint32_t addr) {
+        if (addr == 0) {
+            gl_slot_addrs_.fill(0);
+        } else {
+            add_gl_slot_addr(addr);
+        }
+    }
+    void add_gl_slot_addr(std::uint32_t addr);
+    void clear_gl_slot_addrs() { gl_slot_addrs_.fill(0); }
 
     std::uint8_t MemoryRead8(std::uint32_t vaddr) override;
     std::uint16_t MemoryRead16(std::uint32_t vaddr) override;
@@ -189,27 +270,60 @@ private:
 
     GuestMemory& mem_;
     std::size_t processor_id_;
-    std::uint32_t tpidruro_ = 0;
-    std::uint32_t tpidrurw_ = 0;
-    std::shared_ptr<Cp15> cp15_;
     std::unique_ptr<Dynarmic::A32::Jit> jit_;
     FastSvcHandler fast_svc_handler_ = nullptr;
     void* fast_svc_ctx_ = nullptr;
     bool in_fast_svc_ = false;
+    bool halts_on_memory_access_ = false;
     Stop pending_;
     std::atomic<std::uint64_t> pending_signals_{0};
-    // Per-signal lock-free publication state: 0 = free, 1 = writing, 2 = ready.
-    std::array<std::atomic<std::uint8_t>, 65> pending_state_{};
-    std::array<g::siginfo32, 65> pending_info_{};
+    // Per-signal lock-free 2-slot ping-pong buffer (async-signal-safe).
+    // Each slot state: 0 = free, 1 = writing, 2 = ready, 3 = reading.
+    std::array<std::array<std::atomic<std::uint8_t>, 2>, 65> pending_state_{};
+    std::array<std::array<g::siginfo32, 2>, 65> pending_info_{};
+    std::array<std::atomic<std::uint8_t>, 65> pending_next_read_{};
     // futex word; std::atomic<std::uint32_t> has the layout of std::uint32_t.
     std::atomic<std::uint32_t> park_word_{0};
     std::atomic<std::uint32_t> blocking_{0};
+    static std::uint64_t next_unique_id() {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::uint64_t unique_id_ = next_unique_id();
     std::uint32_t gl_batch_addr_ = 0;
     void* gl_batch_host_ptr_ = nullptr;
-    std::uint32_t gl_slot_addr_ = 0;
+    std::uint64_t gl_batch_epoch_ = 0;
+    std::array<std::uint32_t, kMaxGlSlots> gl_slot_addrs_{};
+
+    void publish_pc_sample();
+    std::atomic<int> host_phase_{0};
+    std::atomic<std::uint32_t> host_phase_tag_{0};
+    std::atomic<std::uint64_t> run_entries_{0};
+    std::atomic<bool> in_run_{false};
+    std::atomic<bool> sample_requested_{false};
+    std::atomic<std::uint32_t> sample_sequence_{0};
+    std::atomic<std::uint32_t> sample_pc_{0};
+    std::atomic<std::uint32_t> sample_lr_{0};
+    std::atomic<std::uint32_t> sample_sp_{0};
+    std::atomic<std::uint32_t> sample_fp_{0};
+    std::atomic<std::uint32_t> sample_cpsr_{0};
+    std::atomic<std::uint32_t> diag_seq_{0};
+    std::atomic<std::uint32_t> diag_pc_{0};
+    std::atomic<std::uint32_t> diag_lr_{0};
+    std::atomic<std::uint32_t> diag_sp_{0};
+    std::atomic<std::uint32_t> diag_fp_{0};
+    std::atomic<std::uint32_t> diag_cpsr_{0};
+    std::array<std::atomic<std::uint32_t>, 4> diag_arg_{};
 };
 
 // Thread-safe runtime override for ZB_UNSAFE_FP (avoids ::setenv in multi-threaded processes).
 void set_unsafe_fp_override(bool enabled);
+
+// Creates a process-wide Dynarmic::A32::SharedCodeCache configured identically to GuestThread.
+// `code_callbacks` must outlive the returned cache and is used only for compile-time reads.
+std::shared_ptr<Dynarmic::A32::SharedCodeCache> create_shared_code_cache(
+    GuestMemory& mem, Dynarmic::ExclusiveMonitor* monitor, Dynarmic::A32::UserCallbacks* code_callbacks,
+    bool precise_faults, std::size_t code_cache_size);
 
 }  // namespace zb

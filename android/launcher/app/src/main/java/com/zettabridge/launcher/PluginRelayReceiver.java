@@ -22,23 +22,31 @@ public final class PluginRelayReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        String className = intent == null ? null : intent.getStringExtra(EXTRA_CLASS);
-        if (className == null) return;
+        if (intent == null) return;
         if (!GuestRuntime.get().isInstalled()) {
             Diagnostics.report(context, "relay: the guest runtime is not installed", null, false);
             return;
         }
+        // Set the active plugin's classLoader before reading EXTRA_CLASS so BaseBundle.unparcel()
+        // can resolve custom guest Parcelable extras carried alongside the routing extra.
+        LoadedPlugin active = GuestRuntime.get().current();
+        if (active != null) {
+            intent.setExtrasClassLoader(active.classLoader);
+        }
+        String className = null;
         try {
+            className = intent.getStringExtra(EXTRA_CLASS);
+            if (className == null) return;
             LoadedPlugin plugin = GuestRuntime.get().pluginForReceiver(className);
             if (plugin == null) {
                 Diagnostics.report(context, "relay: no imported plugin declares " + className, null, false);
                 return;
             }
             // A copy without our routing extra: the plugin receiver must see the intent the guest
-            // built, and nothing else.
+            // built, and nothing else. Set the plugin classLoader before mutating extras.
             Intent delivered = new Intent(intent);
-            delivered.removeExtra(EXTRA_CLASS);
             delivered.setExtrasClassLoader(plugin.classLoader);
+            delivered.removeExtra(EXTRA_CLASS);
             BroadcastReceiver receiver = (BroadcastReceiver) plugin.classLoader.loadClass(className)
                     .getDeclaredConstructor().newInstance();
             receiver.onReceive(new PluginContext(context, plugin), delivered);

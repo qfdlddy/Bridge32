@@ -40,6 +40,89 @@ public final class LauncherContractsTest {
         return apk;
     }
 
+    private static File xapk(File root, String name, String... entries) throws Exception {
+        File file = new File(root, name);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
+            for (int i = 0; i < entries.length; i += 2) {
+                out.putNextEntry(new ZipEntry(entries[i]));
+                out.write(entries[i + 1].getBytes(StandardCharsets.UTF_8));
+                out.closeEntry();
+            }
+        }
+        return file;
+    }
+
+    /**
+     * The container layout is decided by name alone, so the whole decision table - one base APK,
+     * several, a manifest that names one of them, a split bundle, and an archive with no manifest -
+     * is checked without an Android runtime.
+     */
+    private static void testXapkArchive(File root) throws Exception {
+        File single = xapk(root, "single.xapk",
+                "com.example.game.apk", "apk",
+                "icon.png", "png",
+                "Android/obb/com.example.game/main.42.com.example.game.obb", "obb",
+                "manifest.json", "{\"package_name\":\"com.example.game\",\"version_code\":42}");
+        XapkArchive archive = XapkArchive.read(single);
+        check(archive.hasSplitApks() == false, "a single-APK XAPK has no splits");
+        check("com.example.game.apk".equals(archive.preferredApk()), "the only APK is the base");
+        check(archive.expansionFiles().size() == 1, "the OBB entry is found");
+        check("Android/obb/com.example.game/main.42.com.example.game.obb"
+                      .equals(archive.expansionFiles().get(0)), "the OBB entry is the full path");
+        check("com.example.game".equals(archive.manifestPackage()), "manifest package is read");
+        check("main.42.com.example.game.obb".equals(
+                      XapkArchive.fileName(archive.expansionFiles().get(0))),
+              "stored name is the last path segment");
+
+        File several = xapk(root, "several.xapk",
+                "com.example.other.apk", "0123456789",
+                "com.example.game.apk", "short",
+                "manifest.json", "{\"package_name\":\"com.example.game\"}");
+        archive = XapkArchive.read(several);
+        check("com.example.game.apk".equals(archive.preferredApk()),
+              "the manifest's own APK wins over a larger stranger");
+        check("com.example.game.apk".equals(archive.candidatesByPreference().get(0).name),
+              "candidate order starts with the manifest's APK");
+        check(archive.apkEntries().get(0).name.equals("com.example.other.apk"),
+              "candidates are largest first before preference");
+
+        File splits = xapk(root, "splits.xapk",
+                "base.apk", "apk",
+                "config.arm64_v8a.apk", "split",
+                "manifest.json", "{\"package_name\":\"com.example.game\"}");
+        archive = XapkArchive.read(splits);
+        check(archive.hasSplitApks(), "a configuration APK marks the archive as split");
+        check(archive.describeSplits(3).contains("config.arm64_v8a.apk"),
+              "the refusal names the split entry");
+        check(archive.apkEntries().size() == 1, "the base APK is still a candidate");
+
+        File nested = xapk(root, "nested.xapk",
+                "split_apks/base.apk", "0123456789",
+                "split_apks/config.armeabi_v7a.apk", "split");
+        archive = XapkArchive.read(nested);
+        check(archive.hasSplitApks(), "split_apks config APKs mark the archive as split");
+        check(archive.preferredApk() == null,
+              "an unmergeable split bundle offers no base APK to import");
+
+        File noManifest = xapk(root, "nomanifest.xapk",
+                "a.apk", "0123456789",
+                "b.apk", "01234",
+                "patch.5.com.example.game.obb", "obb");
+        archive = XapkArchive.read(noManifest);
+        check(archive.preferredApk().equals("a.apk"), "without a manifest the largest APK wins");
+        check(archive.manifestPackage() == null, "without a manifest there is no package");
+        check(archive.expansionFiles().size() == 1, "a bare expansion filename is accepted");
+
+        File notAZip = new File(root, "not-a-container.apk");
+        write(notAZip, "definitely not a zip");
+        try {
+            XapkArchive.read(notAZip);
+            throw new AssertionError("a non-zip was accepted as a container");
+        } catch (java.util.zip.ZipException expected) {
+            // The importer turns this into "not an installable APK".
+        }
+    }
+
     private static void testAbiPriority() {
         Set<String> all = new HashSet<>(Arrays.asList("x86", "armeabi", "armeabi-v7a", "arm64-v8a"));
         check("arm64-v8a".equals(PluginFiles.selectAbi(all)), "arm64 must win");
@@ -166,13 +249,206 @@ public final class LauncherContractsTest {
         check("apk-bytes".equals(read(publishedApk)), "moveOrCopy publishes contents");
     }
 
+    private static void testZipAlignment(File root) throws Exception {
+        check(PluginFiles.zipStoredEntryAlignment("lib/arm64-v8a/libzbridge.so") == 16384,
+                "native lib/*.so uses 16 KiB alignment");
+        check(PluginFiles.zipStoredEntryAlignment("assets/bundled/lib/libunity.so") == 4,
+                "bundled asset .so uses 4-byte alignment");
+        check(PluginFiles.zipStoredEntryAlignment("resources.arsc") == 4,
+                "resources.arsc uses 4-byte alignment");
+        // Exact boundary math: local file header is 30 + nameBytes.length + extra.length.
+        check(PluginFiles.zipAlignmentPadding(0, "resources.arsc".length(), 4) == 0,
+                "30 + 14 = 44 is already 4-byte aligned");
+        check(PluginFiles.zipAlignmentPadding(0, "a.png".length(), 4) == 1,
+                "30 + 5 = 35 needs 1 byte to reach 36");
+        check(PluginFiles.zipAlignmentPadding(0, "lib/arm64-v8a/libzbridge.so".length(), 16384)
+                == 16384 - (30 + "lib/arm64-v8a/libzbridge.so".length()),
+                ".so at offset 0 pads data payload to 16384");
+
+        // End-to-end check with mixed DEFLATED and STORED entries in a real ZipOutputStream.
+        File alignedZip = new File(root, "aligned.apk");
+        final long[] written = {0L};
+        java.io.OutputStream rawOut = new FileOutputStream(alignedZip);
+        java.io.OutputStream counting = new java.io.OutputStream() {
+            @Override
+            public void write(int b) throws java.io.IOException {
+                rawOut.write(b);
+                written[0]++;
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws java.io.IOException {
+                rawOut.write(b, off, len);
+                written[0] += len;
+            }
+
+            @Override
+            public void flush() throws java.io.IOException {
+                rawOut.flush();
+            }
+
+            @Override
+            public void close() throws java.io.IOException {
+                rawOut.close();
+            }
+        };
+        try (ZipOutputStream zos = new ZipOutputStream(counting)) {
+            ZipEntry deflated = new ZipEntry("AndroidManifest.xml");
+            deflated.setMethod(ZipEntry.DEFLATED);
+            zos.putNextEntry(deflated);
+            zos.write("manifest-payload-with-deflate".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            String[] storedNames = {
+                "resources.arsc",
+                "lib/arm64-v8a/libzbridge.so",
+                "res/mipmap-hdpi/ic_launcher.png",
+                "assets/bundled/lib/libunity.so"
+            };
+            for (String name : storedNames) {
+                byte[] payload = ("payload:" + name).getBytes(StandardCharsets.UTF_8);
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                crc.update(payload);
+                ZipEntry e = new ZipEntry(name);
+                e.setMethod(ZipEntry.STORED);
+                e.setSize(payload.length);
+                e.setCompressedSize(payload.length);
+                e.setCrc(crc.getValue());
+                zos.flush();
+                int align = PluginFiles.zipStoredEntryAlignment(name);
+                int pad = PluginFiles.zipAlignmentPadding(
+                        written[0], name.getBytes(StandardCharsets.UTF_8).length, align);
+                if (pad > 0) e.setExtra(new byte[pad]);
+                zos.putNextEntry(e);
+                zos.write(payload);
+                zos.closeEntry();
+            }
+        }
+        // Parse local file headers directly from disk and assert data payload offsets.
+        byte[] zipBytes = Files.readAllBytes(alignedZip.toPath());
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(zipBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int pos = 0;
+        int checkedStored = 0;
+        while (pos + 30 <= zipBytes.length && bb.getInt(pos) == 0x04034b50) {
+            int flags = bb.getShort(pos + 6) & 0xFFFF;
+            int method = bb.getShort(pos + 8) & 0xFFFF;
+            int compSize = bb.getInt(pos + 18);
+            int nameLen = bb.getShort(pos + 26) & 0xFFFF;
+            int extraLen = bb.getShort(pos + 28) & 0xFFFF;
+            String name = new String(zipBytes, pos + 30, nameLen, StandardCharsets.UTF_8);
+            int dataOffset = pos + 30 + nameLen + extraLen;
+            if (method == ZipEntry.STORED) {
+                int align = PluginFiles.zipStoredEntryAlignment(name);
+                check((dataOffset % align) == 0,
+                        "STORED entry " + name + " data offset " + dataOffset + " not aligned to " + align);
+                checkedStored++;
+                pos = dataOffset + compSize;
+            } else {
+                // Skip DEFLATED entry with data descriptor by finding next LFH or CD signature.
+                int next = dataOffset;
+                while (next + 4 <= zipBytes.length) {
+                    int sig = bb.getInt(next);
+                    if (sig == 0x04034b50 || sig == 0x02014b50) break;
+                    next++;
+                }
+                check((flags & 0x08) != 0 || next > dataOffset, "deflated entry located");
+                pos = next;
+            }
+        }
+        check(checkedStored == 4, "verified all 4 STORED entries in ZIP");
+    }
+
+    private static void testObbNormalization(File root) throws Exception {
+        check("patch.107.com.zettabridge.launcher.obb".equals(
+                PluginFiles.obbFileName("patch", 107L, "com.zettabridge.launcher")),
+                "obbFileName format");
+        File obbDir = new File(root, "obb-norm");
+        byte[] data = {9, 8, 7};
+        String stored1 = PluginFiles.importObb(
+                new java.io.ByteArrayInputStream(data), obbDir,
+                "com.example.plugin", "com.zettabridge.launcher",
+                "main.42.com.example.plugin.obb");
+        check("main.42.com.zettabridge.launcher.obb".equals(stored1),
+                "plugin-named OBB normalizes to host package");
+        check(Arrays.equals(data, Files.readAllBytes(new File(obbDir, stored1).toPath())),
+                "normalized OBB contents match");
+
+        String stored2 = PluginFiles.importObb(
+                new java.io.ByteArrayInputStream(data), obbDir,
+                "com.example.plugin", "com.zettabridge.launcher",
+                "patch.42.com.zettabridge.launcher.obb");
+        check("patch.42.com.zettabridge.launcher.obb".equals(stored2),
+                "host-named OBB accepted as-is");
+
+        for (String bad : new String[] {
+            "main.42.com.other.app.obb",
+            "../main.42.com.example.plugin.obb",
+            "main.abc.com.example.plugin.obb",
+            "invalid.42.com.example.plugin.obb"
+        }) {
+            boolean rejected = false;
+            try {
+                PluginFiles.importObb(new java.io.ByteArrayInputStream(data), obbDir,
+                        "com.example.plugin", "com.zettabridge.launcher", bad);
+            } catch (java.io.IOException expected) {
+                rejected = true;
+            }
+            check(rejected, "rejected invalid OBB name: " + bad);
+        }
+    }
+
+    private static void testObbOwnership(File root) throws Exception {
+        // The OBB root is shared by every plugin, so ownership has to survive a reload: an import
+        // checks it and a plugin delete removes exactly the files listed here.
+        File plugins = new File(root, "obb-owner/plugins");
+        File mine = new File(plugins, "com.example.plugin");
+        check(mine.mkdirs(), "created plugin directory");
+        PluginRecord record = new PluginRecord(mine);
+        record.packageName = "com.example.plugin";
+        record.label = "Plugin";
+        record.targetSdk = 23;
+        record.obbNames.add("main.4.com.zettabridge.launcher.obb");
+        record.save();
+        PluginRecord reloaded = PluginRecord.load(mine);
+        check(reloaded != null, "plugin metadata reloads");
+        check(reloaded.obbNames.equals(
+                        java.util.Collections.singletonList("main.4.com.zettabridge.launcher.obb")),
+                "a plugin remembers the expansion file it imported");
+
+        File theirs = new File(plugins, "com.example.other");
+        check(theirs.mkdirs(), "created second plugin directory");
+        java.util.Properties properties = new java.util.Properties();
+        properties.setProperty("package", "com.example.other");
+        properties.setProperty(PluginFiles.OBB_NAMES_KEY,
+                "main.5.com.zettabridge.launcher.obb\npatch.5.com.zettabridge.launcher.obb");
+        try (FileOutputStream out = new FileOutputStream(new File(theirs, "meta.properties"))) {
+            properties.store(out, "test");
+        }
+
+        check("com.example.other".equals(PluginFiles.obbOwner(plugins,
+                        "main.5.com.zettabridge.launcher.obb", "com.example.plugin")),
+                "an expansion file names the other plugin that owns it");
+        check(PluginFiles.obbOwner(plugins, "main.4.com.zettabridge.launcher.obb",
+                        "com.example.plugin") == null,
+                "a plugin may replace its own expansion file");
+        check(PluginFiles.obbOwner(plugins, "main.6.com.zettabridge.launcher.obb",
+                        "com.example.other") == null,
+                "an unclaimed expansion file has no owner");
+        check(PluginFiles.obbOwner(null, "main.4.com.zettabridge.launcher.obb",
+                        "com.example.other") == null,
+                "no plugin directory means no owner");
+    }
+
     public static void main(String[] args) throws Exception {
         File root = Files.createTempDirectory("zb-launcher-contracts-").toFile();
         try {
             testAbiPriority();
             testNamesAndDelegation();
+            testXapkArchive(root);
             testExtractionAndMetadata(root);
             testProxy(root);
+            testObbNormalization(root);
+            testObbOwnership(root);
             File obb = new File(root, "obb");
             String obbName = "main.79.com.example.plugin.obb";
             byte[] obbContents = {1, 2, 3};
@@ -193,6 +469,8 @@ public final class LauncherContractsTest {
                 }
             }
             testDirectoryPublication(root);
+            testZipAlignment(root);
+            testObbNormalization(root);
         } finally {
             PluginFiles.deleteRecursive(root);
         }

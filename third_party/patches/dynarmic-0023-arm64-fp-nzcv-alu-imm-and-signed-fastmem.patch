@@ -1,0 +1,654 @@
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -37,14 +37,14 @@
+ 
+ struct FoldedFastmemAddr {
+     const IR::Inst* base = nullptr;
+-    u32 offset = 0;
++    s32 offset = 0;
+     const IR::Inst* unskipped_addr = nullptr;
+ };
+ 
+ struct PairedFastmemLoad {
+     IR::Inst* second = nullptr;
+     const IR::Inst* base = nullptr;
+-    u32 offset = 0;
++    s32 offset = 0;
+     bool use_fpr = false;
+     bool swap_order = false;
+ };
+@@ -52,7 +52,7 @@
+ struct PairedFastmemStore {
+     IR::Inst* first = nullptr;
+     const IR::Inst* base = nullptr;
+-    u32 offset = 0;
++    s32 offset = 0;
+     bool swap_order = false;
+ };
+ 
+@@ -94,6 +94,8 @@
+ 
+     // Bitmask (N=8, Z=4, C=2, V=1) of guest CPSR NZCV bits guaranteed to be live in host NZCV.
+     u8 host_nzcv_valid_mask = 0;
++    // Non-null immediately after A32SetFpscrNZCV(inst) left hardware NZCV in Wscratch0.
++    const IR::Inst* nzcv_in_wscratch0 = nullptr;
+ 
+     // Block-local 32-bit fastmem address folding / Xscratch1 host-base cache / LDP-STP coalescing.
+     const IR::Inst* cached_fastmem_base_inst = nullptr;
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -260,6 +260,7 @@
+         case IR::Opcode::A32SetCpsrNZCVRaw:
+         case IR::Opcode::A32SetCpsrNZ:
+         case IR::Opcode::A32SetCpsrNZC:
++        case IR::Opcode::A32SetFpscrNZCV:
+         case IR::Opcode::A32ReadMemory8:
+         case IR::Opcode::A32ReadMemory16:
+         case IR::Opcode::A32ReadMemory32:
+@@ -674,6 +675,12 @@
+         if (!preserves_host_nzcv(inst->GetOpcode())) {
+             ctx.host_nzcv_valid_mask = 0;
+         }
++        if (inst->GetOpcode() != IR::Opcode::A32SetCpsrNZCV &&
++            inst->GetOpcode() != IR::Opcode::A32SetCpsrNZCVRaw &&
++            inst->GetOpcode() != IR::Opcode::Void &&
++            inst->GetOpcode() != IR::Opcode::Identity) {
++            ctx.nzcv_in_wscratch0 = nullptr;
++        }
+         if (!preserves_cached_fastmem_base(inst->GetOpcode())) {
+             ctx.cached_fastmem_base_inst = nullptr;
+         }
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -895,9 +895,12 @@
+ void EmitIR<IR::Opcode::A32SetCpsrNZCV>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     if (!args[0].IsImmediate() && args[0].CurrentLocationKind() == HostLoc::Kind::Flags) {
+-        code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++        if (ctx.nzcv_in_wscratch0 != inst->GetArg(0).GetInst()) {
++            code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++        }
+         code.STR(Wscratch0, Xstate, offsetof(A32JitState, cpsr_nzcv));
+         ctx.host_nzcv_valid_mask = 0xF;
++        ctx.nzcv_in_wscratch0 = inst->GetArg(0).GetInst();
+         return;
+     }
+ 
+@@ -906,15 +909,19 @@
+ 
+     code.STR(Wnzcv, Xstate, offsetof(A32JitState, cpsr_nzcv));
+     ctx.host_nzcv_valid_mask = 0;
++    ctx.nzcv_in_wscratch0 = nullptr;
+ }
+ 
+ template<>
+ void EmitIR<IR::Opcode::A32SetCpsrNZCVRaw>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     if (!args[0].IsImmediate() && args[0].CurrentLocationKind() == HostLoc::Kind::Flags) {
+-        code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++        if (ctx.nzcv_in_wscratch0 != inst->GetArg(0).GetInst()) {
++            code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++        }
+         code.STR(Wscratch0, Xstate, offsetof(A32JitState, cpsr_nzcv));
+         ctx.host_nzcv_valid_mask = 0xF;
++        ctx.nzcv_in_wscratch0 = inst->GetArg(0).GetInst();
+         return;
+     }
+ 
+@@ -923,6 +930,7 @@
+ 
+     code.STR(Wnzcv, Xstate, offsetof(A32JitState, cpsr_nzcv));
+     ctx.host_nzcv_valid_mask = 0;
++    ctx.nzcv_in_wscratch0 = nullptr;
+ }
+ 
+ template<>
+@@ -1264,6 +1272,13 @@
+ template<>
+ void EmitIR<IR::Opcode::A32SetFpscrNZCV>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (!args[0].IsImmediate() && args[0].CurrentLocationKind() == HostLoc::Kind::Flags) {
++        code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++        code.STR(Wscratch0, Xstate, offsetof(A32JitState, fpsr_nzcv));
++        ctx.nzcv_in_wscratch0 = inst->GetArg(0).GetInst();
++        return;
++    }
++
+     auto Wnzcv = ctx.reg_alloc.ReadW(args[0]);
+     RegAlloc::Realize(Wnzcv);
+ 
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -562,34 +562,66 @@
+ }
+ 
+ template<size_t bitsize>
+-CodePtr EmitMemoryLdrImm(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg Xbase, u32 imm, bool is_fpr) {
++CodePtr EmitMemoryLdrImm(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg Xbase, s32 imm, bool is_fpr) {
+     CodePtr fastmem_location = code.xptr<CodePtr>();
+     if (is_fpr) {
+         if constexpr (bitsize == 32) {
+-            code.LDR(oaknut::SReg{value_idx}, Xbase, imm);
++            if (imm < 0) {
++                code.LDUR(oaknut::SReg{value_idx}, Xbase, imm);
++            } else {
++                code.LDR(oaknut::SReg{value_idx}, Xbase, static_cast<u32>(imm));
++            }
+         } else if constexpr (bitsize == 64) {
+-            code.LDR(oaknut::DReg{value_idx}, Xbase, imm);
++            if (imm < 0) {
++                code.LDUR(oaknut::DReg{value_idx}, Xbase, imm);
++            } else {
++                code.LDR(oaknut::DReg{value_idx}, Xbase, static_cast<u32>(imm));
++            }
+         } else {
+             ASSERT_FALSE("Invalid FPR bitsize");
+         }
+         return fastmem_location;
+     }
+ 
++    if (imm < 0) {
++        switch (bitsize) {
++        case 8:
++            code.LDURB(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 16:
++            code.LDURH(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 32:
++            code.LDUR(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 64:
++            code.LDUR(oaknut::XReg{value_idx}, Xbase, imm);
++            break;
++        case 128:
++            code.LDUR(oaknut::QReg{value_idx}, Xbase, imm);
++            break;
++        default:
++            ASSERT_FALSE("Invalid bitsize");
++        }
++        return fastmem_location;
++    }
++
++    const u32 uimm = static_cast<u32>(imm);
+     switch (bitsize) {
+     case 8:
+-        code.LDRB(oaknut::WReg{value_idx}, Xbase, imm);
++        code.LDRB(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 16:
+-        code.LDRH(oaknut::WReg{value_idx}, Xbase, imm);
++        code.LDRH(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 32:
+-        code.LDR(oaknut::WReg{value_idx}, Xbase, imm);
++        code.LDR(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 64:
+-        code.LDR(oaknut::XReg{value_idx}, Xbase, imm);
++        code.LDR(oaknut::XReg{value_idx}, Xbase, uimm);
+         break;
+     case 128:
+-        code.LDR(oaknut::QReg{value_idx}, Xbase, imm);
++        code.LDR(oaknut::QReg{value_idx}, Xbase, uimm);
+         break;
+     default:
+         ASSERT_FALSE("Invalid bitsize");
+@@ -598,34 +630,66 @@
+ }
+ 
+ template<size_t bitsize>
+-CodePtr EmitMemoryStrImm(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg Xbase, u32 imm, bool is_fpr) {
++CodePtr EmitMemoryStrImm(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg Xbase, s32 imm, bool is_fpr) {
+     CodePtr fastmem_location = code.xptr<CodePtr>();
+     if (is_fpr) {
+         if constexpr (bitsize == 32) {
+-            code.STR(oaknut::SReg{value_idx}, Xbase, imm);
++            if (imm < 0) {
++                code.STUR(oaknut::SReg{value_idx}, Xbase, imm);
++            } else {
++                code.STR(oaknut::SReg{value_idx}, Xbase, static_cast<u32>(imm));
++            }
+         } else if constexpr (bitsize == 64) {
+-            code.STR(oaknut::DReg{value_idx}, Xbase, imm);
++            if (imm < 0) {
++                code.STUR(oaknut::DReg{value_idx}, Xbase, imm);
++            } else {
++                code.STR(oaknut::DReg{value_idx}, Xbase, static_cast<u32>(imm));
++            }
+         } else {
+             ASSERT_FALSE("Invalid FPR bitsize");
+         }
+         return fastmem_location;
+     }
+ 
++    if (imm < 0) {
++        switch (bitsize) {
++        case 8:
++            code.STURB(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 16:
++            code.STURH(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 32:
++            code.STUR(oaknut::WReg{value_idx}, Xbase, imm);
++            break;
++        case 64:
++            code.STUR(oaknut::XReg{value_idx}, Xbase, imm);
++            break;
++        case 128:
++            code.STUR(oaknut::QReg{value_idx}, Xbase, imm);
++            break;
++        default:
++            ASSERT_FALSE("Invalid bitsize");
++        }
++        return fastmem_location;
++    }
++
++    const u32 uimm = static_cast<u32>(imm);
+     switch (bitsize) {
+     case 8:
+-        code.STRB(oaknut::WReg{value_idx}, Xbase, imm);
++        code.STRB(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 16:
+-        code.STRH(oaknut::WReg{value_idx}, Xbase, imm);
++        code.STRH(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 32:
+-        code.STR(oaknut::WReg{value_idx}, Xbase, imm);
++        code.STR(oaknut::WReg{value_idx}, Xbase, uimm);
+         break;
+     case 64:
+-        code.STR(oaknut::XReg{value_idx}, Xbase, imm);
++        code.STR(oaknut::XReg{value_idx}, Xbase, uimm);
+         break;
+     case 128:
+-        code.STR(oaknut::QReg{value_idx}, Xbase, imm);
++        code.STR(oaknut::QReg{value_idx}, Xbase, uimm);
+         break;
+     default:
+         ASSERT_FALSE("Invalid bitsize");
+@@ -633,13 +697,15 @@
+     return fastmem_location;
+ }
+ 
+-void EmitGuestAddrToScratch0(oaknut::CodeGenerator& code, oaknut::XReg Xbase, u32 offset) {
++void EmitGuestAddrToScratch0(oaknut::CodeGenerator& code, oaknut::XReg Xbase, s32 offset) {
+     if (offset == 0) {
+         code.MOV(Wscratch0, Xbase.toW());
+-    } else if (oaknut::AddSubImm::is_valid(offset)) {
+-        code.ADD(Wscratch0, Xbase.toW(), offset);
++    } else if (offset > 0 && oaknut::AddSubImm::is_valid(static_cast<u32>(offset))) {
++        code.ADD(Wscratch0, Xbase.toW(), static_cast<u32>(offset));
++    } else if (offset < 0 && oaknut::AddSubImm::is_valid(static_cast<u32>(-offset))) {
++        code.SUB(Wscratch0, Xbase.toW(), static_cast<u32>(-offset));
+     } else {
+-        code.MOV(Wscratch0, offset);
++        code.MOV(Wscratch0, static_cast<u32>(offset));
+         code.ADD(Wscratch0, Xbase.toW(), Wscratch0);
+     }
+ }
+@@ -791,7 +857,7 @@
+             } else {
+                 code.FMOV(Vlow, Xscratch0);
+             }
+-            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<u32>(bitsize / 8));
++            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<s32>(bitsize / 8));
+             EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+             if constexpr (bitsize == 32) {
+                 code.FMOV(Vhigh, Wscratch0);
+@@ -826,7 +892,7 @@
+             EmitGuestAddrToScratch0(code, Xbase, offset);
+             EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+             code.MOV(Rlow.toX(), Xscratch0);
+-            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<u32>(bitsize / 8));
++            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<s32>(bitsize / 8));
+             EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+             code.MOV(Rhigh.toX(), Xscratch0);
+             code.ADD(Xscratch1, Xfastmem, Xbase.toW(), oaknut::AddSubExt::UXTW);
+@@ -884,7 +950,7 @@
+                 code.FMOV(Xscratch1, Vlow);
+             }
+             EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+-            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<u32>(bitsize / 8));
++            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<s32>(bitsize / 8));
+             if constexpr (bitsize == 32) {
+                 code.FMOV(Wscratch1, Vhigh);
+             } else {
+@@ -947,7 +1013,7 @@
+             EmitGuestAddrToScratch0(code, Xbase, offset);
+             code.MOV(Xscratch1, Rlow.toX());
+             EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+-            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<u32>(bitsize / 8));
++            EmitGuestAddrToScratch0(code, Xbase, offset + static_cast<s32>(bitsize / 8));
+             code.MOV(Xscratch1, Rhigh.toX());
+             EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+             code.ADD(Xscratch1, Xfastmem, Xbase.toW(), oaknut::AddSubExt::UXTW);
+@@ -986,7 +1052,7 @@
+     const IR::Inst* base_inst = is_folded
+         ? folded_it->second.base
+         : (args[1].IsImmediate() ? nullptr : inst->GetArg(1).GetInst());
+-    const u32 imm_offset = is_folded ? folded_it->second.offset : 0;
++    const s32 imm_offset = is_folded ? folded_it->second.offset : 0;
+     const bool can_use_cached_base = !ordered && preserves_nzcv && ShouldExt32(ctx) &&
+                                      ctx.conf.fastmem_guard_size >= 64 * 1024 && base_inst != nullptr &&
+                                      (is_folded || ctx.cached_fastmem_base_inst == base_inst ||
+@@ -1061,9 +1127,17 @@
+                     EnsureCachedFastmemBase(code, ctx, base_inst, Xaddr);
+                     fastmem_location = code.xptr<CodePtr>();
+                     if constexpr (bitsize == 8) {
+-                        code.LDRSB(*Rvalue, Xscratch1, imm_offset);
++                        if (imm_offset < 0) {
++                            code.LDURSB(*Rvalue, Xscratch1, imm_offset);
++                        } else {
++                            code.LDRSB(*Rvalue, Xscratch1, static_cast<u32>(imm_offset));
++                        }
+                     } else {
+-                        code.LDRSH(*Rvalue, Xscratch1, imm_offset);
++                        if (imm_offset < 0) {
++                            code.LDURSH(*Rvalue, Xscratch1, imm_offset);
++                        } else {
++                            code.LDRSH(*Rvalue, Xscratch1, static_cast<u32>(imm_offset));
++                        }
+                     }
+                 } else {
+                     ctx.cached_fastmem_base_inst = nullptr;
+@@ -1208,7 +1282,7 @@
+     const IR::Inst* base_inst = is_folded
+         ? folded_it->second.base
+         : (args[1].IsImmediate() ? nullptr : inst->GetArg(1).GetInst());
+-    const u32 imm_offset = is_folded ? folded_it->second.offset : 0;
++    const s32 imm_offset = is_folded ? folded_it->second.offset : 0;
+     const bool can_use_cached_base = !ordered && preserves_nzcv && ShouldExt32(ctx) &&
+                                      ctx.conf.fastmem_guard_size >= 64 * 1024 && base_inst != nullptr &&
+                                      (is_folded || ctx.cached_fastmem_base_inst == base_inst ||
+@@ -2092,8 +2166,8 @@
+         return;
+     }
+ 
+-    // Pass 1: Fold single-use Add32(base, imm, 0) address calculations into 32-bit fastmem
+-    // reads/writes (guarded by the 64 KiB PROT_NONE region above 4 GiB for wrap-around safety).
++    // Pass 1: Fold Add32(base, imm, 0) / Sub32(base, imm, 1) address calculations into 32-bit
++    // fastmem reads/writes (guarded by 64 KiB PROT_NONE regions below 0 and above 4 GiB).
+     for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
+         IR::Inst* mem_inst = &*it;
+         const size_t read_bits = GetA32ReadMemBitsize(mem_inst->GetOpcode());
+@@ -2111,30 +2185,37 @@
+             continue;
+         }
+         const IR::Inst* addr_inst = addr_val.GetInst();
+-        if (addr_inst->GetOpcode() == IR::Opcode::Add32 &&
++        const IR::Opcode addr_op = addr_inst->GetOpcode();
++        const bool is_add = (addr_op == IR::Opcode::Add32);
++        const bool is_sub = (addr_op == IR::Opcode::Sub32);
++        if ((is_add || is_sub) &&
+             !addr_inst->HasAssociatedPseudoOperation() &&
+             !addr_inst->GetArg(0).IsImmediate() &&
+             addr_inst->GetArg(1).IsImmediate() &&
+             addr_inst->GetArg(2).IsImmediate() &&
+-            !addr_inst->GetArg(2).GetU1()) {
++            addr_inst->GetArg(2).GetU1() == is_sub) {
+             const u32 imm = addr_inst->GetArg(1).GetU32();
+             const u32 align = static_cast<u32>(bitsize / 8);
++            const u32 delta = is_sub ? static_cast<u32>(0u - imm) : imm;
++            const s32 sdelta = static_cast<s32>(delta);
++            const bool offset_ok = (delta <= 4088u && (delta % align) == 0u) ||
++                                   (sdelta >= -256 && sdelta < 0);
+             const bool val_is_addr = write_bits != 0 && !mem_inst->GetArg(2).IsImmediate() &&
+                                      mem_inst->GetArg(2).GetInst() == addr_inst;
+             const IR::Inst* base_inst = addr_inst->GetArg(0).GetInst();
+-            if (!val_is_addr && imm <= 4088 && (imm % align) == 0 &&
++            if (!val_is_addr && offset_ok &&
+                 ctx.skipped_folded_adds.count(base_inst) == 0 &&
+                 ctx.fused_signed_loads.count(base_inst) == 0) {
+                 if (addr_inst->UseCount() == 1) {
+                     ctx.skipped_folded_adds.insert(addr_inst);
+-                    ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, imm, nullptr});
++                    ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, sdelta, nullptr});
+                     ctx.fastmem_base_use_counts[base_inst]++;
+                     continue;
+                 }
+-                // Multi-use Add32 (e.g. ARM32 pre/post-indexed writeback): keep Add32 live,
+-                // fold this fastmem access onto (base_inst, imm) to share Xscratch1 & unlock LDP/STP.
++                // Multi-use Add32/Sub32 (e.g. ARM32 pre/post-indexed writeback): keep live,
++                // fold this fastmem access onto (base_inst, sdelta) to share Xscratch1 & unlock LDP/STP.
+                 ctx.reg_alloc.AddExtraExpectedUse(base_inst);
+-                ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, imm, addr_inst});
++                ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, sdelta, addr_inst});
+                 ctx.fastmem_base_use_counts[base_inst]++;
+                 continue;
+             }
+@@ -2142,11 +2223,11 @@
+         ctx.fastmem_base_use_counts[addr_inst]++;
+     }
+ 
+-    auto get_base_offset = [&ctx](const IR::Inst* mem_inst) -> std::pair<const IR::Inst*, u32> {
++    auto get_base_offset = [&ctx](const IR::Inst* mem_inst) -> std::pair<const IR::Inst*, s32> {
+         if (const auto it = ctx.folded_mem_addrs.find(mem_inst); it != ctx.folded_mem_addrs.end()) {
+             return {it->second.base, it->second.offset};
+         }
+-        return {mem_inst->GetArg(1).GetInst(), 0u};
++        return {mem_inst->GetArg(1).GetInst(), 0};
+     };
+ 
+     auto is_load_pair_skippable = [&ctx](const IR::Inst* inst) -> bool {
+@@ -2199,9 +2280,10 @@
+             !IsOrdered(first->GetArg(2).GetAccType()) &&
+             ShouldFastmem(ctx, first).has_value()) {
+             const auto [base1, off1] = get_base_offset(first);
+-            const u32 elem_bytes = static_cast<u32>(read_bits / 8);
+-            const u32 max_ldp_off = read_bits == 32 ? 252u : 504u;
+-            if ((off1 % elem_bytes) == 0) {
++            const s32 elem_bytes = static_cast<s32>(read_bits / 8);
++            const s32 min_ldp_off = read_bits == 32 ? -256 : -512;
++            const s32 max_ldp_off = read_bits == 32 ? 252 : 504;
++            if ((off1 & (elem_bytes - 1)) == 0) {
+                 for (auto it2 = std::next(it); it2 != ctx.block.end(); ++it2) {
+                     IR::Inst* cand = &*it2;
+                     if (is_load_pair_skippable(cand)) {
+@@ -2216,10 +2298,10 @@
+                         const bool fpr1 = ctx.fpr_only_reads.count(first) != 0;
+                         const bool fpr2 = ctx.fpr_only_reads.count(cand) != 0;
+                         if (base2 == base1 && fpr1 == fpr2) {
+-                            if (off2 == off1 + elem_bytes && off1 <= max_ldp_off) {
++                            if (off2 == off1 + elem_bytes && off1 >= min_ldp_off && off1 <= max_ldp_off) {
+                                 ctx.paired_loads.emplace(first, PairedFastmemLoad{cand, base1, off1, fpr1, false});
+                                 ctx.skipped_paired_loads.insert(cand);
+-                            } else if (off1 == off2 + elem_bytes && off2 <= max_ldp_off) {
++                            } else if (off1 == off2 + elem_bytes && off2 >= min_ldp_off && off2 <= max_ldp_off) {
+                                 ctx.paired_loads.emplace(first, PairedFastmemLoad{cand, base1, off2, fpr1, true});
+                                 ctx.skipped_paired_loads.insert(cand);
+                             }
+@@ -2238,9 +2320,10 @@
+             !IsOrdered(first->GetArg(3).GetAccType()) &&
+             ShouldFastmem(ctx, first).has_value()) {
+             const auto [base1, off1] = get_base_offset(first);
+-            const u32 elem_bytes = static_cast<u32>(write_bits / 8);
+-            const u32 max_stp_off = write_bits == 32 ? 252u : 504u;
+-            if ((off1 % elem_bytes) == 0) {
++            const s32 elem_bytes = static_cast<s32>(write_bits / 8);
++            const s32 min_stp_off = write_bits == 32 ? -256 : -512;
++            const s32 max_stp_off = write_bits == 32 ? 252 : 504;
++            if ((off1 & (elem_bytes - 1)) == 0) {
+                 for (auto it2 = std::next(it); it2 != ctx.block.end(); ++it2) {
+                     IR::Inst* cand = &*it2;
+                     if (is_store_pair_skippable(cand)) {
+@@ -2252,10 +2335,10 @@
+                         ShouldFastmem(ctx, cand).has_value()) {
+                         const auto [base2, off2] = get_base_offset(cand);
+                         if (base2 == base1) {
+-                            if (off2 == off1 + elem_bytes && off1 <= max_stp_off) {
++                            if (off2 == off1 + elem_bytes && off1 >= min_stp_off && off1 <= max_stp_off) {
+                                 ctx.deferred_paired_stores.insert(first);
+                                 ctx.paired_stores.emplace(cand, PairedFastmemStore{first, base1, off1, false});
+-                            } else if (off1 == off2 + elem_bytes && off2 <= max_stp_off) {
++                            } else if (off1 == off2 + elem_bytes && off2 >= min_stp_off && off2 <= max_stp_off) {
+                                 ctx.deferred_paired_stores.insert(first);
+                                 ctx.paired_stores.emplace(cand, PairedFastmemStore{first, base1, off2, true});
+                             }
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -1333,7 +1333,63 @@
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+-    auto Ra = ctx.reg_alloc.ReadReg<bitsize>(args[0]);
++    if constexpr (sub) {
++        if (!overflow_inst && args[0].IsImmediate() && args[0].GetImmediateU64() == 0 &&
++            !args[1].IsImmediate() && args[2].IsImmediate() && args[2].GetImmediateU1()) {
++            auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++            if (nzcv_inst) {
++                using DestReg = std::conditional_t<bitsize == 32, oaknut::WReg, oaknut::XReg>;
++                const bool dead_result = (inst->UseCount() == 0);
++                std::optional<RAReg<DestReg>> Rresult;
++                if (!dead_result) {
++                    Rresult.emplace(ctx.reg_alloc.WriteReg<bitsize>(inst));
++                }
++                auto flags = ctx.reg_alloc.WriteFlags(nzcv_inst);
++                if (Rresult) {
++                    RegAlloc::Realize(*Rresult, Rb, flags);
++                } else {
++                    RegAlloc::Realize(Rb, flags);
++                }
++                const DestReg rd = dead_result ? Rzr<bitsize>() : *Rresult.value();
++                code.SUBS(rd, Rzr<bitsize>(), *Rb);
++            } else {
++                auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++                RegAlloc::Realize(Rresult, Rb);
++                code.SUB(*Rresult, Rzr<bitsize>(), *Rb);
++            }
++            return;
++        }
++    }
++
++    const bool swap_operands = !sub && !overflow_inst && args[0].IsImmediate() && !args[1].IsImmediate();
++    auto& arg_a = swap_operands ? args[1] : args[0];
++    auto& arg_b = swap_operands ? args[0] : args[1];
++
++    if (!overflow_inst && !nzcv_inst && !arg_a.IsImmediate() && arg_b.IsImmediate() && args[2].IsImmediate()) {
++        const u64 imm = arg_b.GetImmediateU64();
++        const bool eff_sub = args[2].GetImmediateU1();
++        const u64 raw_imm = eff_sub ? (sub ? imm : ~imm) : (sub ? ~imm : imm);
++        const u64 uimm = (bitsize == 32) ? static_cast<u32>(raw_imm) : raw_imm;
++        if (uimm == 0) {
++            ctx.reg_alloc.DefineAsExisting(inst, arg_a);
++            return;
++        }
++        const u64 neg_imm = (bitsize == 32) ? static_cast<u32>(0u - static_cast<u32>(uimm)) : (0ull - uimm);
++        auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++        auto Ra = ctx.reg_alloc.ReadReg<bitsize>(arg_a);
++        RegAlloc::Realize(Rresult, Ra);
++        if (oaknut::AddSubImm::is_valid(uimm)) {
++            eff_sub ? code.SUB(Rresult, *Ra, uimm) : code.ADD(Rresult, *Ra, uimm);
++        } else if (oaknut::AddSubImm::is_valid(neg_imm)) {
++            eff_sub ? code.ADD(Rresult, *Ra, neg_imm) : code.SUB(Rresult, *Ra, neg_imm);
++        } else {
++            code.MOV(Rscratch0<bitsize>(), uimm);
++            eff_sub ? code.SUB(Rresult, *Ra, Rscratch0<bitsize>()) : code.ADD(Rresult, *Ra, Rscratch0<bitsize>());
++        }
++        return;
++    }
++
++    auto Ra = ctx.reg_alloc.ReadReg<bitsize>(arg_a);
+ 
+     if (overflow_inst) {
+         // There is a limited set of circumstances where this is required, so assert for this.
+@@ -1342,7 +1398,7 @@
+         ASSERT(args[2].IsImmediate() && args[2].GetImmediateU1() == false);
+ 
+         auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
+-        auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++        auto Rb = ctx.reg_alloc.ReadReg<bitsize>(arg_b);
+         auto Woverflow = ctx.reg_alloc.WriteW(overflow_inst);
+         ctx.reg_alloc.SpillFlags();
+         RegAlloc::Realize(Rresult, Ra, Rb, Woverflow);
+@@ -1358,8 +1414,8 @@
+         }
+         auto dest = [&]() -> DestReg { return dead_result ? Rzr<bitsize>() : *Rresult.value(); };
+ 
+-        if (args[1].IsImmediate()) {
+-            const u64 imm = args[1].GetImmediateU64();
++        if (arg_b.IsImmediate()) {
++            const u64 imm = arg_b.GetImmediateU64();
+ 
+             if (args[2].IsImmediate()) {
+                 auto flags = ctx.reg_alloc.WriteFlags(nzcv_inst);
+@@ -1394,7 +1450,7 @@
+                 }
+             }
+         } else {
+-            auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++            auto Rb = ctx.reg_alloc.ReadReg<bitsize>(arg_b);
+ 
+             if (args[2].IsImmediate()) {
+                 auto flags = ctx.reg_alloc.WriteFlags(nzcv_inst);
+@@ -1432,8 +1488,8 @@
+         }
+     } else {
+         auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
+-        if (args[1].IsImmediate()) {
+-            const u64 imm = args[1].GetImmediateU64();
++        if (arg_b.IsImmediate()) {
++            const u64 imm = arg_b.GetImmediateU64();
+ 
+             RegAlloc::Realize(Rresult, Ra);
+ 
+@@ -1458,7 +1514,7 @@
+                 }
+             }
+         } else {
+-            auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++            auto Rb = ctx.reg_alloc.ReadReg<bitsize>(arg_b);
+ 
+             RegAlloc::Realize(Rresult, Ra, Rb);
+ 
+@@ -1682,7 +1738,10 @@
+     }
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    auto Ra = ctx.reg_alloc.ReadReg<bitsize>(args[0]);
++    const bool swap_operands = args[0].IsImmediate() && !args[1].IsImmediate();
++    auto& arg_a = swap_operands ? args[1] : args[0];
++    auto& arg_b = swap_operands ? args[0] : args[1];
++    auto Ra = ctx.reg_alloc.ReadReg<bitsize>(arg_a);
+ 
+     if constexpr (!std::is_same_v<EmitFn2, std::nullptr_t>) {
+         const auto nz_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZFromOp);
+@@ -1699,7 +1758,7 @@
+             }
+             auto Wflags = ctx.reg_alloc.WriteFlags(flag_inst);
+ 
+-            if (args[1].IsImmediate()) {
++            if (arg_b.IsImmediate()) {
+                 if (Rresult) {
+                     RegAlloc::Realize(*Rresult, Ra, Wflags);
+                 } else {
+@@ -1707,9 +1766,9 @@
+                 }
+                 DestReg rd = dead_result ? Rzr<bitsize>() : *Rresult.value();
+                 DestReg rn = *Ra;
+-                MaybeBitImm<bitsize>(code, args[1].GetImmediateU64(), [&](const auto& b) { emit_with_flags(rd, rn, b); });
++                MaybeBitImm<bitsize>(code, arg_b.GetImmediateU64(), [&](const auto& b) { emit_with_flags(rd, rn, b); });
+             } else {
+-                auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++                auto Rb = ctx.reg_alloc.ReadReg<bitsize>(arg_b);
+                 if (Rresult) {
+                     RegAlloc::Realize(*Rresult, Ra, Rb, Wflags);
+                 } else {
+@@ -1726,12 +1785,12 @@
+     }
+ 
+     auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
+-    if (args[1].IsImmediate()) {
++    if (arg_b.IsImmediate()) {
+         RegAlloc::Realize(Rresult, Ra);
+ 
+-        MaybeBitImm<bitsize>(code, args[1].GetImmediateU64(), [&](const auto& b) { emit_without_flags(Rresult, Ra, b); });
++        MaybeBitImm<bitsize>(code, arg_b.GetImmediateU64(), [&](const auto& b) { emit_without_flags(Rresult, Ra, b); });
+     } else {
+-        auto Rb = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++        auto Rb = ctx.reg_alloc.ReadReg<bitsize>(arg_b);
+         RegAlloc::Realize(Rresult, Ra, Rb);
+ 
+         emit_without_flags(Rresult, Ra, Rb);

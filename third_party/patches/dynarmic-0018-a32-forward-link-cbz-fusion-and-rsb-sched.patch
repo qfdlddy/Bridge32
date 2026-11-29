@@ -1,0 +1,259 @@
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -7,6 +7,7 @@
+ 
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include <oaknut/oaknut.hpp>
+@@ -102,6 +103,12 @@
+     tsl::robin_map<const IR::Inst*, FusedShiftedOp> fused_shifted_ops;
+     tsl::robin_map<const IR::Inst*, FusedMulAddOp> fused_mul_adds;
+ 
++    // Block-local Thumb CBZ/CBNZ fusion: bypass IsZero32 + StackLayout::check_bit round-trip
++    // by testing the source register directly in EmitA32Terminal(CheckBit).
++    const IR::Inst* fused_check_bit_is_zero = nullptr;
++    const IR::Inst* fused_check_bit_set = nullptr;
++    std::optional<oaknut::WReg> direct_check_bit_reg;
++
+     FP::FPCR FPCR(bool fpcr_controlled = true) const {
+         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
+         if (fpcr_controlled) {
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -198,6 +198,7 @@
+ void EmitStorePinnedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>& pinned);
+ void PrepareA32RegStatePairing(EmitContext& ctx);
+ void PrepareAluFusion(EmitContext& ctx);
++void PrepareCheckBitFusion(EmitContext& ctx);
+ 
+ template<IR::Opcode op>
+ void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -61,13 +61,12 @@
+     const IR::LocationDescriptor target{args[0].GetImmediateU64()};
+ 
+     code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
++    EmitBlockLinkRelocation(code, ctx, target, BlockRelocationType::MoveToScratch1);
++    code.MOV(Xscratch0, target.Value());
+     code.ADD(Wscratch2, Wscratch2, sizeof(RSBEntry));
+     code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+     code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+     code.ADD(Xscratch2, SP, Xscratch2);
+-
+-    code.MOV(Xscratch0, target.Value());
+-    EmitBlockLinkRelocation(code, ctx, target, BlockRelocationType::MoveToScratch1);
+     code.STP(Xscratch0, Xscratch1, Xscratch2, offsetof(StackLayout, rsb));
+ }
+ 
+@@ -219,6 +218,7 @@
+     PrepareFastmemCoalescing(ctx);
+     PrepareA32RegStatePairing(ctx);
+     PrepareAluFusion(ctx);
++    PrepareCheckBitFusion(ctx);
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+ 
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -166,6 +166,61 @@
+     }
+ }
+ 
++void PrepareCheckBitFusion(EmitContext& ctx) {
++    if (ctx.conf.very_verbose_debugging_output) {
++        return;
++    }
++
++    const bool is_check_bit_term = boost::apply_visitor(
++        [](const auto& t) { return std::is_same_v<std::decay_t<decltype(t)>, IR::Term::CheckBit>; },
++        ctx.block.GetTerminal());
++    if (!is_check_bit_term) {
++        return;
++    }
++
++    auto is_skipped = [&](const IR::Inst* inst) -> bool {
++        return ctx.skipped_folded_adds.count(inst) != 0 ||
++               ctx.skipped_paired_loads.count(inst) != 0 ||
++               ctx.deferred_paired_stores.count(inst) != 0 ||
++               ctx.skipped_paired_reg_ops.count(inst) != 0 ||
++               ctx.skipped_fused_alu.count(inst) != 0;
++    };
++
++    IR::Inst* last_active = nullptr;
++    for (auto& inst_ref : ctx.block) {
++        IR::Inst* inst = &inst_ref;
++        if (is_skipped(inst)) {
++            continue;
++        }
++        const IR::Opcode op = inst->GetOpcode();
++        if (op == IR::Opcode::Void || op == IR::Opcode::Identity) {
++            continue;
++        }
++        last_active = inst;
++    }
++
++    if (last_active == nullptr || last_active->GetOpcode() != IR::Opcode::A32SetCheckBit) {
++        return;
++    }
++
++    const IR::Value bit_arg = last_active->GetArg(0);
++    if (bit_arg.IsImmediate()) {
++        return;
++    }
++    IR::Inst* iz = bit_arg.GetInst();
++    if (iz->GetOpcode() != IR::Opcode::IsZero32 || iz->UseCount() != 1 || is_skipped(iz)) {
++        return;
++    }
++    const IR::Value src_val = iz->GetArg(0);
++    if (src_val.IsImmediate() || is_skipped(src_val.GetInst())) {
++        return;
++    }
++
++    ctx.fused_check_bit_is_zero = iz;
++    ctx.fused_check_bit_set = last_active;
++    ctx.skipped_fused_alu.insert(iz);
++}
++
+ u8 RequiredNzcvMask(IR::Cond cond) {
+     // Bitmask: N=8, Z=4, C=2, V=1.
+     switch (cond) {
+@@ -237,6 +292,17 @@
+ }
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
++    if (!ctx.conf.enable_cycle_counting && !is_single_step &&
++        ctx.conf.HasOptimization(OptimizationFlag::BlockLinking)) {
++        const u32 init_pc = A32::LocationDescriptor{initial_location}.PC();
++        const u32 end_pc = A32::LocationDescriptor{ctx.block.EndLocation()}.PC();
++        const u32 next_pc = A32::LocationDescriptor{terminal.next}.PC();
++        if (end_pc > init_pc && next_pc >= end_pc && (next_pc - init_pc) <= 0x10000u) {
++            EmitA32Terminal(code, ctx, IR::Term::LinkBlockFast{terminal.next}, initial_location, is_single_step);
++            return;
++        }
++    }
++
+     EmitSetUpperLocationDescriptor(code, ctx, terminal.next, initial_location);
+ 
+     oaknut::Label fail;
+@@ -277,18 +343,17 @@
+     if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+         oaknut::Label fail;
+ 
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
++        // Issue both independent loads together; rsb_ptr is kept pre-masked on store.
++        code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+         code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+-        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+         code.ADD(X2, SP, Xscratch2);
++        code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+         code.SUB(Wscratch2, Wscratch2, sizeof(RSBEntry));
++        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+         code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+ 
+-        code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+-
+-        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+-        static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
+-        code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+-
+         code.CMP(X0, Xscratch0);
+         code.B(NE, fail);
+         code.BR(Xscratch1);
+@@ -320,8 +385,13 @@
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     oaknut::Label fail;
+-    code.LDRB(Wscratch0, SP, offsetof(StackLayout, check_bit));
+-    code.CBZ(Wscratch0, fail);
++    if (ctx.direct_check_bit_reg) {
++        code.CBNZ(*ctx.direct_check_bit_reg, fail);
++        ctx.direct_check_bit_reg.reset();
++    } else {
++        code.LDRB(Wscratch0, SP, offsetof(StackLayout, check_bit));
++        code.CBZ(Wscratch0, fail);
++    }
+     EmitA32Terminal(code, ctx, terminal.then_, initial_location, is_single_step);
+     code.l(fail);
+     EmitA32Terminal(code, ctx, terminal.else_, initial_location, is_single_step);
+@@ -347,7 +417,12 @@
+ 
+ void EmitA32ConditionFailedTerminal(oaknut::CodeGenerator& code, EmitContext& ctx) {
+     const A32::LocationDescriptor location{ctx.block.Location()};
+-    EmitA32Terminal(code, ctx, IR::Term::LinkBlock{ctx.block.ConditionFailedLocation()}, location.SetSingleStepping(false), location.SingleStepping());
++    const A32::LocationDescriptor failed_location{ctx.block.ConditionFailedLocation()};
++    if (!ctx.conf.enable_cycle_counting && failed_location.PC() > location.PC()) {
++        EmitA32Terminal(code, ctx, IR::Term::LinkBlockFast{ctx.block.ConditionFailedLocation()}, location.SetSingleStepping(false), location.SingleStepping());
++    } else {
++        EmitA32Terminal(code, ctx, IR::Term::LinkBlock{ctx.block.ConditionFailedLocation()}, location.SetSingleStepping(false), location.SingleStepping());
++    }
+ }
+ 
+ void EmitA32CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, oaknut::Label& end) {
+@@ -368,6 +443,14 @@
+ 
+ template<>
+ void EmitIR<IR::Opcode::A32SetCheckBit>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (inst == ctx.fused_check_bit_set && ctx.fused_check_bit_is_zero != nullptr) {
++        auto src_arg = ctx.reg_alloc.MakeReadArg(ctx.fused_check_bit_is_zero->GetArg(0));
++        auto Wsrc = ctx.reg_alloc.ReadW(src_arg);
++        RegAlloc::Realize(Wsrc);
++        ctx.direct_check_bit_reg = *Wsrc;
++        return;
++    }
++
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     if (args[0].IsImmediate()) {
+--- a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+@@ -84,13 +84,12 @@
+         code.ORR(X0, X0, X1);
+ 
+         code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+-        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+         code.ADD(X2, SP, Xscratch2);
++        code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+         code.SUB(Wscratch2, Wscratch2, sizeof(RSBEntry));
++        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+         code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+ 
+-        code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+-
+         code.CMP(X0, Xscratch0);
+         code.B(NE, fail);
+         code.BR(Xscratch1);
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -644,6 +644,10 @@
+         oaknut::Label l_this, l_addr, l_miss;
+ 
+         code.LDR(Wscratch0, Xhalt);
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
++        code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.LDR(Xscratch1, Xstate, offsetof(A32JitState, fast_dispatch_table));
+         code.CBNZ(Wscratch0, return_from_run_code);
+ 
+         if (conf.enable_cycle_counting) {
+@@ -651,16 +655,11 @@
+             code.B(LE, return_from_run_code);
+         }
+ 
+-        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+-        static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
+-        code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+-
+         code.EOR(Xscratch0, X0, X0, LSR, 14);
+         code.EOR(Xscratch0, Xscratch0, X0, LSR, 28);
+         static_assert(fast_dispatch_table_size == (1u << 14));
+         static_assert(sizeof(FastDispatchEntry) == 16);
+         code.UBFX(Xscratch0, Xscratch0, 1, 14);
+-        code.LDR(Xscratch1, Xstate, offsetof(A32JitState, fast_dispatch_table));
+         code.ADD(Xscratch1, Xscratch1, Xscratch0, LSL, 4);
+ 
+         code.LDP(X1, Xscratch2, Xscratch1);

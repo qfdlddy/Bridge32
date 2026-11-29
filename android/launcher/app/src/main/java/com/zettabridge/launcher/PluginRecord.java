@@ -43,6 +43,27 @@ final class PluginRecord {
     boolean unityMt = false;
     /** Every ABI directory found under lib/ in the APK. */
     final Set<String> abis = new TreeSet<>();
+
+    /**
+     * Expansion files this plugin imported into the launcher's OBB root, by stored name. The
+     * framework keeps one OBB directory per package and the guest derives that same directory
+     * itself, so the files are shared with every other plugin and cannot be deleted by scanning;
+     * this list is what a plugin delete removes, and what an import checks against another
+     * plugin's claim.
+     */
+    final List<String> obbNames = new ArrayList<>();
+
+    /**
+     * Version code of the APK this import published. Import-time only, never persisted: it exists
+     * so an expansion file named for a different release can be reported while importing.
+     */
+    long apkVersionCode;
+
+    /**
+     * Import-time notes the library screen shows once, such as an expansion file that names a
+     * different versionCode than the APK. Not persisted: they describe one import.
+     */
+    final List<String> importNotes = new ArrayList<>();
     /**
      * Import-time symbol precheck: "libgame.so: symbol" for strong undefined names the guest
      * cannot resolve. A guest library is linked with BIND_NOW, so each of these stops the whole
@@ -120,6 +141,17 @@ final class PluginRecord {
         return text.toString();
     }
 
+    /** Import notes as one toast-sized block, or null when the import had nothing to report. */
+    String importWarning() {
+        if (importNotes.isEmpty()) return null;
+        StringBuilder text = new StringBuilder();
+        for (String note : importNotes) {
+            if (text.length() > 0) text.append('\n');
+            text.append(note);
+        }
+        return text.toString();
+    }
+
     synchronized Bitmap icon() {
         if (!iconLoaded) {
             iconLoaded = true;
@@ -144,6 +176,7 @@ final class PluginRecord {
         p.setProperty("unsafeFp", Boolean.toString(unsafeFp));
         p.setProperty("unityMt", Boolean.toString(unityMt));
         if (!symbolProblems.isEmpty()) p.setProperty("symbolProblems", String.join("\n", symbolProblems));
+        if (!obbNames.isEmpty()) p.setProperty(PluginFiles.OBB_NAMES_KEY, String.join("\n", obbNames));
         java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
         p.store(buffer, "ZettaBridge plugin");
         PluginFiles.copyAtomic(new java.io.ByteArrayInputStream(buffer.toByteArray()), new File(dir, "meta.properties"));
@@ -183,6 +216,12 @@ final class PluginRecord {
         if (problems != null && !problems.isEmpty()) {
             for (String problem : problems.split("\n")) {
                 if (!problem.isEmpty()) r.symbolProblems.add(problem);
+            }
+        }
+        final String obbs = p.getProperty(PluginFiles.OBB_NAMES_KEY);
+        if (obbs != null && !obbs.isEmpty()) {
+            for (String obb : obbs.split("\n")) {
+                if (!obb.isEmpty()) r.obbNames.add(obb);
             }
         }
         // Phase 0 arm64 imports are already complete. Old 32-bit records must be reimported so

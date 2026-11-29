@@ -97,7 +97,7 @@ done:
 
 static int proxy_path(char* out, size_t size) {
     Dl_info info;
-    if (dladdr((void*)&JNI_OnLoad, &info) == 0 || info.dli_fname == NULL || info.dli_fname[0] != '/') {
+    if (dladdr((void*)&proxy_path, &info) == 0 || info.dli_fname == NULL || info.dli_fname[0] != '/') {
         log_error("cannot find the proxy path with dladdr");
         return 0;
     }

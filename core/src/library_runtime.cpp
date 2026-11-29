@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "zb/log.h"
+#include "zb/platform_compat_hostcalls.h"
 #include "zb/runtime_report.h"
 
 namespace zb {
@@ -77,6 +78,7 @@ struct LibraryRuntime::Impl {
     std::atomic<std::uint32_t> guest_gl_epoch_addr{0};
     std::atomic<std::uint32_t> gl_delete_epoch{1};
     std::atomic<std::uint32_t> guest_gl_delete_epoch_addr{0};
+    std::atomic<bool> guest_gl_epochs_split{false};
     bool started = false;
     bool ready = false;
     bool finished = false;
@@ -210,7 +212,11 @@ struct LibraryRuntime::Impl {
     void serve(GuestThread& thread) {
         for (;;) {
             const std::uint32_t token = thread.park_token();
-            if (thread.has_pending_signals(thread.sigmask)) {
+            if (process.exiting()) {
+                thread.regs()[0] = 1;
+                return;
+            }
+            if (thread.has_pending_signals(thread.sigmask.load(std::memory_order_acquire))) {
                 thread.regs()[0] = ZB_SERVICE_AGAIN;
                 return;
             }
@@ -270,11 +276,12 @@ struct LibraryRuntime::Impl {
             }
             record = slot;
         }
-        bool detached = false;
+        // Detach before publishing into `available` so host signals landing on this host thread
+        // route to the process signal target instead of racing with borrow() acquiring the lease.
+        Process::set_current_thread(nullptr);
         for (;;) {
             const std::uint32_t token = thread.park_token();
             bool published = false;
-            bool leased = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (record->state == ParkedCarrier::State::Released) {
@@ -282,11 +289,20 @@ struct LibraryRuntime::Impl {
                     break;
                 }
                 if (record->state == ParkedCarrier::State::Available) {
-                    if (thread.has_pending_signals(thread.sigmask)) {
+                    if (process.exiting() || finished) {
                         if (record->listed) {
                             std::erase(available, record);
                             record->listed = false;
                         }
+                        carriers.erase(&thread);
+                        break;
+                    }
+                    if (thread.has_pending_signals(thread.sigmask.load(std::memory_order_acquire))) {
+                        if (record->listed) {
+                            std::erase(available, record);
+                            record->listed = false;
+                        }
+                        Process::set_current_thread(&thread);
                         thread.regs()[0] = ZB_SERVICE_AGAIN;
                         return true;
                     }
@@ -295,20 +311,12 @@ struct LibraryRuntime::Impl {
                         record->listed = true;
                         published = true;
                     }
-                } else {
-                    leased = true;
                 }
             }
             if (published) carrier_cv.notify_all();
-            if (leased && !detached) {
-                // Host signals landing on this host thread go to the process signal target
-                // while the carrier's identity runs on the borrower.
-                Process::set_current_thread(nullptr);
-                detached = true;
-            }
             thread.park(token);
         }
-        if (detached) Process::set_current_thread(&thread);
+        Process::set_current_thread(&thread);
         thread.regs()[0] = 0;
         return true;
     }
@@ -332,12 +340,38 @@ struct LibraryRuntime::Impl {
         guest_gl_epoch_addr.store(addr, std::memory_order_release);
 
         const std::uint32_t del_addr = thread.regs()[1];
+        const std::uint32_t struct_size = thread.regs()[2];
         if (del_addr != 0 && (del_addr & 3u) == 0) {
-            std::uint8_t* del_ptr = process.memory().host_ptr(del_addr, sizeof(std::uint32_t), kPageWrite);
+            std::uint8_t* del_ptr =
+                process.memory().host_ptr(del_addr, sizeof(std::uint32_t), kPageRead | kPageWrite);
             if (del_ptr != nullptr) {
+                auto* word = reinterpret_cast<std::uint32_t*>(del_ptr);
                 const std::uint32_t del_current = gl_delete_epoch.load(std::memory_order_acquire);
-                __atomic_store_n(reinterpret_cast<std::uint32_t*>(del_ptr), del_current, __ATOMIC_RELEASE);
+                std::uint32_t existing = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+                while (existing < del_current) {
+                    if (__atomic_compare_exchange_n(word, &existing, del_current, false,
+                                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                        break;
+                    }
+                }
                 guest_gl_delete_epoch_addr.store(del_addr, std::memory_order_release);
+            }
+        }
+        if (struct_size == sizeof(zb_gl_epochs)) {
+            std::uint8_t* ep_ptr =
+                process.memory().host_ptr(addr, sizeof(zb_gl_epochs), kPageRead | kPageWrite);
+            if (ep_ptr != nullptr) {
+                auto* ep = reinterpret_cast<zb_gl_epochs*>(ep_ptr);
+                const std::uint32_t del_current = gl_delete_epoch.load(std::memory_order_acquire);
+                std::uint32_t prog_existing = __atomic_load_n(&ep->prog_delete_epoch, __ATOMIC_ACQUIRE);
+                while (prog_existing < del_current) {
+                    if (__atomic_compare_exchange_n(&ep->prog_delete_epoch, &prog_existing,
+                                                    del_current, false, __ATOMIC_RELEASE,
+                                                    __ATOMIC_ACQUIRE)) {
+                        break;
+                    }
+                }
+                guest_gl_epochs_split.store(true, std::memory_order_release);
             }
         }
         thread.regs()[0] = 0;
@@ -346,26 +380,48 @@ struct LibraryRuntime::Impl {
 
     bool register_gl_batch(GuestThread& thread) {
         const std::uint32_t addr = thread.regs()[0];
+        const std::uint32_t slot_addr = thread.regs()[1];
+        const auto record_slot = [&] {
+            if (slot_addr != 0 && (slot_addr & 3u) == 0 &&
+                process.memory().host_ptr(slot_addr, 16, kPageRead | kPageWrite) != nullptr) {
+                thread.add_gl_slot_addr(slot_addr);
+            }
+        };
         if ((addr & 3u) != 0) {
             thread.regs()[0] = 0xFFFFFFFFu;
+            thread.regs()[1] = 0;
             return true;
         }
+        const std::uint32_t existing = thread.gl_batch_addr();
+        if (existing != 0 && existing != addr &&
+            process.memory().host_ptr(existing, sizeof(zb_gl_batch_header),
+                                      kPageRead | kPageWrite) != nullptr) {
+            // Keep the single per-thread batch buffer already owned by the other GL stub library
+            // (e.g. libGLESv2 + libGLESv1_CM loaded together) so commands stay strictly FIFO,
+            // while still recording this second library's TLS slot so both are released on exit.
+            record_slot();
+            thread.regs()[0] = 0;
+            thread.regs()[1] = existing;
+            return true;
+        }
+        const std::uint64_t epoch = process.memory().protection_epoch();
         std::uint8_t* ptr = process.memory().host_ptr(addr, sizeof(zb_gl_batch_header), kPageRead | kPageWrite);
         if (ptr == nullptr) {
             thread.regs()[0] = 0xFFFFFFFFu;
+            thread.regs()[1] = 0;
             return true;
         }
-        auto* hdr = reinterpret_cast<zb_gl_batch_header*>(ptr);
-        hdr->count = 0;
-        hdr->used_words = 0;
-        thread.set_gl_batch_addr(addr);
-        thread.set_gl_batch_host_ptr(ptr);
-        const std::uint32_t slot_addr = thread.regs()[1];
-        if (slot_addr != 0 && (slot_addr & 3u) == 0 &&
-            process.memory().host_ptr(slot_addr, 16, kPageRead | kPageWrite) != nullptr) {
-            thread.set_gl_slot_addr(slot_addr);
+        if (existing != addr) {
+            auto* hdr = reinterpret_cast<zb_gl_batch_header*>(ptr);
+            hdr->count = 0;
+            hdr->used_words = 0;
+            hdr->pending_active_tex = 0;
         }
+        thread.set_gl_batch_addr(addr);
+        thread.set_gl_batch_host_ptr(ptr, epoch);
+        record_slot();
         thread.regs()[0] = 0;
+        thread.regs()[1] = addr;
         return true;
     }
 
@@ -379,6 +435,9 @@ struct LibraryRuntime::Impl {
                 return chained && chained(index, thread);
             }
             return false;
+        }
+        if (index == ZB_COMPAT_HC_UnsupportedEntryPoint) {
+            process.flush_gl_batch(thread);
         }
         return chained && chained(index, thread);
     }
@@ -397,17 +456,17 @@ struct LibraryRuntime::Impl {
 
     Response submit(std::shared_ptr<Command> command) {
         std::future<Response> future = command->done.get_future();
-        GuestThread* target = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!ready || finished) return {false, std::nullopt, "guest library runtime is not running"};
+            if (!ready || finished || service == nullptr) {
+                return {false, std::nullopt, "guest library runtime is not running"};
+            }
             if (std::this_thread::get_id() == service_id) {
                 return {false, std::nullopt, "guest service request made on the service thread; use call_on_current"};
             }
             commands.push_back(std::move(command));
-            target = service;
+            service->wake();
         }
-        target->wake();
         return future.get();
     }
 };
@@ -470,17 +529,81 @@ bool LibraryRuntime::start(const LibraryRuntimeOptions& options, std::string& er
     if (impl->fast_chained != nullptr) {
         impl->process.set_fast_host_call_handler(&Impl::fast_host_call_entry, impl);
     }
+    impl->process.set_main_teardown_hook([impl] {
+        std::deque<std::shared_ptr<Command>> pending;
+        const std::string msg = exit_message(impl->process.exit_status());
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            impl->service = nullptr;
+            impl->finished = true;
+            if (!impl->ready && impl->startup_error.empty()) impl->startup_error = msg;
+            pending.swap(impl->commands);
+            // Wake every unleased parked carrier under impl->mutex so wait_for_threads() never hangs.
+            for (const auto& [t, rec] : impl->carriers) {
+                if (rec && rec->state == ParkedCarrier::State::Available) t->wake();
+            }
+        }
+        impl->cv.notify_all();
+        impl->carrier_cv.notify_all();
+        for (const auto& command : pending) command->done.set_value({false, std::nullopt, msg});
+    });
+    std::vector<std::string> guest_env = options.guest_environment;
+    const char* const disable_fast_mem = std::getenv("ZB_DISABLE_FAST_MEM");
+    if (disable_fast_mem == nullptr || disable_fast_mem[0] != '1') {
+        bool has_compat = false;
+        for (const std::string& dir : options.guest_library_dirs) {
+            if (!dir.empty() && ::access((dir + "/libzbcompat.so").c_str(), R_OK) == 0) {
+                has_compat = true;
+                break;
+            }
+        }
+        if (!has_compat) {
+            for (const std::string& entry : guest_env) {
+                if (entry.rfind("LD_LIBRARY_PATH=", 0) != 0) continue;
+                std::size_t pos = 16;
+                while (pos <= entry.size()) {
+                    const std::size_t colon = entry.find(':', pos);
+                    const std::string dir =
+                        entry.substr(pos, colon == std::string::npos ? std::string::npos : colon - pos);
+                    if (!dir.empty() && ::access((dir + "/libzbcompat.so").c_str(), R_OK) == 0) {
+                        has_compat = true;
+                        break;
+                    }
+                    if (colon == std::string::npos) break;
+                    pos = colon + 1;
+                }
+                if (has_compat) break;
+            }
+        }
+        if (has_compat) {
+            bool updated = false;
+            for (std::string& entry : guest_env) {
+                if (entry.rfind("LD_PRELOAD=", 0) == 0) {
+                    if (entry.find("libzbcompat.so") == std::string::npos) {
+                        entry = "LD_PRELOAD=libzbcompat.so:" + entry.substr(11);
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) guest_env.emplace_back("LD_PRELOAD=libzbcompat.so");
+        }
+    }
     std::vector<std::string> argv = {options.zbhost, std::to_string(options.target_sdk)};
     if (!options.preload.empty()) argv.push_back(options.preload);
-    impl->runner = std::thread([impl, argv, options] {
-        const int status = impl->process.run(options.zbhost, argv, options.guest_environment);
+    impl->runner = std::thread([impl, argv, options, guest_env = std::move(guest_env)] {
+        const int status = impl->process.run(options.zbhost, argv, guest_env);
         runtime_report().note_guest_exit(exit_message(status));
         std::deque<std::shared_ptr<Command>> pending;
         {
             std::lock_guard<std::mutex> lock(impl->mutex);
+            impl->service = nullptr;
             impl->finished = true;
             if (!impl->ready && impl->startup_error.empty()) impl->startup_error = exit_message(status);
             pending.swap(impl->commands);
+            for (const auto& [t, rec] : impl->carriers) {
+                if (rec && rec->state == ParkedCarrier::State::Available) t->wake();
+            }
         }
         impl->cv.notify_all();
         impl->carrier_cv.notify_all();
@@ -539,7 +662,11 @@ std::optional<GuestResult> LibraryRuntime::call_on_service(std::uint32_t functio
 std::optional<GuestResult> LibraryRuntime::call_on_current(std::uint32_t function, const GuestCall& args) {
     GuestThread* thread = Process::current_thread();
     if (thread == nullptr) return std::nullopt;
-    return impl_->process.call_guest(*thread, function, args);
+    auto result = impl_->process.call_guest(*thread, function, args);
+    if (thread->gl_batch_addr() != 0) {
+        impl_->process.flush_gl_batch(*thread);
+    }
+    return result;
 }
 
 std::unique_ptr<LibraryRuntime::Carrier> LibraryRuntime::borrow(std::string& error) {
@@ -568,12 +695,14 @@ std::unique_ptr<LibraryRuntime::Carrier> LibraryRuntime::borrow(std::string& err
         impl_->available.pop_front();
         record->listed = false;
         record->state = ParkedCarrier::State::Leased;
+        record->thread->leased_carrier.store(true, std::memory_order_release);
         record->thread->wake();
     }
 
     std::unique_ptr<GuestThread> borrower = impl_->process.create_borrower(*record->thread);
     if (!borrower) {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        record->thread->leased_carrier.store(false, std::memory_order_release);
         record->state = ParkedCarrier::State::Released;
         record->thread->wake();
         error = "no Dynarmic processor id is available for a borrower";
@@ -613,6 +742,10 @@ std::size_t LibraryRuntime::guest_thread_count() const {
 
 bool LibraryRuntime::is_borrower(const GuestThread& thread) const {
     return impl_->process.is_borrower(thread);
+}
+
+void LibraryRuntime::add_thread_exit_hook(Process::ThreadExitHook hook) {
+    impl_->process.add_thread_exit_hook(std::move(hook));
 }
 
 LibraryRuntime::Carrier::Carrier(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -659,7 +792,13 @@ std::optional<GuestResult> LibraryRuntime::Carrier::call(std::uint32_t function,
     thread_local const std::int32_t t_host_tid = static_cast<std::int32_t>(::syscall(SYS_gettid));
     const HostTidGuard host_tid_guard(borrower, t_host_tid);
     Process::set_current_thread(borrower);
+    if (borrower->gl_batch_addr() != 0) {
+        state_->impl->process.flush_gl_batch(*borrower, /*sync_context=*/true);
+    }
     auto result = state_->impl->process.call_guest(*borrower, function, args);
+    if (borrower->gl_batch_addr() != 0) {
+        state_->impl->process.flush_gl_batch(*borrower);
+    }
     Process::set_current_thread(previous);
     return result;
 }
@@ -712,12 +851,24 @@ void LibraryRuntime::bump_gl_epoch() {
 
 void LibraryRuntime::bump_gl_delete_epoch() {
     std::lock_guard<std::mutex> lock(impl_->gl_epoch_mutex);
-    const std::uint32_t next = impl_->gl_delete_epoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    impl_->gl_delete_epoch.fetch_add(1, std::memory_order_acq_rel);
+    if (impl_->guest_gl_epochs_split.load(std::memory_order_acquire)) {
+        const std::uint32_t addr = impl_->guest_gl_epoch_addr.load(std::memory_order_acquire);
+        if (addr == 0) return;
+        std::uint8_t* ptr =
+            impl_->process.memory().host_ptr(addr, sizeof(zb_gl_epochs), kPageRead | kPageWrite);
+        if (ptr != nullptr) {
+            auto* ep = reinterpret_cast<zb_gl_epochs*>(ptr);
+            __atomic_fetch_add(&ep->prog_delete_epoch, 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&ep->delete_epoch, 1u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     const std::uint32_t addr = impl_->guest_gl_delete_epoch_addr.load(std::memory_order_acquire);
     if (addr == 0) return;
-    std::uint8_t* ptr = impl_->process.memory().host_ptr(addr, sizeof(std::uint32_t), kPageWrite);
+    std::uint8_t* ptr = impl_->process.memory().host_ptr(addr, sizeof(std::uint32_t), kPageRead | kPageWrite);
     if (ptr != nullptr) {
-        __atomic_store_n(reinterpret_cast<std::uint32_t*>(ptr), next, __ATOMIC_RELEASE);
+        __atomic_fetch_add(reinterpret_cast<std::uint32_t*>(ptr), 1u, __ATOMIC_RELEASE);
     }
 }
 

@@ -192,7 +192,6 @@ glGetPerfQueryInfoINTEL
 glGetPointerv
 glGetPointervKHR
 glGetProgramBinaryOES
-glGetProgramInterfaceiv
 glGetProgramPipelineInfoLog
 glGetProgramPipelineInfoLogEXT
 glGetProgramPipelineiv
@@ -200,9 +199,7 @@ glGetProgramPipelineivEXT
 glGetProgramResourceIndex
 glGetProgramResourceLocation
 glGetProgramResourceLocationIndexEXT
-glGetProgramResourceName
 glGetProgramResourcefvNV
-glGetProgramResourceiv
 glGetQueryObjecti64vEXT
 glGetQueryObjectivEXT
 glGetQueryObjectui64vEXT

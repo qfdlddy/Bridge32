@@ -167,7 +167,7 @@ public final class ZBridge {
 
     /** The channel every translated guest posts into. One channel serves every plugin. */
     public static final String CHANNEL_ID = "zb.plugin";
-    private static final String CHANNEL_NAME = "ZettaBridge";
+    private static final String CHANNEL_NAME = "Bridge32";
     /** Posts a guest notification when the alarm it was given fires (main process). */
     private static final String NOTIFICATION_RELAY = "com.zettabridge.launcher.NotificationRelayReceiver";
     /** Extras of an alarm this class schedules; the receiver reads them back. */

@@ -6,73 +6,65 @@
   OpenGL-Registry and EGL-Registry.
 - Copyright The Khronos Group Inc., SPDX-License-Identifier: Apache-2.0 (the headers are in the
   files themselves).
-- They are the input of `tools/gen_stubs.py`, `tools/gen_gles.py` and `tools/gen_egl.py`, which
-  generate the guest trap stubs and the host-side marshaling.
+- They are the input of `tools/gen_stubs.py`, `tools/gen_gles.py`, `tools/gen_gl1_driver.py`,
+  and `tools/gen_egl.py`, which generate the guest trap stubs and host-side marshaling.
+
+## Android launcher dependencies
+
+- `org.lsposed.hiddenapibypass:hiddenapibypass:6.1` (Apache-2.0): lifts hidden API restrictions
+  for framework hooks in the `:guest` process.
+- `com.android.tools.build:apksig:8.7.3` (Apache-2.0): pure-Java v1/v2/v3 APK signer used by the
+  on-device standalone APK exporter.
 
 ## dynarmic
 
 - Source: https://github.com/Vita3K/dynarmic (git submodule `third_party/dynarmic`)
-- Pinned commit: `86458a0bd369d63ba4c2ef812cacbb6c9080c065` ("fix compilation with Clang 20")
+- Base pinned commit: `86458a0bd369d63ba4c2ef812cacbb6c9080c065` ("fix compilation with Clang 20")
 - License: 0BSD
-- Local patches: `third_party/patches/dynarmic-*.patch`, applied on top of the pin.
+- Patch series & notes: `third_party/patches/dynarmic-0001-*.patch` through
+  `third_party/patches/dynarmic-0030-*.patch`.
 
-Apply after cloning or updating the submodule:
+### Upstream baseline patches (`0001` – `0002`)
 
-```
-git submodule update --init; git -C third_party/dynarmic apply ../patches/dynarmic-0001-thumb32-armv8.patch ../patches/dynarmic-0002-asimd-narrowing.patch
-```
+1. **`dynarmic-0001-thumb32-armv8.patch`** — Adds ARMv8 AArch32 T32 load-acquire / store-release
+   instructions (`LDAB`, `LDAH`, `LDAEX*`, `STLB`, `STLH`, `STLEX*`), T32 `CRC32{B,H,W}` /
+   `CRC32C{B,H,W}`, and precise memory aborts (`A32AddressSpace::GenerateIR` skips
+   `A32GetSetElimination` when `check_halt_on_memory_access` is enabled).
+2. **`dynarmic-0002-asimd-narrowing.patch`** — Implements A32 ASIMD high-half narrowing
+   add/subtract (`VADDHN`, `VRADDHN`, `VSUBHN`, `VRSUBHN`).
 
-### dynarmic-0001-thumb32-armv8.patch
+### Fork optimization & shared-cache patches (`0003` – `0030`)
 
-Adds ARMv8 AArch32 T32 instructions that the A32 decoder already had.
+These patches extend Dynarmic's A32 frontend and ARM64 backend for multi-threaded Android games
+and are tracked in `third_party/patches/` (note: `0007`–`0017` are summary patch headers whose
+changes are present directly in the `third_party/dynarmic` tree; `0001`–`0006` and `0018`–`0030`
+contain full unified diffs):
 
-1. The "load acquire" / "store release" family:
-`LDAB`, `LDAH`, `LDAEX`, `LDAEXB`, `LDAEXH`, `LDAEXD`, `STLB`, `STLH`, `STLEX`, `STLEXB`,
-`STLEXH`, `STLEXD`. The A32 (ARM-mode) decoder already had all of them, and T32 had only
-`LDA` and `STL`.
-
-- **Semantics.** `LDA*`/`STL*` are plain loads/stores; `LDAEX*`/`STLEX*` behave like
-  `LDREX*`/`STREX*`.
-- **Encodings.** Taken from the NDK r29 assembler (`clang --target=armv8a`, then
-  `llvm-objdump --triple=thumbv8a`), for example `ldab r1,[r3]` = `e8d3 1f8f`,
-  `ldaexh r1,[r3]` = `e8d3 1fdf`, `stlexd r4,r1,r2,[r3]` = `e8c3 12f4`.
-2. `CRC32{B,H,W}` and `CRC32C{B,H,W}` (`FAC n F d 10zz m` / `FAD n F d 10zz m`), reusing the
-   A32 `CRC32Variant`. scudo in the GSI libc computes chunk checksums with `crc32cw`
-   unconditionally, so every `malloc` needs it.
-
-3. **Precise memory aborts in A32 on arm64.** `A32AddressSpace::GenerateIR` now skips
-   `A32GetSetElimination` when `check_halt_on_memory_access` is set, as
-   `A64AddressSpace` already did. Without it, a halted block leaves guest registers
-   written by earlier instructions of the block uncommitted.
-
-- **Why the family is needed.** The GSI's arm32 bionic is built for armv8-a and uses these
-  instructions heavily (the linker alone has ~1000 of them).
-  `__libc_arc4random_ready()` (LDAB) and `pthread_mutex_lock()` (LDAEXH) run during
-  linker startup, so without this patch every dynamic guest dies with an undefined
-  instruction.
-
-Other ARMv8 instructions found in the sysroot and their Dynarmic status:
-- VFPv8 (`VSEL`, `VRINT*`, `VCVT{A,N,P,M}`, `VMAXNM`/`VMINNM`) and AES/SHA256: supported.
-- SHA1 is decoded as UNDEFINED; it is only used when `AT_HWCAP2` advertises it, and zbrun
-  reports `AT_HWCAP2 = 0`.
-- T32 `HLT` is missing; it appears only on fatal-error paths.
-
-### dynarmic-0002-asimd-narrowing.patch
-
-Implements the four Advanced SIMD "add/subtract returning high half" instructions the A32
-decoder listed but had commented out: `VADDHN`, `VRADDHN`, `VSUBHN`, `VRSUBHN`.
-
-Each reads two 128-bit sources of 2N-bit elements and writes a 64-bit result of N-bit
-elements, where the result element is bits `<2N-1:N>` of the 2N-bit sum or difference; the
-rounding variants add `1 << (N-1)` to that 2N-bit value first. `HighNarrowingOperation` in
-`asimd_three_regs.cpp` builds this from `VectorAdd`/`VectorSub`, an optional broadcast
-round constant, `VectorLogicalShiftRight` and `VectorNarrow`, the same way the A64 frontend
-implements `ADDHN`/`RADDHN`/`SUBHN`/`RSUBHN`.
-
-Flutter's Skia premultiplies decoded PNG alpha with `vraddhn.i16`, so without this patch
-image decoding dies with an undefined instruction. `guest/tests/asimd_narrow_static.c`
-covers all four at every element size, including the rounding boundary, the carry out of
-the 2N-bit sum and a borrow.
-
-The remaining commented-out A32 ASIMD entries are `VQRSHL`, `VQDMLAL`, `VQDMULL` and
-`VQDMLAL_scalar`.
+- **`0003-relaxed-halt-poll`**: Relaxed atomic halt-reason polling.
+- **`0004-skip-empty-invalidate`**: Skip empty range invalidations.
+- **`0005-arm64-ignore-standard-fpcr`**: Honor `Unsafe_IgnoreStandardFPCRValue` on ARM64.
+- **`0006-skip-verification-in-release`**: Skip IR verification passes in Release builds.
+- **`0007-arm64-lockfree-exclusive`**: Lock-free `LDAXR`/`STLXR` exclusive monitor under `Unsafe_IgnoreGlobalMonitor`.
+- **`0008-targeted-relink-icache-flush`**: Flush only patched icache lines on relink.
+- **`0009-decouple-a32-thread-bindings`**: Decouple A32 code emission from thread-specific state.
+- **`0010-shared-code-cache`**: Thread-safe 128 MiB `SharedCodeCache`, lock-free fastmem lookup, and safepoint `ClearCache`.
+- **`0011-a32-host-nzcv-and-fastmem-flags`**: Host `NZCV` reuse across `EmitA32Cond` and fastmem `SpillFlags` removal.
+- **`0012-a32-pin-hot-guest-regs`**: Pin 7 hot ARM32 GPRs (`r0..r4, sp, lr`).
+- **`0013-a32-vfp64-and-fastmem-coalescing`**: 64-bit VFP optimization and fastmem `LDP`/`STP` coalescing.
+- **`0014-arm64-regalloc-lru-move-elim-and-nzcv`**: Deterministic LRU regalloc, move elimination, and `FCSEL`.
+- **`0015-a32-pc-alignment-rsb32-and-fast-dispatch`**: 8-byte aligned `(r15, upper)`, 3-insn `FastDispatch`, and RSB tuning.
+- **`0016-a32-xstate-reg-ldp-stp-pairing`**: `Xstate` register-file `LDP`/`STP` pairing.
+- **`0017-arm64-wzr-cmp-shifted-alu-and-madd-fusion`**: `WZR` `CMP`/`CMN`/`TST`, shifted-ALU, and `MADD`/`MSUB` fusion.
+- **`0018-a32-forward-link-cbz-fusion-and-rsb-sched`**: Short forward `LinkBlockFast`, Thumb `CBZ`/`CBNZ` fusion, and RSB scheduling.
+- **`0019-arm64-fpr-imm-fastmem-bidir-and-ubfx-sbfx`**: Direct FPR immediate fastmem, bidirectional `LDP`/`STP`, and `UBFX`/`SBFX` fusion.
+- **`0020-a32-bx-x0-forward-and-fpr-bank-cvt-zext`**: `A32BXWritePC -> PopRSBHint` `X0` forwarding and direct scalar FPR `ZeroExtendLongToQuad` / `FCVT*`.
+- **`0021-arm64-fastmem-cache-wzr-cset-and-ldrsb`**: `Xscratch1` base-pointer cache whitelist, `WZR`/`XZR` fastmem stores, `CSET`/`CSETM`, and `LDRSB`/`LDRSH` fusion.
+- **`0022-arm64-cpsr-xscratch1-writeback-fold-neon-and-orn`**: `A32SetCpsrNZ`/`NZC` off `Xscratch1`, VFP/NEON `Xscratch1` preservation, multi-use writeback base folding, and `ORN`/`EON`/`BIC`/`BICS` fusion.
+- **`0023-arm64-fp-nzcv-alu-imm-and-signed-fastmem`**: Zero-stall `VCMP -> FPSCR -> CPSR -> B.cc`, negative-imm `ADD<->SUB` / `NEG`/`NEGS`, and negative-offset `LDUR`/`STUR`/`LDURSB`/`LDURSH` + signed `LDP`/`STP` fastmem folding.
+- **`0024-arm64-bank-fmov-shift-xscratch1-and-nzcv-preserve`**: Direct GPR/FPR bank `FMOV`, `Xscratch1` base-pointer preservation across immediate shifts, and expanded `preserves_host_nzcv` whitelist.
+- **`0025-arm64-neon-nzcv-zerovec-fpr-gpr-and-host-cflag`**: NEON `NZCV` preservation, `MOVI #0` zero-vector elimination, direct FPR/GPR transfers, and host carry-flag reuse (`A32GetCFlag`).
+- **`0026-arm64-shared-cache-sync-and-teardown-safety`**: `EnterExecution()` fast-dispatch sync, epoch-guarded miss refills, `seq_cst` Dekker safepoint loads, and safe `ExceptionHandler` teardown order.
+- **`0027-arm32-cond-branch-fpscr-flags-constprop-and-alu-pc`**: `ConstantPropagation` before `A32ConstantMemoryReads` (`VLDR`/`LDRD` literal folding), `A32SetFpscrNZCV -> A32SetCpsrNZCV` forwarding, ARM32 `B<cc>` `IR::Term::If`, and ARM32 ALU-to-PC `PopRSBHint`/`FastDispatchHint`.
+- **`0028-arm64-neon-vld1-pinned-gprs-csel-fastdispatch-and-ish`**: NEON `VLD1`/`VST1` 64-bit vectorization, 14/15 pinned ARM32 GPRs (`r5..r11`), 28 `FPR_ORDER`, ARM32/Thumb-2 `IT` `ConditionalSelect32`, per-site inline `FastDispatchHint`, `DMB/DSB ISH`, and lock-free intra-block `LDAXR`/`STLXR`.
+- **`0029-arm64-fastmem-rbit-rev16-rmw-rsb-cache-and-neon`**: Multi-use `Sub32` fastmem base pairing (`PUSH`/`STMDB`/`VPUSH`), native `RBIT`/`REV16`, safe fast-path intra-block `LDAXR+ALU+STLXR` with global monitor enabled, `RSBCount = 32` + `FastDispatchMiss`, reduced `SharedCodeCache` lock/`IC IVAU` overhead, and NEON `BSL`/`BIT`/`BIF`, `MLA`/`MLS`, indexed `FMUL`/`MUL .S[idx]`, `FMLS`, and 2-op `VMLS`.
+- **`0030-arm64-pinned-q0-q3-and-arm-thumb-cond-inlining`**: Cross-block pinning of ARM32 `Q0..Q3` (`D0..D7` / `S0..S15`) in host `V24..V27` with 128-bit C++ exit save/restore and direct lane moves, plus expanded ARM, VFP `VMOV` (`FCSEL`), Thumb-16 shift, and Thumb-32 `IT`/`ITE` conditional inlining.

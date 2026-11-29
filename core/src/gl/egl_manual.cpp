@@ -44,7 +44,8 @@ struct FrameProbe {
     std::atomic<std::uint64_t> last_swap_ns{0};
     std::atomic<std::uint64_t> total_swaps{0};
 
-    // Render-thread only.
+    // Guarded by swap_mutex so concurrent eglSwapBuffers on multiple contexts cannot race.
+    std::mutex swap_mutex;
     std::uint64_t swaps = 0;
     std::uint64_t slow_33 = 0;   // frames over 33 ms (missed a 30 Hz deadline)
     std::uint64_t slow_50 = 0;   // frames over 50 ms (visible stutter)
@@ -264,13 +265,16 @@ void frame_probe_swap(std::uint64_t before_ns, std::uint64_t after_ns) {
     const std::uint64_t map_copy = probe.map_copy_bytes.exchange(0, std::memory_order_relaxed);
     const std::uint64_t queries = probe.driver_queries.exchange(0, std::memory_order_relaxed);
 
+    std::lock_guard<std::mutex> lock(probe.swap_mutex);
     if (probe.last_swap_end == 0) {
         // No interval exists before the first swap; start the window here.
         probe.last_swap_end = after_ns;
         return;
     }
+    // Full frame interval from end of previous swap to end of this swap (includes swap_ns),
+    // matching publish_frame_probe()'s guest_ms = interval_ms - swap_ms - host_ms formula.
     const std::uint64_t interval_ns =
-        before_ns > probe.last_swap_end ? before_ns - probe.last_swap_end : 0;
+        after_ns > probe.last_swap_end ? after_ns - probe.last_swap_end : 0;
     probe.interval_sum += interval_ns;
     if (interval_ns > probe.interval_max) probe.interval_max = interval_ns;
     if (interval_ns > 33'000'000) ++probe.slow_33;
@@ -305,8 +309,13 @@ constexpr std::size_t kMaxDriverString = 64u << 20;
 // Local to the runtime-report annotations below; not part of the generated protocol.
 constexpr EGLint kEglConfigIdAttrib = 0x3028;
 constexpr EGLint kEglContextClientVersionAttrib = 0x3098;
+// EGL_CONTEXT_MINOR_VERSION_KHR. The NDK's eglext.h spells it _KHR; the value is what matters.
+constexpr EGLint kEglContextMinorVersionAttrib = 0x30FB;
 constexpr EGLint kEglWidthAttrib = 0x3057;
 constexpr EGLint kEglHeightAttrib = 0x3056;
+// Highest OpenGL ES version whose core entry points this bridge exposes.
+constexpr EGLint kMaxBridgedGlesMajor = 3;
+constexpr EGLint kMaxBridgedGlesMinor = 0;
 
 void* as_pointer(const void* value) { return const_cast<void*>(value); }
 
@@ -331,7 +340,7 @@ bool read_attribs(HostEgl& host, HostEgl::Call& call, unsigned position, std::ve
         std::int32_t value;
         std::memcpy(&value, word, sizeof value);
         out.push_back(static_cast<T>(value));
-        if (value == kEglNone) return true;
+        if ((i & 1u) == 0 && value == kEglNone) return true;
     }
     call.fail(kEglBadParameter, "attribute list is unterminated");
     return false;
@@ -515,23 +524,21 @@ bool zbegl_manual_eglQueryString(HostEgl& host, HostEgl::Call& call) {
     EGLDisplay dpy = as_pointer(call.handle_of(0, EglObject::Display));
     const EGLint name = call.scalar<EGLint>(1);
     if (!call.valid()) return true;
-    // One guest copy per (display, name): the driver string is constant, and the guest keeps the
-    // pointer. HostEgl is process-lifetime, so the cache is too.
-    static std::mutex mutex;
-    static std::map<std::pair<std::uint32_t, EGLint>, std::uint32_t> cache;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        const auto found = cache.find({display_handle, name});
-        if (found != cache.end()) {
-            call.set_result(found->second);
-            return true;
-        }
+    if (const auto cached = host.cached_query_string(display_handle, name)) {
+        call.set_result(*cached);
+        return true;
     }
     const char* source = host.backend().eglQueryString(dpy, name);
     if (source == nullptr) return true;
     const std::size_t length = strnlen(source, kMaxDriverString);
     if (length == kMaxDriverString) {
         call.fail(kEglBadParameter, "driver string exceeds 64 MiB");
+        return true;
+    }
+    const std::string text(source, length);
+    if (const auto interned = host.interned_query_string(text)) {
+        host.cache_query_string(display_handle, name, *interned);
+        call.set_result(*interned);
         return true;
     }
     const auto address = host.allocate_guest(length + 1);
@@ -546,10 +553,8 @@ bool zbegl_manual_eglQueryString(HostEgl& host, HostEgl::Call& call) {
         return true;
     }
     std::memcpy(destination, source, length + 1);
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        cache[{display_handle, name}] = *address;
-    }
+    host.remember_query_string(text, *address);
+    host.cache_query_string(display_handle, name, *address);
     call.set_result(*address);
     return true;
 }
@@ -561,25 +566,26 @@ bool zbegl_manual_eglGetProcAddress(HostEgl& host, HostEgl::Call& call) {
     // gets the address of a trap stub, never a host function pointer.
     const bool ours = name.rfind("egl", 0) == 0 || name.rfind("gl", 0) == 0;
     std::uint32_t address = ours ? host.stub_address(name) : 0;
+    const bool missed = ours && (address == 0);
     // A name this bridge does not implement gets the address of a stub that does nothing and
     // answers zero, not null: an engine that stores every resolved pointer and calls through the
     // table without a null check (Unity 4.5, Impeller) jumps to address zero otherwise, and the
     // illegal instruction surfaces much later, far from the probe. The miss is still named below,
     // and each call of the stub is counted as `unsupported-entry-calls`.
-    if (address == 0 && ours) address = host.stub_address("zb_unsupported_entry_point");
+    if (missed) address = host.stub_address("zb_unsupported_entry_point");
     call.set_result(address);
     // A miss is what an engine sees as "this GL function does not exist", so name the first few:
     // they are the exact list a later GLES 3 generator pass has to cover.
-    if (address == 0) {
+    if (missed) {
         // The first 8 misses name what the engine probed early; the last 8 are kept in a ring
         // because the miss that kills a guest is usually late (Impeller stores a proc table and
         // calls through it without a null check, long after the first probe).
         constexpr std::size_t kRecentMisses = 8;
         static std::mutex miss_mutex;
         static std::string recent[kRecentMisses];
-        static unsigned missed = 0;
+        static unsigned miss_count = 0;
         std::lock_guard<std::mutex> lock(miss_mutex);
-        const unsigned seen = ++missed;
+        const unsigned seen = ++miss_count;
         if (seen <= 8) runtime_report().note_egl_object("procaddress-miss-" + std::to_string(seen), name);
         runtime_report().note_egl_object("procaddress-misses", std::to_string(seen));
         recent[(seen - 1) % kRecentMisses] = name;
@@ -602,25 +608,59 @@ bool zbegl_manual_eglCreateContext(HostEgl& host, HostEgl::Call& call) {
     if (!call.valid()) return true;
     std::vector<EGLint> attribs;
     if (!read_attribs(host, call, 3, attribs)) return true;
+
+    // The version the guest asked for. The bridge serves OpenGL ES 2.0/3.0 entry points;
+    // admitting a 3.1 or 3.2 context lets engines (e.g. Unity 2019.4) raise the reported
+    // GL_VERSION floor and jump through NULL pointers for unbridged core functions such as
+    // glDrawElementsBaseVertex. Rejecting newer versions up front with EGL_BAD_MATCH matches a
+    // real GLES 3.0 driver so engines fall back cleanly to 3.0.
+    EGLint requested_major = 0;
+    EGLint requested_minor = 0;
+    for (std::size_t i = 0; i + 1 < attribs.size(); i += 2) {
+        if (attribs[i] == kEglContextClientVersionAttrib) requested_major = attribs[i + 1];
+        else if (attribs[i] == kEglContextMinorVersionAttrib) requested_minor = attribs[i + 1];
+    }
+    if (requested_major > kMaxBridgedGlesMajor ||
+        (requested_major == kMaxBridgedGlesMajor && requested_minor > kMaxBridgedGlesMinor)) {
+        char reason[96];
+        std::snprintf(reason, sizeof reason,
+                      "requested OpenGL ES %d.%d exceeds bridged %d.%d limit",
+                      requested_major, requested_minor,
+                      kMaxBridgedGlesMajor, kMaxBridgedGlesMinor);
+        call.fail(kEglBadMatch, reason);
+        return true;
+    }
+
     EGLContext context = host.backend().eglCreateContext(
         dpy, config, share, attribs.empty() ? nullptr : attribs.data());
+    const std::uint32_t context_handle = host.handle_for(context, EglObject::Context);
     if (context != nullptr) {
+        // The guest got a context at least this new, so the version it is told must not be lower.
+        host.note_client_version(context, requested_major, requested_minor);
+        host.note_context_created(dpy, context, context_handle, share);
+#if !defined(ZB_NO_TELEMETRY)
         EGLint config_id = -1;
-        host.backend().eglGetConfigAttrib(dpy, config, kEglConfigIdAttrib, &config_id);
+        if (config != nullptr) {
+            host.backend().eglGetConfigAttrib(dpy, config, kEglConfigIdAttrib, &config_id);
+        }
         EGLint client_version = 1;
         for (std::size_t i = 0; i + 1 < attribs.size(); i += 2) {
             if (attribs[i] == kEglContextClientVersionAttrib) client_version = attribs[i + 1];
         }
         // Flutter creates a resource context that must share objects with the render context;
         // textures uploaded on one are invisible to the other unless share is carried across.
-        char detail[128];
-        std::snprintf(detail, sizeof detail, "config=%d client-version=%d share-handle=0x%x share=%p tid=%ld",
-                      config_id, client_version, call.arg(2), static_cast<const void*>(share),
+        char detail[192];
+        std::snprintf(detail, sizeof detail,
+                      "config=%d client-version=%d requested=%d.%d share-handle=0x%x "
+                      "share=%p tid=%ld",
+                      config_id, client_version, requested_major, requested_minor,
+                      call.arg(2), static_cast<const void*>(share),
                       static_cast<long>(::syscall(SYS_gettid)));
         static std::atomic<unsigned> contexts{0};
         runtime_report().note_egl_object("context-" + std::to_string(contexts.fetch_add(1) + 1), detail);
+#endif
     }
-    call.set_handle(context, EglObject::Context);
+    call.set_result(context_handle);
     return true;
 }
 
@@ -642,10 +682,14 @@ bool zbegl_manual_eglCreateWindowSurface(HostEgl& host, HostEgl::Call& call) {
     if (!read_attribs(host, call, 3, attribs)) return true;
     EGLSurface surface = host.backend().eglCreateWindowSurface(
         dpy, config, window, attribs.empty() ? nullptr : attribs.data());
+    const std::uint32_t surface_handle = host.handle_for(surface, EglObject::Surface);
     // Size is not queried here: eglQuerySurface is a separate driver call the guest may not make
     // for a while, and this note must not add a call the guest did not ask for.
-    if (surface != nullptr) runtime_report().note_egl_object("surface", "created");
-    call.set_handle(surface, EglObject::Surface);
+    if (surface != nullptr) {
+        host.note_surface_created(dpy, surface, surface_handle);
+        runtime_report().note_egl_object("surface", "created");
+    }
+    call.set_result(surface_handle);
     return true;
 }
 
@@ -663,9 +707,11 @@ bool zbegl_manual_eglCreatePlatformWindowSurface(HostEgl& host, HostEgl::Call& c
     }
     std::vector<EGLAttrib> attribs;
     if (!read_attribs(host, call, 3, attribs)) return true;
-    call.set_handle(host.backend().eglCreatePlatformWindowSurface(
-                        dpy, config, window, attribs.empty() ? nullptr : attribs.data()),
-                    EglObject::Surface);
+    EGLSurface surface = host.backend().eglCreatePlatformWindowSurface(
+        dpy, config, window, attribs.empty() ? nullptr : attribs.data());
+    const std::uint32_t surface_handle = host.handle_for(surface, EglObject::Surface);
+    if (surface != nullptr) host.note_surface_created(dpy, surface, surface_handle);
+    call.set_result(surface_handle);
     return true;
 }
 
@@ -676,10 +722,11 @@ bool zbegl_manual_eglCreatePbufferSurface(HostEgl& host, HostEgl::Call& call) {
     if (!call.valid()) return true;
     std::vector<EGLint> attribs;
     if (!read_attribs(host, call, 2, attribs)) return true;
-    call.set_handle(host.backend().eglCreatePbufferSurface(dpy, config,
-                                                           attribs.empty() ? nullptr
-                                                                           : attribs.data()),
-                    EglObject::Surface);
+    EGLSurface surface = host.backend().eglCreatePbufferSurface(
+        dpy, config, attribs.empty() ? nullptr : attribs.data());
+    const std::uint32_t surface_handle = host.handle_for(surface, EglObject::Surface);
+    if (surface != nullptr) host.note_surface_created(dpy, surface, surface_handle);
+    call.set_result(surface_handle);
     return true;
 }
 
@@ -723,7 +770,9 @@ bool zbegl_manual_eglSwapBuffers(HostEgl& host, HostEgl::Call& call) {
     if (!call.valid()) return true;
     EGLSurface surface = as_pointer(call.handle_of(1, EglObject::Surface));
     if (!call.valid()) return true;
+#if !defined(ZB_NO_TELEMETRY)
     runtime_report().note_egl_swap();
+#endif
     // The thread that presents frames is the one whose activity says whether the guest is still
     // drawing at all; the hang report names it explicitly.
     if (const GuestThread* thread = Process::current_thread()) {
@@ -734,6 +783,13 @@ bool zbegl_manual_eglSwapBuffers(HostEgl& host, HostEgl::Call& call) {
     const EGLBoolean swapped = host.backend().eglSwapBuffers(dpy, surface);
     const std::uint64_t after_ns = frame_probe_now_ns();
     frame_probe_swap(before_ns, after_ns);
+    const std::uint64_t tuning_now_ns =
+        after_ns != 0 ? after_ns
+                      : static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+    note_frame_swap_for_tuning(tuning_now_ns);
     call.set_result(swapped);
     return true;
 }
@@ -763,7 +819,13 @@ bool zbegl_manual_eglDestroyContext(HostEgl& host, HostEgl::Call& call) {
     EGLContext ctx = as_pointer(call.handle_of(1, EglObject::Context));
     if (!call.valid()) return true;
     const EGLBoolean ok = host.backend().eglDestroyContext(dpy, ctx);
-    if (ok) host.forget_handle(call.arg(1));
+    if (ok) {
+        host.forget_handle(call.arg(1));
+        host.forget_client_version(ctx);
+        if (ctx != nullptr) {
+            host.note_context_destroyed(dpy, ctx);
+        }
+    }
     call.set_result(ok);
     return true;
 }
@@ -773,7 +835,10 @@ bool zbegl_manual_eglDestroySurface(HostEgl& host, HostEgl::Call& call) {
     EGLSurface surface = as_pointer(call.handle_of(1, EglObject::Surface));
     if (!call.valid()) return true;
     const EGLBoolean ok = host.backend().eglDestroySurface(dpy, surface);
-    if (ok) host.forget_handle(call.arg(1));
+    if (ok) {
+        host.note_surface_destroyed(dpy, surface);
+        host.forget_handle(call.arg(1));
+    }
     call.set_result(ok);
     return true;
 }
@@ -781,8 +846,14 @@ bool zbegl_manual_eglDestroySurface(HostEgl& host, HostEgl::Call& call) {
 bool zbegl_manual_eglTerminate(HostEgl& host, HostEgl::Call& call) {
     EGLDisplay dpy = as_pointer(call.handle_of(0, EglObject::Display));
     if (!call.valid()) return true;
+    gl_migrate_current_thread_mappings();
     const EGLBoolean ok = host.backend().eglTerminate(dpy);
-    if (ok) host.forget_handle(call.arg(0));
+    if (ok) {
+        host.clear_query_strings(call.arg(0));
+        host.forget_display_objects(dpy);
+        runtime_report().note_egl_current(static_cast<std::uint64_t>(::syscall(SYS_gettid)));
+        host.runtime().bump_gl_epoch();
+    }
     call.set_result(ok);
     return true;
 }

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <GLES3/gl3.h>
+// The curated GLES 3.1 program-interface queries (tools/gen_stubs.py GLES31_NAMES). gl31.h
+// redeclares the base types, which is legal, and adds the three entry points as real symbols.
+#include <GLES3/gl31.h>
 
 #include <array>
 #include <atomic>

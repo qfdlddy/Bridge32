@@ -1,0 +1,1393 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 44e9491..28db0fe 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -703,6 +703,7 @@ void A32AddressSpace::EmitPrelude() {
+         code.BR(Xscratch2);
+ 
+         code.l(l_miss);
++        prelude_info.fast_dispatch_miss = code.xptr<void*>();
+         if (caller_saved_pinned != 0) {
+             ABI_PushRegisters(code, caller_saved_pinned, 16);
+         } else {
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index ecd001b..e1fbe69 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -163,6 +163,7 @@ void AddressSpace::InvalidateBasicBlocksLocked(const tsl::robin_set<IR::Location
+ 
+     UnprotectCodeMemory();
+ 
++    std::vector<std::pair<u32*, size_t>> patched_ranges;
+     for (const auto& descriptor : descriptors) {
+         if (!fast_dispatch_table.empty()) {
+             auto& entry = fast_dispatch_table[FastDispatchIndex(descriptor.Value())];
+@@ -176,10 +177,14 @@ void AddressSpace::InvalidateBasicBlocksLocked(const tsl::robin_set<IR::Location
+             continue;
+         }
+ 
+-        RelinkForDescriptor(descriptor, nullptr);
++        RelinkForDescriptor(descriptor, nullptr, nullptr, &patched_ranges);
+         block_entries.erase(iter);
+     }
+ 
++    if (!patched_ranges.empty()) {
++        mem.invalidate_ranges(patched_ranges);
++    }
++
+     ProtectCodeMemory();
+ 
+     invalidation_seq.fetch_add(1, std::memory_order_release);
+@@ -247,52 +252,67 @@ CodePtr AddressSpace::EmitLocked(IR::Block block) {
+     UnprotectCodeMemory();
+ 
+     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
++    const CodePtr entry_point = block_info.entry_point;
+ 
+-    // 1. Link this new block's own outgoing relocations while it is still unreachable by other cores.
+-    Link(block_info);
++    // 1. Link this new block's own outgoing relocations (including self-loops) while unreachable.
++    Link(block_info, block.Location());
+ 
+     // 2. Publish lock-free sorted fastmem entries BEFORE any core can jump to this block.
+     if (!block_info.fastmem_patch_info.empty()) {
+         const size_t base = fastmem_count.load(std::memory_order_relaxed);
+         const size_t n = block_info.fastmem_patch_info.size();
+         if (base + n <= kMaxFastmemEntries) {
+-            const u64 entry_addr = mcl::bit_cast<u64>(block_info.entry_point);
++            const u64 entry_addr = mcl::bit_cast<u64>(entry_point);
+             size_t idx = base;
++            bool sorted = true;
++            u64 prev_pc = 0;
+             for (const auto& [offset, patch] : block_info.fastmem_patch_info) {
+                 FastmemTableEntry& dst = fastmem_table[idx++];
+-                dst.host_pc = entry_addr + static_cast<u64>(offset);
++                const u64 host_pc = entry_addr + static_cast<u64>(offset);
++                if (idx > base + 1 && host_pc < prev_pc) {
++                    sorted = false;
++                }
++                prev_pc = host_pc;
++                dst.host_pc = host_pc;
+                 dst.call_pc = patch.fc.call_pc;
+                 dst.location_descriptor = std::get<0>(patch.marker).Value();
+                 dst.inst_idx = static_cast<u32>(std::get<1>(patch.marker));
+                 dst.recompile = patch.recompile ? 1u : 0u;
+             }
+-            std::sort(fastmem_table + base, fastmem_table + base + n,
+-                      [](const FastmemTableEntry& a, const FastmemTableEntry& b) {
+-                          return a.host_pc < b.host_pc;
+-                      });
++            if (n > 1 && !sorted) {
++                std::sort(fastmem_table + base, fastmem_table + base + n,
++                          [](const FastmemTableEntry& a, const FastmemTableEntry& b) {
++                              return a.host_pc < b.host_pc;
++                          });
++            }
+             fastmem_count.store(base + n, std::memory_order_release);
+         }
+     }
+ 
+     // 3. Make the new block's instructions visible to every CPU core's I-Cache BEFORE publishing
+     //    its entry_point into block_entries or patching callers via RelinkForDescriptor.
+-    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++    mem.invalidate(reinterpret_cast<u32*>(entry_point), block_info.size);
+ 
+-    ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
+-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
+-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
++    RegisterNewBasicBlock(block, block_info);
+ 
+-    // 4. Now patch incoming callers (including self-loops) to jump to the fully published block.
+-    RelinkForDescriptor(block.Location(), block_info.entry_point);
++    // Drop transient relocation/fastmem metadata before moving into block_infos.
++    block_info.relocations.clear();
++    block_info.relocations.shrink_to_fit();
++    block_info.fastmem_patch_info.clear();
+ 
+-    ProtectCodeMemory();
++    ASSERT(block_entries.insert({block.Location(), entry_point}).second);
++    ASSERT(reverse_block_entries.insert({entry_point, block.Location()}).second);
++    ASSERT(block_infos.emplace(entry_point, std::move(block_info)).second);
+ 
+-    RegisterNewBasicBlock(block, block_info);
++    // 4. Patch external incoming callers (self-loops were already linked before step 3).
++    RelinkForDescriptor(block.Location(), entry_point, entry_point);
+ 
+-    return block_info.entry_point;
++    ProtectCodeMemory();
++
++    return entry_point;
+ }
+ 
+-void AddressSpace::Link(EmittedBlockInfo& block_info) {
++void AddressSpace::Link(EmittedBlockInfo& block_info, IR::LocationDescriptor self_location) {
+     using namespace oaknut;
+     using namespace oaknut::util;
+ 
+@@ -307,6 +327,9 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         case LinkTarget::FastDispatch:
+             c.B(prelude_info.fast_dispatch ? prelude_info.fast_dispatch : prelude_info.return_to_dispatcher);
+             break;
++        case LinkTarget::FastDispatchMiss:
++            c.B(prelude_info.fast_dispatch_miss ? prelude_info.fast_dispatch_miss : prelude_info.return_to_dispatcher);
++            break;
+         case LinkTarget::ReturnFromRunCode:
+             c.B(prelude_info.return_from_run_code);
+             break;
+@@ -453,9 +476,10 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         }
+     }
+ 
+-    for (auto [target_descriptor, list] : block_info.block_relocations) {
++    for (const auto& [target_descriptor, list] : block_info.block_relocations) {
+         block_references[target_descriptor].insert(block_info.entry_point);
+-        LinkBlockLinks(block_info.entry_point, GetLocked(target_descriptor), list);
++        const CodePtr target_ptr = (target_descriptor == self_location) ? block_info.entry_point : GetLocked(target_descriptor);
++        LinkBlockLinks(block_info.entry_point, target_ptr, list);
+     }
+ }
+ 
+@@ -491,16 +515,20 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+     }
+ }
+ 
+-void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
++void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr skip_block,
++                                       std::vector<std::pair<u32*, size_t>>* batched_ranges) {
+     const auto refs_iter = block_references.find(target_descriptor);
+     if (refs_iter == block_references.end() || refs_iter->second.empty()) {
+         return;
+     }
+ 
+-    std::vector<std::pair<u32*, size_t>> patched_ranges;
+-    patched_ranges.reserve(refs_iter->second.size());
++    std::vector<std::pair<u32*, size_t>> local_ranges;
++    auto& patched_ranges = batched_ranges ? *batched_ranges : local_ranges;
+ 
+     for (auto code_ptr : refs_iter->second) {
++        if (code_ptr == skip_block) {
++            continue;
++        }
+         if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
+             const EmittedBlockInfo& block_info = block_iter->second;
+ 
+@@ -515,7 +543,9 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
+         }
+     }
+ 
+-    mem.invalidate_ranges(patched_ranges);
++    if (!batched_ranges && !local_ranges.empty()) {
++        mem.invalidate_ranges(local_ranges);
++    }
+ }
+ 
+ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 373b61d..4df6d8d 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -101,9 +101,10 @@ protected:
+ 
+     size_t GetRemainingSize();
+     CodePtr EmitLocked(IR::Block ir_block);
+-    void Link(EmittedBlockInfo& block);
++    void Link(EmittedBlockInfo& block, IR::LocationDescriptor self_location);
+     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+-    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
++    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr skip_block = nullptr,
++                             std::vector<std::pair<u32*, size_t>>* batched_ranges = nullptr);
+ 
+     FakeCall FastmemCallback(u64 host_pc);
+ 
+@@ -164,6 +165,7 @@ protected:
+         RunCodeFuncType step_code;
+         void* return_to_dispatcher;
+         void* fast_dispatch = nullptr;
++        void* fast_dispatch_miss = nullptr;
+         void* return_from_run_code;
+ 
+         void* read_memory_8;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 580e2f7..be6cc13 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -218,6 +218,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     PrepareFastmemCoalescing(ctx);
+     PrepareA32RegStatePairing(ctx);
+     PrepareAluFusion(ctx);
++    PrepareVectorFusion(ctx);
+     PrepareCheckBitFusion(ctx);
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+@@ -296,7 +297,9 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+         case IR::Opcode::ZeroExtendLongToQuad:
+         case IR::Opcode::ByteReverseWord:
+         case IR::Opcode::ByteReverseHalf:
++        case IR::Opcode::ByteReverseHalf32:
+         case IR::Opcode::ByteReverseDual:
++        case IR::Opcode::BitReverse32:
+         case IR::Opcode::CountLeadingZeros32:
+         case IR::Opcode::CountLeadingZeros64:
+         case IR::Opcode::ExtractRegister32:
+@@ -689,7 +692,9 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+         case IR::Opcode::ZeroExtendLongToQuad:
+         case IR::Opcode::ByteReverseWord:
+         case IR::Opcode::ByteReverseHalf:
++        case IR::Opcode::ByteReverseHalf32:
+         case IR::Opcode::ByteReverseDual:
++        case IR::Opcode::BitReverse32:
+         case IR::Opcode::CountLeadingZeros32:
+         case IR::Opcode::CountLeadingZeros64:
+         case IR::Opcode::ExtractRegister32:
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index 50541a6..5627b5f 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -45,6 +45,7 @@ using CodePtr = std::byte*;
+ enum class LinkTarget {
+     ReturnToDispatcher,
+     FastDispatch,
++    FastDispatchMiss,
+     ReturnFromRunCode,
+     ReadMemory8,
+     ReadMemory16,
+@@ -200,6 +201,7 @@ void EmitLoadPinnedCallerSavedA32Regs(oaknut::CodeGenerator& code, const std::ar
+ void EmitStorePinnedCallerSavedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>& pinned);
+ void PrepareA32RegStatePairing(EmitContext& ctx);
+ void PrepareAluFusion(EmitContext& ctx);
++void PrepareVectorFusion(EmitContext& ctx);
+ void PrepareCheckBitFusion(EmitContext& ctx);
+ 
+ template<IR::Opcode op>
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 901644e..e3d661f 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -133,6 +133,8 @@ void PrepareA32RegStatePairing(EmitContext& ctx) {
+         case IR::Opcode::CountLeadingZeros32:
+         case IR::Opcode::ByteReverseWord:
+         case IR::Opcode::ByteReverseHalf:
++        case IR::Opcode::ByteReverseHalf32:
++        case IR::Opcode::BitReverse32:
+             return true;
+         default:
+             return false;
+@@ -718,7 +720,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
+     const bool use_fast_dispatch = ctx.conf.HasOptimization(OptimizationFlag::FastDispatch) && !is_single_step;
+     if (use_fast_dispatch) {
+-        oaknut::Label miss;
++        oaknut::Label halt_or_cycles, miss;
+ 
+         static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+         static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
+@@ -731,11 +733,11 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Fa
+         }
+         ctx.bx_pc_in_x0 = false;
+         code.LDR(Xscratch1, Xstate, offsetof(A32JitState, fast_dispatch_table));
+-        code.CBNZ(Wscratch0, miss);
++        code.CBNZ(Wscratch0, halt_or_cycles);
+ 
+         if (ctx.conf.enable_cycle_counting) {
+             code.CMP(Xticks, 0);
+-            code.B(LE, miss);
++            code.B(LE, halt_or_cycles);
+         }
+ 
+         code.EOR(Xscratch0, X0, X0, LSR, 14);
+@@ -748,8 +750,11 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Fa
+         code.B(NE, miss);
+         code.BR(Xscratch2);
+ 
++        code.l(halt_or_cycles);
++        EmitRelocation(code, ctx, LinkTarget::ReturnFromRunCode);
++
+         code.l(miss);
+-        EmitRelocation(code, ctx, LinkTarget::FastDispatch);
++        EmitRelocation(code, ctx, LinkTarget::FastDispatchMiss);
+         return;
+     }
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+index 696824e..e371cb8 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -2123,6 +2123,13 @@ void EmitIR<IR::Opcode::ByteReverseHalf>(oaknut::CodeGenerator& code, EmitContex
+         [&](auto& Wresult, auto& Woperand) { code.REV16(Wresult, Woperand); });
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::ByteReverseHalf32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitTwoOp<32>(
++        code, ctx, inst,
++        [&](auto& Wresult, auto& Woperand) { code.REV16(Wresult, Woperand); });
++}
++
+ template<>
+ void EmitIR<IR::Opcode::ByteReverseDual>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     EmitTwoOp<64>(
+@@ -2130,6 +2137,13 @@ void EmitIR<IR::Opcode::ByteReverseDual>(oaknut::CodeGenerator& code, EmitContex
+         [&](auto& Xresult, auto& Xoperand) { code.REV(Xresult, Xoperand); });
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::BitReverse32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitTwoOp<32>(
++        code, ctx, inst,
++        [&](auto& Wresult, auto& Woperand) { code.RBIT(Wresult, Woperand); });
++}
++
+ template<>
+ void EmitIR<IR::Opcode::CountLeadingZeros32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     EmitTwoOp<32>(
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 7af21c5..ac7bdf2 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -2185,7 +2185,12 @@ void FastmemEmitFusedExclusiveRmw32(oaknut::CodeGenerator& code, EmitContext& ct
+         }
+     };
+ 
++    const bool use_global_monitor =
++        !ctx.conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) &&
++        ctx.conf.exclusive_monitor.has_value();
++
+     SharedLabel fallback_read = GenSharedLabel(), fallback_write = GenSharedLabel(), end = GenSharedLabel();
++    SharedLabel slow_invalidate = use_global_monitor ? GenSharedLabel() : nullptr;
+ 
+     code.TST(Xaddr->toW(), 3);
+     code.B(NE, *fallback_read);
+@@ -2206,10 +2211,113 @@ void FastmemEmitFusedExclusiveRmw32(oaknut::CodeGenerator& code, EmitContext& ct
+     code.STLXR(Wstatus_reg, Wnew_reg, Xscratch0);
+     code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+ 
++    if (use_global_monitor) {
++        const auto& mon = *ctx.conf.exclusive_monitor;
++        static_assert(ExclusiveMonitor::StripeByteStride() == 64);
++
++        // If STLXR failed, no write occurred so no other core's reservation needs invalidation.
++        code.CBNZ(Wstatus_reg, *end);
++
++        // Order our STLXR store before reading stripe lock & active reservation bitmap.
++        // Reading lock (LDAR) before stripe_active guarantees we see any concurrent LDREX:
++        //   other core: lock=1 (acq) -> LDAR mem -> stripe_active|=bit -> lock=0 (rel)
++        //   this core:  STLXR mem -> DMB ISH -> LDAR lock==0 -> LDR stripe_active==0
++        code.DMB(oaknut::BarrierOp::ISH);
++        EmitComputeStripeIndex(code, Xaddr->toW());  // Xscratch0 = stripe
++        code.LSL(Xscratch1, Xscratch0, 6);
++        code.MOV(Xscratch2, mon.stripes_ptr);
++        code.ADD(Xscratch2, Xscratch2, Xscratch1);  // Xscratch2 = &stripes[stripe].lock
++        code.LDAR(Wscratch1, Xscratch2);
++        code.CBNZ(Wscratch1, *slow_invalidate);
++
++        if (mon.words_per_stripe != 1) {
++            code.MOV(Xscratch1, mon.words_per_stripe);
++            code.MUL(Xscratch0, Xscratch0, Xscratch1);
++        }
++        code.LSL(Xscratch0, Xscratch0, 3);
++        code.MOV(Xscratch1, mon.stripe_active_ptr);
++        code.ADD(Xscratch0, Xscratch1, Xscratch0);
++        for (size_t w = 0; w < mon.words_per_stripe; ++w) {
++            code.LDR(Xscratch1, Xscratch0, w * 8);
++            code.CBNZ(Xscratch1, *slow_invalidate);
++        }
++    }
++
+     ctx.deferred_emits.emplace_back([&code, &ctx, read_marker, write_marker, Xaddr = *Xaddr, Wold_reg, Wnew_reg,
+                                      Wstatus_reg, Wother_reg, has_alu = (rmw.alu_op != nullptr), read_ordered,
+                                      write_ordered, other_is_imm, other_imm, need_imm_in_scratch1, emit_alu_op,
++                                     use_global_monitor, slow_invalidate,
+                                      fallback_read, fallback_write, end, ldaxr_location, stlxr_location] {
++        if (use_global_monitor) {
++            const auto& mon = *ctx.conf.exclusive_monitor;
++            code.l(*slow_invalidate);
++            // Xscratch2 holds &stripes[stripe].lock and Wstatus_reg is known 0 (dead until restored).
++            EmitSpinLockLock(code, Xscratch2);
++            code.STR(Xscratch2, Xstate, ctx.conf.state_exclusive_lock_ptr_offset);
++
++            code.MOV(Wstatus_reg, Xaddr.toW());
++            const oaknut::XReg Xvaddr = Wstatus_reg.toX();
++
++            EmitStripeActiveBasePtr(code, mon, Xscratch2);  // Xscratch0 = &stripe_active[base]
++            code.STR(Xscratch0, Xstate, ctx.conf.state_exclusive_scratch0_offset);
++
++            for (size_t w = 0; w < mon.words_per_stripe; ++w) {
++                oaknut::Label l_word_done, l_bit_loop;
++                if (w > 0) {
++                    code.LDR(Xscratch0, Xstate, ctx.conf.state_exclusive_scratch0_offset);
++                }
++                code.LDR(Xscratch1, Xscratch0, w * 8);
++                code.CBZ(Xscratch1, l_word_done);
++
++                code.STR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch1_offset);  // keep
++
++                code.l(l_bit_loop);
++                oaknut::Label l_skip_clear;
++                code.RBIT(Xscratch0, Xscratch1);
++                code.CLZ(Xscratch0, Xscratch0);  // bit (0..63)
++                code.MOV(Xscratch2, 1);
++                code.LSL(Xscratch2, Xscratch2, Xscratch0);  // mask
++                code.BIC(Xscratch1, Xscratch1, Xscratch2);  // cur &= ~mask
++                code.STR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch2_offset);
++
++                if (w != 0) {
++                    const size_t base_idx = w << 6;
++                    if (base_idx <= 0xfff) {
++                        code.ADD(Xscratch0, Xscratch0, base_idx);
++                    } else {
++                        code.MOV(Xscratch1, base_idx);
++                        code.ADD(Xscratch0, Xscratch0, Xscratch1);
++                    }
++                }
++                code.LSL(Xscratch0, Xscratch0, 3);
++                code.MOV(Xscratch1, mon.excl_addr_base_ptr);
++                code.ADD(Xscratch0, Xscratch1, Xscratch0);
++                code.LDR(Xscratch1, Xscratch0);
++                code.CMP(Xscratch1, Xvaddr);
++                code.B(NE, l_skip_clear);
++                code.MOV(Xscratch1, ExclusiveMonitor::InvalidExclusiveAddress());
++                code.STR(Xscratch1, Xscratch0);
++                code.LDR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch1_offset);
++                code.BIC(Xscratch1, Xscratch1, Xscratch2);
++                code.STR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch1_offset);
++                code.l(l_skip_clear);
++
++                code.LDR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch2_offset);
++                code.CBNZ(Xscratch1, l_bit_loop);
++
++                code.LDR(Xscratch0, Xstate, ctx.conf.state_exclusive_scratch0_offset);
++                code.LDR(Xscratch1, Xstate, ctx.conf.state_exclusive_scratch1_offset);
++                code.STR(Xscratch1, Xscratch0, w * 8);
++
++                code.l(l_word_done);
++            }
++
++            code.LDR(Xscratch2, Xstate, ctx.conf.state_exclusive_lock_ptr_offset);
++            EmitSpinLockUnlock(code, Xscratch2);
++            code.MOV(Wstatus_reg, 0);
++            code.B(*end);
++        }
++
+         code.l(*fallback_read);
+         const u64 read_call_pc = mcl::bit_cast<u64>(code.xptr<void*>());
+         ctx.ebi.fastmem_patch_info.emplace(
+@@ -2220,6 +2328,9 @@ void FastmemEmitFusedExclusiveRmw32(oaknut::CodeGenerator& code, EmitContext& ct
+                 .recompile = ctx.conf.recompile_on_exclusive_fastmem_failure,
+             });
+ 
++        if (use_global_monitor) {
++            code.CLREX();
++        }
+         code.MOV(Xscratch0, Xaddr);
+         EmitRelocation(code, ctx, WrappedExclusiveReadMemoryLinkTarget(32));
+         if (read_ordered) {
+@@ -2234,7 +2345,7 @@ void FastmemEmitFusedExclusiveRmw32(oaknut::CodeGenerator& code, EmitContext& ct
+         }
+ 
+         code.l(*fallback_write);
+-        const u64 write_call_pc = mcl::bit_cast<u64>(code.xptr<void*>());
++        const u64 write_call_pc = use_global_monitor ? read_call_pc : mcl::bit_cast<u64>(code.xptr<void*>());
+         ctx.ebi.fastmem_patch_info.emplace(
+             stlxr_location - ctx.ebi.entry_point,
+             FastmemPatchInfo{
+@@ -2244,8 +2355,10 @@ void FastmemEmitFusedExclusiveRmw32(oaknut::CodeGenerator& code, EmitContext& ct
+             });
+ 
+         code.CLREX();
+-        code.STR(Xaddr.toW(), Xstate, ctx.conf.state_exclusive_vaddr_offset);
+-        code.STR(Wold_reg.toX(), Xstate, ctx.conf.state_exclusive_value_offset);
++        if (!use_global_monitor) {
++            code.STR(Xaddr.toW(), Xstate, ctx.conf.state_exclusive_vaddr_offset);
++            code.STR(Wold_reg.toX(), Xstate, ctx.conf.state_exclusive_value_offset);
++        }
+         code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+         code.MOV(Xscratch0, Xaddr);
+         if (has_alu) {
+@@ -2362,6 +2475,49 @@ void PrepareFastmemCoalescing(EmitContext& ctx) {
+         return;
+     }
+ 
++    // Pre-scan for Pass 1: find Add32/Sub32 results that serve as the base of subsequent
++    // folded fastmem accesses (e.g. PUSH/STMDB/VPUSH start = Sub32(SP, 4*N), followed by
++    // Add32(start, 4*i)). Keeping mem[0] anchored at (start, 0) instead of folding it to
++    // (SP, -4*N) lets mem[0] and mem[1] share the same base `start` and pair into STP/LDP.
++    tsl::robin_set<const IR::Inst*> used_as_mem_subbase;
++    for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
++        IR::Inst* mem_inst = &*it;
++        const size_t read_bits = GetA32ReadMemBitsize(mem_inst->GetOpcode());
++        const size_t write_bits = GetA32WriteMemBitsize(mem_inst->GetOpcode());
++        const size_t bitsize = read_bits != 0 ? read_bits : write_bits;
++        if (bitsize == 0) {
++            continue;
++        }
++        const IR::AccType acctype = (read_bits != 0 ? mem_inst->GetArg(2) : mem_inst->GetArg(3)).GetAccType();
++        if (IsOrdered(acctype) || !ShouldFastmem(ctx, mem_inst).has_value()) {
++            continue;
++        }
++        const IR::Value addr_val = mem_inst->GetArg(1);
++        if (addr_val.IsImmediate()) {
++            continue;
++        }
++        const IR::Inst* addr_inst = addr_val.GetInst();
++        const IR::Opcode addr_op = addr_inst->GetOpcode();
++        const bool is_add = (addr_op == IR::Opcode::Add32);
++        const bool is_sub = (addr_op == IR::Opcode::Sub32);
++        if ((is_add || is_sub) &&
++            !addr_inst->HasAssociatedPseudoOperation() &&
++            !addr_inst->GetArg(0).IsImmediate() &&
++            addr_inst->GetArg(1).IsImmediate() &&
++            addr_inst->GetArg(2).IsImmediate() &&
++            addr_inst->GetArg(2).GetU1() == is_sub) {
++            const u32 imm = addr_inst->GetArg(1).GetU32();
++            const u32 align = static_cast<u32>(bitsize / 8);
++            const u32 delta = is_sub ? static_cast<u32>(0u - imm) : imm;
++            const s32 sdelta = static_cast<s32>(delta);
++            const bool offset_ok = (delta <= 4088u && (delta % align) == 0u) ||
++                                   (sdelta >= -256 && sdelta < 0);
++            if (offset_ok) {
++                used_as_mem_subbase.insert(addr_inst->GetArg(0).GetInst());
++            }
++        }
++    }
++
+     // Pass 1: Fold Add32(base, imm, 0) / Sub32(base, imm, 1) address calculations into 32-bit
+     // fastmem reads/writes (guarded by 64 KiB PROT_NONE regions below 0 and above 4 GiB).
+     for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
+@@ -2408,12 +2564,14 @@ void PrepareFastmemCoalescing(EmitContext& ctx) {
+                     ctx.fastmem_base_use_counts[base_inst]++;
+                     continue;
+                 }
+-                // Multi-use Add32/Sub32 (e.g. ARM32 pre/post-indexed writeback): keep live,
+-                // fold this fastmem access onto (base_inst, sdelta) to share Xscratch1 & unlock LDP/STP.
+-                ctx.reg_alloc.AddExtraExpectedUse(base_inst);
+-                ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, sdelta, addr_inst});
+-                ctx.fastmem_base_use_counts[base_inst]++;
+-                continue;
++                if (used_as_mem_subbase.count(addr_inst) == 0) {
++                    // Multi-use Add32/Sub32 (e.g. ARM32 pre/post-indexed writeback): keep live,
++                    // fold this fastmem access onto (base_inst, sdelta) to share Xscratch1 & unlock LDP/STP.
++                    ctx.reg_alloc.AddExtraExpectedUse(base_inst);
++                    ctx.folded_mem_addrs.emplace(mem_inst, FoldedFastmemAddr{base_inst, sdelta, addr_inst});
++                    ctx.fastmem_base_use_counts[base_inst]++;
++                    continue;
++                }
+             }
+         }
+         ctx.fastmem_base_use_counts[addr_inst]++;
+@@ -2546,12 +2704,22 @@ void PrepareFastmemCoalescing(EmitContext& ctx) {
+         }
+     }
+ 
+-    // Pass 3: Fuse tight intra-block 32-bit lock-free LDREX..STREX pairs (XCHG and single-op
+-    // fetch-add/sub/and/or/eor/bic) into native ARM64 LDAXR + ALU + STLXR.
+-    if (ctx.conf.fastmem_exclusive_access &&
++    // Pass 3: Fuse tight intra-block 32-bit LDREX..STREX pairs (XCHG and single-op
++    // fetch-add/sub/and/or/eor/bic) into native ARM64 LDAXR + ALU + STLXR (with lock-free
++    // stripe reservation check when GlobalMonitor is enabled).
++    const bool lock_free_excl =
+         ctx.conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) &&
+         ctx.conf.state_exclusive_vaddr_offset != 0 &&
+-        ctx.conf.state_exclusive_value_offset != 0 &&
++        ctx.conf.state_exclusive_value_offset != 0;
++    const bool monitor_excl =
++        !ctx.conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) &&
++        ctx.conf.exclusive_monitor.has_value() &&
++        ctx.conf.state_exclusive_lock_ptr_offset != 0 &&
++        ctx.conf.state_exclusive_scratch0_offset != 0 &&
++        ctx.conf.state_exclusive_scratch1_offset != 0 &&
++        ctx.conf.state_exclusive_scratch2_offset != 0;
++    if (ctx.conf.fastmem_exclusive_access &&
++        (lock_free_excl || monitor_excl) &&
+         !ctx.conf.very_verbose_debugging_output) {
+         auto is_supported_rmw_alu = [](const IR::Inst* alu) -> bool {
+             if (alu->HasAssociatedPseudoOperation()) {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector.cpp
+index 46d1222..ada334e 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector.cpp
+@@ -21,6 +21,260 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ using namespace oaknut::util;
+ 
++void PrepareVectorFusion(EmitContext& ctx) {
++    if (ctx.conf.very_verbose_debugging_output) {
++        return;
++    }
++
++    auto is_skipped_val = [&](const IR::Value& v) -> bool {
++        if (v.IsImmediate()) {
++            return false;
++        }
++        const IR::Inst* p = v.GetInst();
++        return ctx.skipped_folded_adds.count(p) != 0 ||
++               ctx.skipped_fused_alu.count(p) != 0 ||
++               ctx.skipped_fused_excl.count(p) != 0 ||
++               ctx.skipped_zero_vectors.count(p) != 0;
++    };
++
++    auto same_inst_val = [](const IR::Value& a, const IR::Value& b) -> bool {
++        return !a.IsImmediate() && !b.IsImmediate() && a.GetInst() == b.GetInst();
++    };
++
++    for (auto& inst_ref : ctx.block) {
++        IR::Inst* inst = &inst_ref;
++        if (ctx.skipped_folded_adds.count(inst) != 0 ||
++            ctx.skipped_paired_loads.count(inst) != 0 ||
++            ctx.deferred_paired_stores.count(inst) != 0 ||
++            ctx.skipped_paired_reg_ops.count(inst) != 0 ||
++            ctx.skipped_fused_alu.count(inst) != 0 ||
++            ctx.skipped_fused_excl.count(inst) != 0 ||
++            ctx.skipped_zero_vectors.count(inst) != 0) {
++            continue;
++        }
++
++        const IR::Opcode op = inst->GetOpcode();
++        switch (op) {
++        case IR::Opcode::VectorOr: {
++            // Fuse VectorOr(VectorAnd(x, mask), VectorAndNot(y, mask)) -> BSL / BIT / BIF.
++            const IR::Value a0 = inst->GetArg(0);
++            const IR::Value a1 = inst->GetArg(1);
++            if (a0.IsImmediate() || a1.IsImmediate()) {
++                break;
++            }
++            const IR::Inst* i0 = a0.GetInst();
++            const IR::Inst* i1 = a1.GetInst();
++            if (i0 == i1 || is_skipped_val(a0) || is_skipped_val(a1) ||
++                i0->UseCount() != 1 || i1->UseCount() != 1) {
++                break;
++            }
++            const IR::Inst* and_inst = nullptr;
++            const IR::Inst* andnot_inst = nullptr;
++            if (i0->GetOpcode() == IR::Opcode::VectorAnd && i1->GetOpcode() == IR::Opcode::VectorAndNot) {
++                and_inst = i0;
++                andnot_inst = i1;
++            } else if (i1->GetOpcode() == IR::Opcode::VectorAnd && i0->GetOpcode() == IR::Opcode::VectorAndNot) {
++                and_inst = i1;
++                andnot_inst = i0;
++            } else {
++                break;
++            }
++            const IR::Value false_val = andnot_inst->GetArg(0);
++            const IR::Value mask = andnot_inst->GetArg(1);
++            if (false_val.IsImmediate() || mask.IsImmediate() ||
++                is_skipped_val(false_val) || is_skipped_val(mask)) {
++                break;
++            }
++            IR::Value true_val{};
++            if (same_inst_val(and_inst->GetArg(1), mask)) {
++                true_val = and_inst->GetArg(0);
++            } else if (same_inst_val(and_inst->GetArg(0), mask)) {
++                true_val = and_inst->GetArg(1);
++            } else {
++                break;
++            }
++            if (true_val.IsImmediate() || is_skipped_val(true_val)) {
++                break;
++            }
++            ctx.skipped_fused_alu.insert(and_inst);
++            ctx.skipped_fused_alu.insert(andnot_inst);
++            ctx.fused_vec_bitselect.emplace(inst, FusedVectorBitSelect{
++                .and_inst = and_inst,
++                .andnot_inst = andnot_inst,
++                .mask = mask,
++                .true_val = true_val,
++                .false_val = false_val,
++            });
++            break;
++        }
++        case IR::Opcode::FPVectorMul32:
++        case IR::Opcode::VectorMultiply32: {
++            // Fuse (FP)VectorMul32(Vn, VectorBroadcastElement32(Vm, idx)) -> indexed FMUL/MUL Vd.4S, Vn.4S, Vm.S[idx].
++            const IR::Value lhs = inst->GetArg(0);
++            const IR::Value rhs = inst->GetArg(1);
++            if (lhs.IsImmediate() || rhs.IsImmediate() || is_skipped_val(lhs) || is_skipped_val(rhs)) {
++                break;
++            }
++            const IR::Inst* bcast = rhs.GetInst();
++            if (bcast->GetOpcode() == IR::Opcode::VectorBroadcastElement32 &&
++                bcast->UseCount() == 1 &&
++                !bcast->GetArg(0).IsImmediate() && !is_skipped_val(bcast->GetArg(0)) &&
++                bcast->GetArg(1).IsImmediate()) {
++                const u8 index = bcast->GetArg(1).GetU8();
++                if (index < 4) {
++                    ctx.skipped_fused_alu.insert(bcast);
++                    ctx.fused_vec_indexed_mul.emplace(inst, FusedVectorIndexedMul{
++                        .bcast_inst = bcast,
++                        .lhs = lhs,
++                        .vec = bcast->GetArg(0),
++                        .index = index,
++                    });
++                }
++            }
++            break;
++        }
++        case IR::Opcode::VectorAdd8:
++        case IR::Opcode::VectorAdd16:
++        case IR::Opcode::VectorAdd32:
++        case IR::Opcode::VectorSub8:
++        case IR::Opcode::VectorSub16:
++        case IR::Opcode::VectorSub32: {
++            // Fuse VectorAdd/Sub(acc, VectorMultiply(a, b)) -> MLA / MLS (including 32-bit indexed).
++            const bool is_sub = (op == IR::Opcode::VectorSub8 ||
++                                 op == IR::Opcode::VectorSub16 ||
++                                 op == IR::Opcode::VectorSub32);
++            const IR::Opcode want_mul = [&] {
++                switch (op) {
++                case IR::Opcode::VectorAdd8:
++                case IR::Opcode::VectorSub8:
++                    return IR::Opcode::VectorMultiply8;
++                case IR::Opcode::VectorAdd16:
++                case IR::Opcode::VectorSub16:
++                    return IR::Opcode::VectorMultiply16;
++                default:
++                    return IR::Opcode::VectorMultiply32;
++                }
++            }();
++            auto try_fuse_mla = [&](const IR::Value& acc_val, const IR::Value& mul_val) -> bool {
++                if (acc_val.IsImmediate() || mul_val.IsImmediate() ||
++                    is_skipped_val(acc_val) || is_skipped_val(mul_val)) {
++                    return false;
++                }
++                const IR::Inst* mul_inst = mul_val.GetInst();
++                if (mul_inst->GetOpcode() != want_mul || mul_inst->UseCount() != 1) {
++                    return false;
++                }
++                if (const auto idx_it = ctx.fused_vec_indexed_mul.find(mul_inst); idx_it != ctx.fused_vec_indexed_mul.end()) {
++                    const FusedVectorIndexedMul idx_info = idx_it->second;
++                    ctx.fused_vec_indexed_mul.erase(idx_it);
++                    ctx.skipped_fused_alu.insert(mul_inst);
++                    ctx.fused_vec_mul_add.emplace(inst, FusedVectorMulAdd{
++                        .mul_inst = mul_inst,
++                        .acc = acc_val,
++                        .mul_a = idx_info.lhs,
++                        .mul_b = idx_info.vec,
++                        .is_sub = is_sub,
++                        .is_indexed = true,
++                        .index = idx_info.index,
++                    });
++                    return true;
++                }
++                const IR::Value ma = mul_inst->GetArg(0);
++                const IR::Value mb = mul_inst->GetArg(1);
++                if (ma.IsImmediate() || mb.IsImmediate() || is_skipped_val(ma) || is_skipped_val(mb)) {
++                    return false;
++                }
++                ctx.skipped_fused_alu.insert(mul_inst);
++                ctx.fused_vec_mul_add.emplace(inst, FusedVectorMulAdd{
++                    .mul_inst = mul_inst,
++                    .acc = acc_val,
++                    .mul_a = ma,
++                    .mul_b = mb,
++                    .is_sub = is_sub,
++                    .is_indexed = false,
++                    .index = 0,
++                });
++                return true;
++            };
++            if (!try_fuse_mla(inst->GetArg(0), inst->GetArg(1)) && !is_sub) {
++                try_fuse_mla(inst->GetArg(1), inst->GetArg(0));
++            }
++            break;
++        }
++        case IR::Opcode::FPVectorMulAdd32: {
++            // Fuse FPVectorMulAdd32(acc, FPVectorNeg32(n), m, fpcr) -> FMLS Vd.4S, Vn.4S, Vm.4S.
++            const IR::Value acc = inst->GetArg(0);
++            const IR::Value arg1 = inst->GetArg(1);
++            const IR::Value arg2 = inst->GetArg(2);
++            if (acc.IsImmediate() || arg1.IsImmediate() || arg2.IsImmediate() ||
++                is_skipped_val(acc) || is_skipped_val(arg1) || is_skipped_val(arg2)) {
++                break;
++            }
++            const IR::Inst* neg_inst = arg1.GetInst();
++            if (neg_inst->GetOpcode() == IR::Opcode::FPVectorNeg32 &&
++                neg_inst->UseCount() == 1 &&
++                !neg_inst->GetArg(0).IsImmediate() && !is_skipped_val(neg_inst->GetArg(0))) {
++                ctx.skipped_fused_alu.insert(neg_inst);
++                ctx.fused_vec_fmls.emplace(inst, FusedVectorFmls{
++                    .neg_inst = neg_inst,
++                    .acc = acc,
++                    .mul_n = neg_inst->GetArg(0),
++                    .mul_m = arg2,
++                });
++            }
++            break;
++        }
++        default:
++            break;
++        }
++    }
++}
++
++template<size_t size>
++static bool TryEmitFusedVectorMulAdd(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    const auto it = ctx.fused_vec_mul_add.find(inst);
++    if (it == ctx.fused_vec_mul_add.end()) {
++        return false;
++    }
++    const FusedVectorMulAdd& f = it->second;
++    auto arg_acc = ctx.reg_alloc.MakeReadArg(f.acc);
++    auto arg_a = ctx.reg_alloc.MakeReadArg(f.mul_a);
++    auto arg_b = ctx.reg_alloc.MakeReadArg(f.mul_b);
++    auto Qacc = ctx.reg_alloc.ReadWriteQ(arg_acc, inst);
++    auto Qa = ctx.reg_alloc.ReadQ(arg_a);
++    auto Qb = ctx.reg_alloc.ReadQ(arg_b);
++    RegAlloc::Realize(Qacc, Qa, Qb);
++
++    if constexpr (size == 8) {
++        if (f.is_sub) {
++            code.MLS(Qacc->B16(), Qa->B16(), Qb->B16());
++        } else {
++            code.MLA(Qacc->B16(), Qa->B16(), Qb->B16());
++        }
++    } else if constexpr (size == 16) {
++        if (f.is_sub) {
++            code.MLS(Qacc->H8(), Qa->H8(), Qb->H8());
++        } else {
++            code.MLA(Qacc->H8(), Qa->H8(), Qb->H8());
++        }
++    } else if constexpr (size == 32) {
++        if (f.is_indexed) {
++            if (f.is_sub) {
++                code.MLS(Qacc->S4(), Qa->S4(), Qb->Selem()[f.index]);
++            } else {
++                code.MLA(Qacc->S4(), Qa->S4(), Qb->Selem()[f.index]);
++            }
++        } else {
++            if (f.is_sub) {
++                code.MLS(Qacc->S4(), Qa->S4(), Qb->S4());
++            } else {
++                code.MLA(Qacc->S4(), Qa->S4(), Qb->S4());
++            }
++        }
++    }
++    return true;
++}
++
+ template<typename EmitFn>
+ static void EmitTwoOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -377,16 +631,25 @@ void EmitIR<IR::Opcode::VectorAbs64>(oaknut::CodeGenerator& code, EmitContext& c
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorAdd8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<8>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<8>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.ADD(Vresult, Va, Vb); });
+ }
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorAdd16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<16>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<16>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.ADD(Vresult, Va, Vb); });
+ }
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorAdd32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<32>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<32>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.ADD(Vresult, Va, Vb); });
+ }
+ 
+@@ -966,6 +1229,17 @@ void EmitIR<IR::Opcode::VectorMultiply16>(oaknut::CodeGenerator& code, EmitConte
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorMultiply32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (const auto it = ctx.fused_vec_indexed_mul.find(inst); it != ctx.fused_vec_indexed_mul.end()) {
++        const FusedVectorIndexedMul& f = it->second;
++        auto arg_a = ctx.reg_alloc.MakeReadArg(f.lhs);
++        auto arg_m = ctx.reg_alloc.MakeReadArg(f.vec);
++        auto Qresult = ctx.reg_alloc.WriteQ(inst);
++        auto Qa = ctx.reg_alloc.ReadQ(arg_a);
++        auto Qm = ctx.reg_alloc.ReadQ(arg_m);
++        RegAlloc::Realize(Qresult, Qa, Qm);
++        code.MUL(Qresult->S4(), Qa->S4(), Qm->Selem()[f.index]);
++        return;
++    }
+     EmitThreeOpArranged<32>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.MUL(Vresult, Va, Vb); });
+ }
+ 
+@@ -1036,6 +1310,43 @@ void EmitIR<IR::Opcode::VectorNot>(oaknut::CodeGenerator& code, EmitContext& ctx
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorOr>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (const auto it = ctx.fused_vec_bitselect.find(inst); it != ctx.fused_vec_bitselect.end()) {
++        const FusedVectorBitSelect& f = it->second;
++        auto arg_mask = ctx.reg_alloc.MakeReadArg(f.mask);
++        auto arg_true = ctx.reg_alloc.MakeReadArg(f.true_val);
++        auto arg_false = ctx.reg_alloc.MakeReadArg(f.false_val);
++
++        const IR::Inst* mask_inst = f.mask.GetInst();
++        const IR::Inst* true_inst = f.true_val.GetInst();
++        const IR::Inst* false_inst = f.false_val.GetInst();
++
++        if (false_inst != mask_inst && false_inst != true_inst && false_inst->UseCount() == 1) {
++            // BIT Vd, Vn, Vm: Vd = (Vn & Vm) | (Vd & ~Vm)
++            auto Qdst = ctx.reg_alloc.ReadWriteQ(arg_false, inst);
++            auto Qtrue = ctx.reg_alloc.ReadQ(arg_true);
++            auto Qmask = ctx.reg_alloc.ReadQ(arg_mask);
++            RegAlloc::Realize(Qdst, Qtrue, Qmask);
++            ctx.reg_alloc.ConsumeExtraUse(mask_inst);
++            code.BIT(Qdst->B16(), Qtrue->B16(), Qmask->B16());
++        } else if (true_inst != mask_inst && true_inst != false_inst && true_inst->UseCount() == 1) {
++            // BIF Vd, Vn, Vm: Vd = (Vd & Vm) | (Vn & ~Vm)
++            auto Qdst = ctx.reg_alloc.ReadWriteQ(arg_true, inst);
++            auto Qfalse = ctx.reg_alloc.ReadQ(arg_false);
++            auto Qmask = ctx.reg_alloc.ReadQ(arg_mask);
++            RegAlloc::Realize(Qdst, Qfalse, Qmask);
++            ctx.reg_alloc.ConsumeExtraUse(mask_inst);
++            code.BIF(Qdst->B16(), Qfalse->B16(), Qmask->B16());
++        } else {
++            // BSL Vd, Vn, Vm: Vd = (Vn & Vd) | (Vm & ~Vd)
++            auto Qdst = ctx.reg_alloc.ReadWriteQ(arg_mask, inst);
++            auto Qtrue = ctx.reg_alloc.ReadQ(arg_true);
++            auto Qfalse = ctx.reg_alloc.ReadQ(arg_false);
++            RegAlloc::Realize(Qdst, Qtrue, Qfalse);
++            ctx.reg_alloc.ConsumeExtraUse(mask_inst);
++            code.BSL(Qdst->B16(), Qtrue->B16(), Qfalse->B16());
++        }
++        return;
++    }
+     EmitThreeOpArranged<8>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.ORR(Vresult, Va, Vb); });
+ }
+ 
+@@ -1594,16 +1905,25 @@ void EmitIR<IR::Opcode::VectorSignedSaturatedShiftLeftUnsigned64>(oaknut::CodeGe
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorSub8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<8>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<8>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.SUB(Vresult, Va, Vb); });
+ }
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorSub16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<16>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<16>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.SUB(Vresult, Va, Vb); });
+ }
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorSub32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (TryEmitFusedVectorMulAdd<32>(code, ctx, inst)) {
++        return;
++    }
+     EmitThreeOpArranged<32>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.SUB(Vresult, Va, Vb); });
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+index d9f46f4..3f570eb 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -449,6 +449,21 @@ void EmitIR<IR::Opcode::FPVectorMinNumeric64>(oaknut::CodeGenerator& code, EmitC
+ 
+ template<>
+ void EmitIR<IR::Opcode::FPVectorMul32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (const auto it = ctx.fused_vec_indexed_mul.find(inst); it != ctx.fused_vec_indexed_mul.end()) {
++        const FusedVectorIndexedMul& f = it->second;
++        auto arg_a = ctx.reg_alloc.MakeReadArg(f.lhs);
++        auto arg_m = ctx.reg_alloc.MakeReadArg(f.vec);
++        const bool fpcr_controlled = inst->GetArg(2).GetU1();
++        auto Qresult = ctx.reg_alloc.WriteQ(inst);
++        auto Qa = ctx.reg_alloc.ReadQ(arg_a);
++        auto Qm = ctx.reg_alloc.ReadQ(arg_m);
++        RegAlloc::Realize(Qresult, Qa, Qm);
++        ctx.fpsr.Load();
++        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
++            code.FMUL(Qresult->S4(), Qa->S4(), Qm->Selem()[f.index]);
++        });
++        return;
++    }
+     EmitThreeOpArranged<32>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.FMUL(Vresult, Va, Vb); });
+ }
+ 
+@@ -467,6 +482,22 @@ void EmitIR<IR::Opcode::FPVectorMulAdd16>(oaknut::CodeGenerator& code, EmitConte
+ 
+ template<>
+ void EmitIR<IR::Opcode::FPVectorMulAdd32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (const auto it = ctx.fused_vec_fmls.find(inst); it != ctx.fused_vec_fmls.end()) {
++        const FusedVectorFmls& f = it->second;
++        auto arg_acc = ctx.reg_alloc.MakeReadArg(f.acc);
++        auto arg_n = ctx.reg_alloc.MakeReadArg(f.mul_n);
++        auto arg_m = ctx.reg_alloc.MakeReadArg(f.mul_m);
++        const bool fpcr_controlled = inst->GetArg(3).GetU1();
++        auto Qacc = ctx.reg_alloc.ReadWriteQ(arg_acc, inst);
++        auto Qn = ctx.reg_alloc.ReadQ(arg_n);
++        auto Qm = ctx.reg_alloc.ReadQ(arg_m);
++        RegAlloc::Realize(Qacc, Qn, Qm);
++        ctx.fpsr.Load();
++        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
++            code.FMLS(Qacc->S4(), Qn->S4(), Qm->S4());
++        });
++        return;
++    }
+     EmitFMA<32>(code, ctx, inst, [&](auto Va, auto Vn, auto Vm) { code.FMLA(Va, Vn, Vm); });
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_context.h b/src/dynarmic/backend/arm64/emit_context.h
+index e3a439f..d5ecadb 100644
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -81,6 +81,38 @@ struct FusedBitfieldOp {
+     bool is_signed = false;
+ };
+ 
++struct FusedVectorBitSelect {
++    const IR::Inst* and_inst = nullptr;
++    const IR::Inst* andnot_inst = nullptr;
++    IR::Value mask;
++    IR::Value true_val;
++    IR::Value false_val;
++};
++
++struct FusedVectorIndexedMul {
++    const IR::Inst* bcast_inst = nullptr;
++    IR::Value lhs;
++    IR::Value vec;
++    u8 index = 0;
++};
++
++struct FusedVectorMulAdd {
++    const IR::Inst* mul_inst = nullptr;
++    IR::Value acc;
++    IR::Value mul_a;
++    IR::Value mul_b;
++    bool is_sub = false;
++    bool is_indexed = false;
++    u8 index = 0;
++};
++
++struct FusedVectorFmls {
++    const IR::Inst* neg_inst = nullptr;
++    IR::Value acc;
++    IR::Value mul_n;
++    IR::Value mul_m;
++};
++
+ struct FusedExclusiveRmw {
+     IR::Inst* excl_write = nullptr;
+     IR::Inst* alu_op = nullptr;          // nullptr for pure XCHG (LDREX; STREX)
+@@ -138,6 +170,10 @@ struct EmitContext {
+     tsl::robin_map<const IR::Inst*, FusedShiftedOp> fused_shifted_ops;
+     tsl::robin_map<const IR::Inst*, FusedMulAddOp> fused_mul_adds;
+     tsl::robin_map<const IR::Inst*, FusedBitfieldOp> fused_bitfield_ops;
++    tsl::robin_map<const IR::Inst*, FusedVectorBitSelect> fused_vec_bitselect;
++    tsl::robin_map<const IR::Inst*, FusedVectorIndexedMul> fused_vec_indexed_mul;
++    tsl::robin_map<const IR::Inst*, FusedVectorMulAdd> fused_vec_mul_add;
++    tsl::robin_map<const IR::Inst*, FusedVectorFmls> fused_vec_fmls;
+ 
+     // Block-local Thumb CBZ/CBNZ fusion: bypass IsZero32 + StackLayout::check_bit round-trip
+     // by testing the source register directly in EmitA32Terminal(CheckBit).
+diff --git a/src/dynarmic/backend/arm64/stack_layout.h b/src/dynarmic/backend/arm64/stack_layout.h
+index 96e9261..ff3cf0a 100644
+--- a/src/dynarmic/backend/arm64/stack_layout.h
++++ b/src/dynarmic/backend/arm64/stack_layout.h
+@@ -23,7 +23,7 @@ struct alignas(16) RSBEntry {
+     u64 code_ptr;
+ };
+ 
+-constexpr size_t RSBCount = 16;
++constexpr size_t RSBCount = 32;
+ constexpr u64 RSBIndexMask = (RSBCount - 1) * sizeof(RSBEntry);
+ 
+ struct alignas(16) StackLayout {
+diff --git a/src/dynarmic/backend/riscv64/emit_riscv64_data_processing.cpp b/src/dynarmic/backend/riscv64/emit_riscv64_data_processing.cpp
+index 51ed027..f05c547 100644
+--- a/src/dynarmic/backend/riscv64/emit_riscv64_data_processing.cpp
++++ b/src/dynarmic/backend/riscv64/emit_riscv64_data_processing.cpp
+@@ -494,11 +494,21 @@ void EmitIR<IR::Opcode::ByteReverseHalf>(biscuit::Assembler&, EmitContext&, IR::
+     UNIMPLEMENTED();
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::ByteReverseHalf32>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
+ template<>
+ void EmitIR<IR::Opcode::ByteReverseDual>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+     UNIMPLEMENTED();
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::BitReverse32>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
+ template<>
+ void EmitIR<IR::Opcode::CountLeadingZeros32>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+     UNIMPLEMENTED();
+diff --git a/src/dynarmic/backend/x64/emit_x64_data_processing.cpp b/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+index 98197c2..1201bad 100644
+--- a/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
++++ b/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+@@ -1547,6 +1547,14 @@ void EmitX64::EmitByteReverseHalf(EmitContext& ctx, IR::Inst* inst) {
+     ctx.reg_alloc.DefineValue(inst, result);
+ }
+ 
++void EmitX64::EmitByteReverseHalf32(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
++    code.bswap(result);
++    code.rol(result, 16);
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ void EmitX64::EmitByteReverseDual(EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
+@@ -1554,6 +1562,32 @@ void EmitX64::EmitByteReverseDual(EmitContext& ctx, IR::Inst* inst) {
+     ctx.reg_alloc.DefineValue(inst, result);
+ }
+ 
++void EmitX64::EmitBitReverse32(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
++    const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
++    code.bswap(result);
++    code.mov(tmp, result);
++    code.shr(result, 4);
++    code.and_(result, 0x0F0F0F0Fu);
++    code.and_(tmp, 0x0F0F0F0Fu);
++    code.shl(tmp, 4);
++    code.or_(result, tmp);
++    code.mov(tmp, result);
++    code.shr(result, 2);
++    code.and_(result, 0x33333333u);
++    code.and_(tmp, 0x33333333u);
++    code.shl(tmp, 2);
++    code.or_(result, tmp);
++    code.mov(tmp, result);
++    code.shr(result, 1);
++    code.and_(result, 0x55555555u);
++    code.and_(tmp, 0x55555555u);
++    code.shl(tmp, 1);
++    code.or_(result, tmp);
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ void EmitX64::EmitCountLeadingZeros32(EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     if (code.HasHostFeature(HostFeature::LZCNT)) {
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index fa602e1..ca95653 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -813,7 +813,7 @@ bool TranslatorVisitor::asimd_VMLA_float(bool D, bool sz, size_t Vn, size_t Vd,
+ bool TranslatorVisitor::asimd_VMLS_float(bool D, bool sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
+     return FloatingPointInstruction(*this, D, sz, Vn, Vd, N, Q, M, Vm, [this](const auto& reg_d, const auto& reg_n, const auto& reg_m) {
+         const auto product = ir.FPVectorMul(32, reg_n, reg_m, false);
+-        return ir.FPVectorAdd(32, reg_d, ir.FPVectorNeg(32, product), false);
++        return ir.FPVectorSub(32, reg_d, product, false);
+     });
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/reversal.cpp b/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
+index 4bf5949..9e264a6 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
+@@ -17,23 +17,7 @@ bool TranslatorVisitor::arm_RBIT(Cond cond, Reg d, Reg m) {
+         return true;
+     }
+ 
+-    const IR::U32 swapped = ir.ByteReverseWord(ir.GetRegister(m));
+-
+-    // ((x & 0xF0F0F0F0) >> 4) | ((x & 0x0F0F0F0F) << 4)
+-    const IR::U32 first_lsr = ir.LogicalShiftRight(ir.And(swapped, ir.Imm32(0xF0F0F0F0)), ir.Imm8(4));
+-    const IR::U32 first_lsl = ir.LogicalShiftLeft(ir.And(swapped, ir.Imm32(0x0F0F0F0F)), ir.Imm8(4));
+-    const IR::U32 corrected = ir.Or(first_lsl, first_lsr);
+-
+-    // ((x & 0x88888888) >> 3) | ((x & 0x44444444) >> 1) |
+-    // ((x & 0x22222222) << 1) | ((x & 0x11111111) << 3)
+-    const IR::U32 second_lsr = ir.LogicalShiftRight(ir.And(corrected, ir.Imm32(0x88888888)), ir.Imm8(3));
+-    const IR::U32 third_lsr = ir.LogicalShiftRight(ir.And(corrected, ir.Imm32(0x44444444)), ir.Imm8(1));
+-    const IR::U32 second_lsl = ir.LogicalShiftLeft(ir.And(corrected, ir.Imm32(0x22222222)), ir.Imm8(1));
+-    const IR::U32 third_lsl = ir.LogicalShiftLeft(ir.And(corrected, ir.Imm32(0x11111111)), ir.Imm8(3));
+-
+-    const IR::U32 result = ir.Or(ir.Or(ir.Or(second_lsr, third_lsr), second_lsl), third_lsl);
+-
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, ir.BitReverse32(ir.GetRegister(m)));
+     return true;
+ }
+ 
+@@ -62,12 +46,7 @@ bool TranslatorVisitor::arm_REV16(Cond cond, Reg d, Reg m) {
+         return true;
+     }
+ 
+-    const auto reg_m = ir.GetRegister(m);
+-    const auto lo = ir.And(ir.LogicalShiftRight(reg_m, ir.Imm8(8), ir.Imm1(0)).result, ir.Imm32(0x00FF00FF));
+-    const auto hi = ir.And(ir.LogicalShiftLeft(reg_m, ir.Imm8(8), ir.Imm1(0)).result, ir.Imm32(0xFF00FF00));
+-    const auto result = ir.Or(lo, hi);
+-
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, ir.ByteReverseHalf32(ir.GetRegister(m)));
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+index 18096d7..ef79e79 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+@@ -825,17 +825,8 @@ bool TranslatorVisitor::thumb16_REV(Reg m, Reg d) {
+ 
+ // REV16 <Rd>, <Rm>
+ // Rd cannot encode R15.
+-// TODO: Consider optimizing
+ bool TranslatorVisitor::thumb16_REV16(Reg m, Reg d) {
+-    const auto Rm = ir.GetRegister(m);
+-    const auto upper_half = ir.LeastSignificantHalf(ir.LogicalShiftRight(Rm, ir.Imm8(16), ir.Imm1(0)).result);
+-    const auto lower_half = ir.LeastSignificantHalf(Rm);
+-    const auto rev_upper_half = ir.ZeroExtendHalfToWord(ir.ByteReverseHalf(upper_half));
+-    const auto rev_lower_half = ir.ZeroExtendHalfToWord(ir.ByteReverseHalf(lower_half));
+-    const auto result = ir.Or(ir.LogicalShiftLeft(rev_upper_half, ir.Imm8(16), ir.Imm1(0)).result,
+-                              rev_lower_half);
+-
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, ir.ByteReverseHalf32(ir.GetRegister(m)));
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_misc.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_misc.cpp
+index 9edb231..009b099 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb32_misc.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb32_misc.cpp
+@@ -84,23 +84,7 @@ bool TranslatorVisitor::thumb32_RBIT(Reg n, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    const IR::U32 swapped = ir.ByteReverseWord(ir.GetRegister(m));
+-
+-    // ((x & 0xF0F0F0F0) >> 4) | ((x & 0x0F0F0F0F) << 4)
+-    const IR::U32 first_lsr = ir.LogicalShiftRight(ir.And(swapped, ir.Imm32(0xF0F0F0F0)), ir.Imm8(4));
+-    const IR::U32 first_lsl = ir.LogicalShiftLeft(ir.And(swapped, ir.Imm32(0x0F0F0F0F)), ir.Imm8(4));
+-    const IR::U32 corrected = ir.Or(first_lsl, first_lsr);
+-
+-    // ((x & 0x88888888) >> 3) | ((x & 0x44444444) >> 1) |
+-    // ((x & 0x22222222) << 1) | ((x & 0x11111111) << 3)
+-    const IR::U32 second_lsr = ir.LogicalShiftRight(ir.And(corrected, ir.Imm32(0x88888888)), ir.Imm8(3));
+-    const IR::U32 third_lsr = ir.LogicalShiftRight(ir.And(corrected, ir.Imm32(0x44444444)), ir.Imm8(1));
+-    const IR::U32 second_lsl = ir.LogicalShiftLeft(ir.And(corrected, ir.Imm32(0x22222222)), ir.Imm8(1));
+-    const IR::U32 third_lsl = ir.LogicalShiftLeft(ir.And(corrected, ir.Imm32(0x11111111)), ir.Imm8(3));
+-
+-    const IR::U32 result = ir.Or(ir.Or(ir.Or(second_lsr, third_lsr), second_lsl), third_lsl);
+-
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, ir.BitReverse32(ir.GetRegister(m)));
+     return true;
+ }
+ 
+@@ -120,12 +104,7 @@ bool TranslatorVisitor::thumb32_REV16(Reg n, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    const auto reg_m = ir.GetRegister(m);
+-    const auto lo = ir.And(ir.LogicalShiftRight(reg_m, ir.Imm8(8), ir.Imm1(0)).result, ir.Imm32(0x00FF00FF));
+-    const auto hi = ir.And(ir.LogicalShiftLeft(reg_m, ir.Imm8(8), ir.Imm1(0)).result, ir.Imm32(0xFF00FF00));
+-    const auto result = ir.Or(lo, hi);
+-
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, ir.ByteReverseHalf32(ir.GetRegister(m)));
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+index 7c57c34..53ca1ff 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+@@ -175,7 +175,7 @@ bool TranslatorVisitor::vfp_VMLS(Cond cond, bool D, size_t Vn, size_t Vd, bool s
+         const auto reg_n = ir.GetExtendedRegister(n);
+         const auto reg_m = ir.GetExtendedRegister(m);
+         const auto reg_d = ir.GetExtendedRegister(d);
+-        const auto result = ir.FPAdd(reg_d, ir.FPNeg(ir.FPMul(reg_n, reg_m)));
++        const auto result = ir.FPSub(reg_d, ir.FPMul(reg_n, reg_m));
+         ir.SetExtendedRegister(d, result);
+     });
+ }
+diff --git a/src/dynarmic/ir/ir_emitter.cpp b/src/dynarmic/ir/ir_emitter.cpp
+index fc4f69b..8f4f67b 100644
+--- a/src/dynarmic/ir/ir_emitter.cpp
++++ b/src/dynarmic/ir/ir_emitter.cpp
+@@ -465,10 +465,18 @@ U16 IREmitter::ByteReverseHalf(const U16& a) {
+     return Inst<U16>(Opcode::ByteReverseHalf, a);
+ }
+ 
++U32 IREmitter::ByteReverseHalf32(const U32& a) {
++    return Inst<U32>(Opcode::ByteReverseHalf32, a);
++}
++
+ U64 IREmitter::ByteReverseDual(const U64& a) {
+     return Inst<U64>(Opcode::ByteReverseDual, a);
+ }
+ 
++U32 IREmitter::BitReverse32(const U32& a) {
++    return Inst<U32>(Opcode::BitReverse32, a);
++}
++
+ U32U64 IREmitter::CountLeadingZeros(const U32U64& a) {
+     if (a.GetType() == IR::Type::U32) {
+         return Inst<U32>(Opcode::CountLeadingZeros32, a);
+diff --git a/src/dynarmic/ir/ir_emitter.h b/src/dynarmic/ir/ir_emitter.h
+index d37df24..76c1e59 100644
+--- a/src/dynarmic/ir/ir_emitter.h
++++ b/src/dynarmic/ir/ir_emitter.h
+@@ -141,7 +141,9 @@ public:
+     U64 IndeterminateExtendToLong(const UAny& a);
+     U32 ByteReverseWord(const U32& a);
+     U16 ByteReverseHalf(const U16& a);
++    U32 ByteReverseHalf32(const U32& a);
+     U64 ByteReverseDual(const U64& a);
++    U32 BitReverse32(const U32& a);
+     U32U64 CountLeadingZeros(const U32U64& a);
+     U32U64 ExtractRegister(const U32U64& a, const U32U64& b, const U8& lsb);
+     U32U64 ReplicateBit(const U32U64& a, u8 bit);
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index dd060e0..6a982a3 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -160,7 +160,9 @@ OPCODE(ZeroExtendWordToLong,                                U64,            U32
+ OPCODE(ZeroExtendLongToQuad,                                U128,           U64                                                             )
+ OPCODE(ByteReverseWord,                                     U32,            U32                                                             )
+ OPCODE(ByteReverseHalf,                                     U16,            U16                                                             )
++OPCODE(ByteReverseHalf32,                                   U32,            U32                                                             )
+ OPCODE(ByteReverseDual,                                     U64,            U64                                                             )
++OPCODE(BitReverse32,                                        U32,            U32                                                             )
+ OPCODE(CountLeadingZeros32,                                 U32,            U32                                                             )
+ OPCODE(CountLeadingZeros64,                                 U64,            U64                                                             )
+ OPCODE(ExtractRegister32,                                   U32,            U32,            U32,            U8                              )
+diff --git a/src/dynarmic/ir/opt/constant_propagation_pass.cpp b/src/dynarmic/ir/opt/constant_propagation_pass.cpp
+index 83ed849..8793baf 100644
+--- a/src/dynarmic/ir/opt/constant_propagation_pass.cpp
++++ b/src/dynarmic/ir/opt/constant_propagation_pass.cpp
+@@ -153,6 +153,16 @@ void FoldByteReverse(IR::Inst& inst, Op op) {
+     } else if (op == Op::ByteReverseHalf) {
+         const u16 result = mcl::bit::swap_bytes_16(static_cast<u16>(operand.GetImmediateAsU64()));
+         inst.ReplaceUsesWith(IR::Value{result});
++    } else if (op == Op::ByteReverseHalf32) {
++        const u32 v = static_cast<u32>(operand.GetImmediateAsU64());
++        const u32 result = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
++        inst.ReplaceUsesWith(IR::Value{result});
++    } else if (op == Op::BitReverse32) {
++        u32 v = mcl::bit::swap_bytes_32(static_cast<u32>(operand.GetImmediateAsU64()));
++        v = ((v & 0xF0F0F0F0u) >> 4) | ((v & 0x0F0F0F0Fu) << 4);
++        v = ((v & 0xCCCCCCCCu) >> 2) | ((v & 0x33333333u) << 2);
++        v = ((v & 0xAAAAAAAAu) >> 1) | ((v & 0x55555555u) << 1);
++        inst.ReplaceUsesWith(IR::Value{v});
+     } else {
+         const u64 result = mcl::bit::swap_bytes_64(operand.GetImmediateAsU64());
+         inst.ReplaceUsesWith(IR::Value{result});
+@@ -544,7 +554,9 @@ void ConstantPropagation(IR::Block& block) {
+             break;
+         case Op::ByteReverseWord:
+         case Op::ByteReverseHalf:
++        case Op::ByteReverseHalf32:
+         case Op::ByteReverseDual:
++        case Op::BitReverse32:
+             FoldByteReverse(inst, opcode);
+             break;
+         default:

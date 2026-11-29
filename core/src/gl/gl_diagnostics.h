@@ -25,6 +25,7 @@ struct GlMapDiagnostic {
     std::uint64_t id = 0;
     std::uintptr_t context = 0;
     GLuint buffer = 0;
+    bool readable = false;
 };
 
 // Bounded mirror diagnostics for glMapBufferRange. The returned identity follows a mapping into

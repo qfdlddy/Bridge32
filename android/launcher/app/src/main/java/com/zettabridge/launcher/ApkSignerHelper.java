@@ -83,7 +83,7 @@ final class ApkSignerHelper {
                 KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
                 kpg.initialize(2048, new SecureRandom());
                 KeyPair kp = kpg.generateKeyPair();
-                byte[] der = buildSelfSignedCert(kp, "ZettaBridge Export");
+                byte[] der = buildSelfSignedCert(kp, "Bridge32 Export");
                 privateKey = kp.getPrivate();
                 cert = (X509Certificate) CertificateFactory.getInstance("X.509")
                         .generateCertificate(new ByteArrayInputStream(der));
@@ -93,7 +93,7 @@ final class ApkSignerHelper {
         }
 
         ApkSigner.SignerConfig signerConfig = new ApkSigner.SignerConfig.Builder(
-                "zettabridge", privateKey, Collections.singletonList(cert))
+                "bridge32", privateKey, Collections.singletonList(cert))
                 .build();
         try (RandomAccessFile raf = new RandomAccessFile(unsignedApk, "r")) {
             new ApkSigner.Builder(Collections.singletonList(signerConfig))

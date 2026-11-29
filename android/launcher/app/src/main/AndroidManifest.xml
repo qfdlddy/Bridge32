@@ -13,6 +13,12 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Guests predate scoped storage and write their own files under /sdcard (the dictionary
+         saves bookmarks to /sdcard/<name>.bmk). They cannot ask for a document tree, so the
+         launcher holds "All files access" on their behalf; granted from the library screen. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <!-- Android 11+ package visibility for Play Store licensing/billing and Google Play Services/Games. -->
     <queries>
@@ -33,7 +39,7 @@
     <application
         android:name=".ZbApplication"
         android:allowBackup="false"
-        android:label="ZettaBridge"
+        android:label="Bridge32"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.Light.DarkActionBar">
@@ -54,8 +60,6 @@
             android:enabled="false"
             android:exported="true"
             android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:screenOrientation="sensorLandscape"
             android:taskAffinity="${applicationId}.switch"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <intent-filter>
@@ -69,8 +73,10 @@
              start in a fresh one. -->
         <activity
             android:name=".PluginSwitchActivity"
+            android:enabled="true"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:launchMode="singleTop"
             android:taskAffinity="${applicationId}.switch"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
@@ -92,6 +98,13 @@
         <receiver
             android:name=".NotificationRelayReceiver"
             android:exported="false" />
+
+        <!-- Stub for a plugin service. PluginContext rewrites a guest service component to this one;
+             Stubs$GuestService instantiates the plugin service in :guest. -->
+        <service
+            android:name=".Stubs$GuestService"
+            android:exported="false"
+            android:process=":guest" />
 
         <!-- Stub pool. GuestInstrumentation replaces each with the plugin activity named in the intent. -->
         <activity

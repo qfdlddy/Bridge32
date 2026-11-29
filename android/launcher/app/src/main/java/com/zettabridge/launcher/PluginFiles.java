@@ -25,17 +25,115 @@ final class PluginFiles {
     private PluginFiles() {}
 
     /**
-     * Copies an expansion file into the plugin's OBB directory. Android only finds an OBB whose
+     * Key in a plugin's {@code meta.properties} listing the expansion files it owns, one per line.
+     * {@code PluginRecord} writes it and {@link #obbOwner} reads it, so the format has one home.
+     */
+    static final String OBB_NAMES_KEY = "obbNames";
+
+    /**
+     * The other plugin that recorded {@code fileName} as its expansion file, or null when no other
+     * plugin owns it. {@code pluginsDir} holds one directory per imported plugin. The framework
+     * gives every plugin the same OBB directory (it is named after the host package), so an import
+     * that would replace a file another plugin recorded must be refused instead.
+     */
+    static String obbOwner(File pluginsDir, String fileName, String selfPackage) {
+        File[] dirs = pluginsDir == null ? null : pluginsDir.listFiles();
+        if (dirs == null) return null;
+        for (File dir : dirs) {
+            if (dir == null || !dir.isDirectory() || dir.getName().startsWith(".")) continue;
+            File meta = new File(dir, "meta.properties");
+            if (!meta.isFile()) continue;
+            java.util.Properties properties = new java.util.Properties();
+            try (InputStream in = new FileInputStream(meta)) {
+                properties.load(in);
+            } catch (IOException unreadable) {
+                continue;
+            }
+            String packageName = properties.getProperty("package");
+            if (packageName == null || packageName.equals(selfPackage)) continue;
+            String names = properties.getProperty(OBB_NAMES_KEY);
+            if (names == null || names.isEmpty()) continue;
+            for (String name : names.split("\n")) {
+                if (name.equals(fileName)) return packageName;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Canonical expansion filename for the package name the running guest observes via
+     * {@code Context.getPackageName()}.
+     */
+    static String obbFileName(String kind, long versionCode, String packageName) {
+        return kind + "." + versionCode + "." + packageName + ".obb";
+    }
+
+    /**
+     * Validates a user-chosen expansion filename and normalizes it to the host package name the
+     * guest runtime exposes via {@code Context.getPackageName()}. Accepts files named for either
+     * the original plugin package or the host package, refusing unrelated packages and path
+     * separators.
+     */
+    static String normalizeObbName(String name, String pluginPackage, String hostPackage) throws IOException {
+        if (name == null || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
+            throw new IOException("Choose an expansion file for " + pluginPackage);
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(
+                "^(main|patch|extras)\\.([0-9]+)\\.(.+)\\.obb$").matcher(name);
+        if (!matcher.matches()) {
+            throw new IOException("Choose an expansion file for " + pluginPackage);
+        }
+        String pkg = matcher.group(3);
+        boolean matchesPlugin = pkg.equals(pluginPackage);
+        boolean matchesHost = hostPackage != null && !hostPackage.isEmpty() && pkg.equals(hostPackage);
+        if (!matchesPlugin && !matchesHost) {
+            throw new IOException("Choose an expansion file for " + pluginPackage);
+        }
+        String targetPackage = (hostPackage != null && !hostPackage.isEmpty()) ? hostPackage : pluginPackage;
+        return matcher.group(1) + "." + matcher.group(2) + "." + targetPackage + ".obb";
+    }
+
+    /**
+     * Copies an expansion file into the caller's OBB directory. Android only finds an OBB whose
      * name is the one the package declares, so anything else is refused instead of stored where
      * the guest would never look; the copy is atomic, so a failed import leaves the previous file.
      */
     static void importObb(InputStream in, File obbDir, String packageName, String name) throws IOException {
-        if (name == null || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0
-                || !name.matches("(main|patch|extras)\\.[0-9]+\\."
-                                 + java.util.regex.Pattern.quote(packageName) + "\\.obb")) {
-            throw new IOException("Choose an expansion file for " + packageName);
-        }
-        copyAtomic(in, new File(obbDir, name));
+        importObb(in, obbDir, packageName, packageName, name);
+    }
+
+    /**
+     * Copies an expansion file into {@code obbDir}, accepting names targeting either
+     * {@code pluginPackage} or {@code hostPackage} and storing under {@code hostPackage} so it
+     * matches {@code Context.getPackageName()} inside the guest. Returns the stored filename.
+     */
+    static String importObb(InputStream in, File obbDir, String pluginPackage, String hostPackage, String name)
+            throws IOException {
+        String normalized = normalizeObbName(name, pluginPackage, hostPackage);
+        copyAtomic(in, new File(obbDir, normalized));
+        return normalized;
+    }
+
+    /**
+     * Alignment required for a ZIP {@code STORED} entry in an APK: 16 KiB for native libraries
+     * under {@code lib/} (Android 15+ 16 KB page-size support) and 4 bytes for everything else
+     * (including {@code resources.arsc} and bundled guest assets under {@code assets/}).
+     */
+    static int zipStoredEntryAlignment(String entryName) {
+        return (entryName != null && entryName.startsWith("lib/") && entryName.endsWith(".so"))
+                ? 16384 : 4;
+    }
+
+    /**
+     * Returns the extra-field byte count needed before a ZIP {@code STORED} entry at
+     * {@code headerOffset} with UTF-8 filename length {@code nameByteLength} so its data payload
+     * starts on an exact {@code alignment}-byte boundary (local header is 30 + name + extra).
+     */
+    static int zipAlignmentPadding(long headerOffset, int nameByteLength, int alignment) {
+        if (alignment <= 1) return 0;
+        long dataOffset = headerOffset + 30L + nameByteLength;
+        int remainder = (int) (dataOffset % alignment);
+        return remainder == 0 ? 0 : (alignment - remainder);
     }
 
     static String selectAbi(Set<String> abis) {
@@ -302,7 +400,17 @@ final class PluginFiles {
     }
 
     static void deleteRecursive(File file) {
-        if (file == null || !file.exists()) return;
+        if (file == null) return;
+        java.nio.file.Path path = file.toPath();
+        if (Files.isSymbolicLink(path)) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException ignored) {
+                file.delete();
+            }
+            return;
+        }
+        if (!file.exists()) return;
         File[] children = file.listFiles();
         if (children != null) {
             for (File child : children) deleteRecursive(child);

@@ -23,6 +23,7 @@ constexpr zb::EGLint kEglNone = 0x3038;
 constexpr zb::EGLint kEglRedSize = 0x3024;
 constexpr zb::EGLint kEglVendor = 0x3053;
 constexpr zb::EGLint kEglBadDisplay = 0x3008;
+constexpr zb::EGLint kEglBadMatch = 0x3009;
 constexpr zb::EGLint kEglBadNativeWindow = 0x300b;
 
 zb::LibraryRuntime* g_runtime = nullptr;
@@ -189,6 +190,59 @@ int main() {
         call_egl(zb::ZB_EGL_HC_eglCreateContext, {display, config, 0, context_attribs});
     CHECK(context != 0 && context != config);
     CHECK(egl.value_for(context) == reinterpret_cast<const void*>(0x3000));
+    // No client version was asked for, so the context has no floor.
+    CHECK(!egl.client_version_of(reinterpret_cast<const void*>(0x3000)).has_value());
+
+    // A successful create records the version that context asked for; a failed one records
+    // nothing, and destroying the context forgets it.
+    const std::uint32_t version_attribs = kData + 0x360;
+    write_words(version_attribs, {0x3098, 3, 0x30FB, 0, static_cast<std::uint32_t>(kEglNone)});
+    backend.set_result("eglCreateContext", 0x3010);
+    const std::uint32_t versioned =
+        call_egl(zb::ZB_EGL_HC_eglCreateContext, {display, config, 0, version_attribs});
+    CHECK(versioned != 0);
+    const auto recorded = egl.client_version_of(reinterpret_cast<const void*>(0x3010));
+    CHECK(recorded.has_value() && recorded->first == 3 && recorded->second == 0);
+    // The process-wide maximum is what HostGl reports through, so it must not depend on which
+    // context is current now.
+    CHECK(egl.max_client_version().has_value());
+    CHECK(egl.max_client_version()->first == 3 && egl.max_client_version()->second == 0);
+
+    // Versions above the bridged GLES 3.0 cap are rejected up front with EGL_BAD_MATCH so
+    // engines fall back to 3.0 instead of assuming unbridged 3.1/3.2 core entry points exist.
+    const std::uint32_t es31_attribs = kData + 0x380;
+    write_words(es31_attribs, {0x3098, 3, 0x30FB, 1, static_cast<std::uint32_t>(kEglNone)});
+    backend.clear_calls();
+    backend.set_result("eglCreateContext", 0x3020);
+    CHECK(call_egl(zb::ZB_EGL_HC_eglCreateContext, {display, config, 0, es31_attribs}) == 0);
+    CHECK(backend.calls().empty());
+    CHECK(call_egl(zb::ZB_EGL_HC_eglGetError, {}) == static_cast<std::uint32_t>(kEglBadMatch));
+    CHECK(!egl.client_version_of(reinterpret_cast<const void*>(0x3020)).has_value());
+    CHECK(egl.max_client_version()->first == 3 && egl.max_client_version()->second == 0);
+
+    const std::uint32_t es32_attribs = kData + 0x3A0;
+    write_words(es32_attribs, {0x3098, 3, 0x30FB, 2, static_cast<std::uint32_t>(kEglNone)});
+    backend.clear_calls();
+    CHECK(call_egl(zb::ZB_EGL_HC_eglCreateContext, {display, config, 0, es32_attribs}) == 0);
+    CHECK(backend.calls().empty());
+    CHECK(call_egl(zb::ZB_EGL_HC_eglGetError, {}) == static_cast<std::uint32_t>(kEglBadMatch));
+    CHECK(egl.max_client_version()->first == 3 && egl.max_client_version()->second == 0);
+
+    // A driver-rejected supported version records nothing either.
+    const std::uint32_t es2_attribs = kData + 0x3C0;
+    write_words(es2_attribs, {0x3098, 2, static_cast<std::uint32_t>(kEglNone)});
+    backend.set_result("eglCreateContext", 0);
+    CHECK(call_egl(zb::ZB_EGL_HC_eglCreateContext, {display, config, 0, es2_attribs}) == 0);
+    CHECK(!egl.client_version_of(reinterpret_cast<const void*>(0x0)).has_value());
+    CHECK(egl.max_client_version()->first == 3 && egl.max_client_version()->second == 0);
+
+    backend.set_result("eglDestroyContext", 1);
+    CHECK(call_egl(zb::ZB_EGL_HC_eglDestroyContext, {display, versioned}) == 1);
+    CHECK(!egl.client_version_of(reinterpret_cast<const void*>(0x3010)).has_value());
+    // The driver still supports what a context it already created asked for, so the floor stays.
+    CHECK(egl.max_client_version().has_value());
+    CHECK(egl.max_client_version()->first == 3 && egl.max_client_version()->second == 0);
+    backend.set_result("eglCreateContext", 0x3000);
 
     // eglCreateWindowSurface resolves the window handle through the injected seam.
     backend.clear_calls();

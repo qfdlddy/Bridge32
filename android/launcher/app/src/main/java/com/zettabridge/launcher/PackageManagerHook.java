@@ -101,7 +101,7 @@ final class PackageManagerHook implements InvocationHandler {
                     && packageQueries.get() < MAX_LOGGED_PACKAGE_QUERIES
                     && "getPackageInfo".equals(name) && result instanceof PackageInfo) {
                 PackageInfo pi = (PackageInfo) result;
-                Log.i(TAG, "pm answer pkg=" + pi.packageName + " versionCode=" + pi.getLongVersionCode());
+                Log.i(TAG, "pm answer pkg=" + pi.packageName + " versionCode=" + longVersionCode(pi));
             }
             return rewrite(name, args, result);
         } catch (InvocationTargetException e) {
@@ -132,20 +132,32 @@ final class PackageManagerHook implements InvocationHandler {
                 return pluginActivityResolve(args[0]);
             }
             case "getApplicationInfo":
+                if (result == null) {
+                    return rewriteMissing(name, args);
+                }
                 if (args[0] instanceof String && result instanceof ApplicationInfo
                         && (hostPackage.equals(args[0]) || isCurrentPluginPackage((String) args[0]))) {
                     return withPluginMetaData((ApplicationInfo) result);
                 }
                 return result;
             case "getPackageInfo":
+                if (result == null) {
+                    return rewriteMissing(name, args);
+                }
                 if (args[0] instanceof String && result instanceof PackageInfo
                         && (hostPackage.equals(args[0]) || isCurrentPluginPackage((String) args[0]))) {
-                    PackageInfo rewritten = withPluginVersion((PackageInfo) result);
+                    long flags = (args.length > 1 && args[1] instanceof Number)
+                            ? ((Number) args[1]).longValue() : 0L;
+                    PackageInfo rewritten = withPluginVersion((PackageInfo) result, flags);
                     notePackageQuery((String) args[0], rewritten);
                     return rewritten;
                 }
                 return result;
             case "getInstallerPackageName":
+                if (result == null) {
+                    Object missing = rewriteMissing(name, args);
+                    if (missing != null) return missing;
+                }
                 if (args[0] instanceof String
                         && (hostPackage.equals(args[0]) || isCurrentPluginPackage((String) args[0]))) {
                     if (!"com.android.vending".equals(result)) {
@@ -202,8 +214,15 @@ final class PackageManagerHook implements InvocationHandler {
         int queries = packageQueries.incrementAndGet();
         if (queries > MAX_LOGGED_PACKAGE_QUERIES) return;
         Log.i(TAG, "package query " + queries + ": " + requested + " -> " + answer.packageName
-                + " versionCode=" + answer.getLongVersionCode()
+                + " versionCode=" + longVersionCode(answer)
                 + " versionName=" + answer.versionName);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static long longVersionCode(PackageInfo info) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? info.getLongVersionCode()
+                : info.versionCode;
     }
     private Object pluginComponent(String method, Object arg) {
         if (!(arg instanceof ComponentName)) return null;
@@ -281,7 +300,7 @@ final class PackageManagerHook implements InvocationHandler {
         }
     }
 
-    private PackageInfo withPluginVersion(PackageInfo hostInfo) {
+    private PackageInfo withPluginVersion(PackageInfo hostInfo, long flags) {
         LoadedPlugin p = runtime.current();
         if (p == null || p.info == null) return hostInfo;
         // Clone before mutating so framework-cached PackageInfo instances are never altered in place.
@@ -296,6 +315,30 @@ final class PackageManagerHook implements InvocationHandler {
             copy.versionCode = p.info.versionCode;
         }
         if (copy.applicationInfo != null) copy.applicationInfo = withPluginMetaData(copy.applicationInfo);
+        boolean wantActivities = (flags & PackageManager.GET_ACTIVITIES) != 0 || copy.activities != null;
+        boolean wantServices = (flags & PackageManager.GET_SERVICES) != 0 || copy.services != null;
+        boolean wantReceivers = (flags & PackageManager.GET_RECEIVERS) != 0 || copy.receivers != null;
+        boolean wantProviders = (flags & PackageManager.GET_PROVIDERS) != 0 || copy.providers != null;
+        boolean wantPermissions = (flags & PackageManager.GET_PERMISSIONS) != 0 || copy.requestedPermissions != null;
+        if (wantActivities || wantServices || wantReceivers || wantProviders || wantPermissions) {
+            PackageInfo pluginCopy = clonePackageInfo(p.info);
+            if (wantActivities && pluginCopy.activities != null) {
+                copy.activities = pluginCopy.activities;
+            }
+            if (wantServices && pluginCopy.services != null) {
+                copy.services = pluginCopy.services;
+            }
+            if (wantReceivers && pluginCopy.receivers != null) {
+                copy.receivers = pluginCopy.receivers;
+            }
+            if (wantProviders && pluginCopy.providers != null) {
+                copy.providers = pluginCopy.providers;
+            }
+            if (wantPermissions && pluginCopy.requestedPermissions != null) {
+                copy.requestedPermissions = pluginCopy.requestedPermissions;
+                copy.requestedPermissionsFlags = pluginCopy.requestedPermissionsFlags;
+            }
+        }
         return copy;
     }
 }

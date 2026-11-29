@@ -135,14 +135,28 @@ std::string Process::build_maps() const {
         const MappingIdentity id = identity_at(start, offset);
         std::uint64_t end_page = page + 1;
         while (end_page < page_count && flags_at(end_page) == flags) {
-            std::uint64_t unused = 0;
-            if (!(identity_at(static_cast<std::uint32_t>(end_page << 12), unused) == id)) break;
+            std::uint64_t next_offset = 0;
+            const auto next_addr = static_cast<std::uint32_t>(end_page << 12);
+            const MappingIdentity next_id = identity_at(next_addr, next_offset);
+            if (!(next_id == id)) break;
+            if (id.file != nullptr) {
+                if (next_id.file == nullptr || next_id.file->offset_is_vaddr != id.file->offset_is_vaddr) break;
+                const std::uint64_t expected_delta = (end_page - page) << 12;
+                if (!id.file->offset_is_vaddr) {
+                    if (next_offset != offset + expected_delta) break;
+                } else {
+                    const std::uint64_t start_vaddr = id.file->offset + (start - id.file->start);
+                    const std::uint64_t next_vaddr = next_id.file->offset + (next_addr - next_id.file->start);
+                    if (next_vaddr != start_vaddr + expected_delta) break;
+                }
+            }
             ++end_page;
         }
         char line[256];
-        std::snprintf(line, sizeof line, "%08x-%08llx %c%c%cp %08llx 00:00 0", start,
+        std::snprintf(line, sizeof line, "%08x-%08llx %c%c%c%c %08llx 00:00 0", start,
                       static_cast<unsigned long long>(end_page << 12), (flags & kPageRead) ? 'r' : '-',
                       (flags & kPageWrite) ? 'w' : '-', (flags & kPageExec) ? 'x' : '-',
+                      (flags & kPageShared) ? 's' : 'p',
                       static_cast<unsigned long long>(offset));
         text += line;
         const char* name = nullptr;

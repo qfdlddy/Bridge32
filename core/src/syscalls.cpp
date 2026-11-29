@@ -30,9 +30,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +55,62 @@
 #include "zb/log.h"
 #include "zb/process.h"
 #include "zb/runtime_report.h"
+
+struct ZbIrqCheck {
+    const std::atomic<std::uint64_t>* pending;
+    std::uint64_t allowed_mask;
+    const std::atomic<bool>* exiting;
+};
+
+#if defined(__aarch64__)
+static_assert(EINTR == 4, "zb_irq_syscall_eintr assumes EINTR == 4");
+static_assert(sizeof(std::atomic<std::uint64_t>) == 8);
+static_assert(sizeof(std::atomic<bool>) == 1);
+static_assert(offsetof(ZbIrqCheck, pending) == 0);
+static_assert(offsetof(ZbIrqCheck, allowed_mask) == 8);
+static_assert(offsetof(ZbIrqCheck, exiting) == 16);
+
+extern "C" __attribute__((visibility("hidden"))) long zb_interruptible_syscall6(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5, const ZbIrqCheck* check);
+
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".globl zb_interruptible_syscall6\n"
+    ".hidden zb_interruptible_syscall6\n"
+    ".type zb_interruptible_syscall6, %function\n"
+    "zb_interruptible_syscall6:\n"
+    "  mov x8, x0\n"
+    "  mov x0, x1\n"
+    "  mov x1, x2\n"
+    "  mov x2, x3\n"
+    "  mov x3, x4\n"
+    "  mov x4, x5\n"
+    "  mov x5, x6\n"
+    "  ldr x9, [x7, #0]\n"
+    "  ldr x10, [x7, #8]\n"
+    "  ldr x11, [x7, #16]\n"
+    ".globl zb_irq_syscall_start\n"
+    ".hidden zb_irq_syscall_start\n"
+    "zb_irq_syscall_start:\n"
+    "  ldarb w12, [x11]\n"
+    "  cbnz w12, zb_irq_syscall_eintr\n"
+    "  ldar x13, [x9]\n"
+    "  tst x13, x10\n"
+    "  b.ne zb_irq_syscall_eintr\n"
+    "  svc #0\n"
+    ".globl zb_irq_syscall_end\n"
+    ".hidden zb_irq_syscall_end\n"
+    "zb_irq_syscall_end:\n"
+    "  ret\n"
+    ".globl zb_irq_syscall_eintr\n"
+    ".hidden zb_irq_syscall_eintr\n"
+    "zb_irq_syscall_eintr:\n"
+    "  mov x0, #-4\n"
+    "  ret\n"
+    ".size zb_interruptible_syscall6, .-zb_interruptible_syscall6\n"
+    ".previous\n");
+#endif
 
 namespace zb {
 
@@ -99,22 +157,73 @@ private:
     GuestThread& thread_;
 };
 
-// True when the thread has a signal the guest can act on right now. A syscall interrupted for any
-// other reason is restarted rather than handed an EINTR the guest never asked for.
+// True when the thread has a signal the guest can act on right now (ignoring SIG_IGN and
+// default-ignored signals, which are consumed silently). A syscall interrupted for any other
+// reason is restarted rather than handed an EINTR the guest never asked for.
 constexpr std::uint64_t kUnblockableMask = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
+constexpr std::uint32_t kKuserPage = 0xFFFF0000u;
 
-bool has_deliverable_signal(GuestThread& thread) {
-    return thread.has_pending_signals(thread.sigmask);
+bool overlaps_kuser_page(std::uint32_t addr, std::uint64_t size) {
+    if (size == 0) return false;
+    const std::uint64_t start = addr;
+    const std::uint64_t end = start + size;
+    constexpr std::uint64_t kKuserStart = kKuserPage;
+    constexpr std::uint64_t kKuserEnd = kKuserStart + kPageSize;
+    return start < kKuserEnd && end > kKuserStart;
+}
+
+bool default_ignored_signal(int sig) {
+    return sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH;
+}
+
+bool has_deliverable_signal(Process& proc, GuestThread& thread) {
+    const std::uint64_t blocked = thread.sigmask.load(std::memory_order_acquire);
+    std::uint64_t deliverable = thread.pending_signals() & ~blocked;
+    if (deliverable == 0) return false;
+    std::lock_guard<std::mutex> lock(proc.signal_mutex());
+    while (deliverable != 0) {
+        const int bit = std::countr_zero(deliverable);
+        const std::uint64_t sig_mask = 1ULL << bit;
+        deliverable &= ~sig_mask;
+        const int sig = bit + 1;
+        if (sig == SIGKILL || sig == SIGSTOP) return true;
+        const g::ksigaction32& act = proc.sigactions[static_cast<std::size_t>(sig)];
+        const bool ignored = (act.handler == 1 /* SIG_IGN */) ||
+                             (act.handler == 0 /* SIG_DFL */ && default_ignored_signal(sig));
+        if (!ignored) return true;
+        g::siginfo32 discarded;
+        (void)thread.take_signal(~sig_mask, discarded);
+    }
+    return false;
+}
+
+std::int32_t result_of(long host_ret) {
+    return host_ret == -1 ? -errno : static_cast<std::int32_t>(host_ret);
+}
+
+std::int32_t interruptible_syscall(Ctx& c, long nr, long a0 = 0, long a1 = 0, long a2 = 0,
+                                   long a3 = 0, long a4 = 0, long a5 = 0) {
+#if defined(__aarch64__)
+    const ZbIrqCheck check{
+        c.thread.pending_signals_atomic(),
+        ~c.thread.sigmask.load(std::memory_order_acquire),
+        c.proc.exiting_atomic(),
+    };
+    return static_cast<std::int32_t>(
+        zb_interruptible_syscall6(nr, a0, a1, a2, a3, a4, a5, &check));
+#else
+    return result_of(::syscall(nr, a0, a1, a2, a3, a4, a5));
+#endif
 }
 
 template <typename Fn>
-std::int32_t run_blocking(GuestThread& thread, Fn&& fn) {
-    BlockingSection blocking(thread);
+std::int32_t run_blocking(Ctx& c, Fn&& fn) {
+    BlockingSection blocking(c.thread);
     for (;;) {
-        if (has_deliverable_signal(thread)) return -EINTR;
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
         const std::int32_t res = fn();
         if (res != -EINTR) return res;
-        if (has_deliverable_signal(thread)) return -EINTR;
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
     }
 }
 
@@ -122,10 +231,6 @@ std::int32_t run_blocking(GuestThread& thread, Fn&& fn) {
 bool trace_enabled() {
     static const bool enabled = std::getenv("ZB_STRACE") != nullptr;
     return enabled;
-}
-
-std::int32_t result_of(long host_ret) {
-    return host_ret == -1 ? -errno : static_cast<std::int32_t>(host_ret);
 }
 
 template <typename T>
@@ -277,7 +382,7 @@ std::string apk_reader_chain(Ctx& c) {
         std::uint32_t value = 0;
         std::memcpy(&value, word, sizeof value);
         if ((value & 1u) == 0) continue;  // Thumb return addresses are odd
-        std::string label = c.proc.describe_code_address(value & ~1u);
+        std::string label = c.proc.describe_code_address_trylock(value & ~1u);
         if (label.empty()) continue;
         if (label.rfind("libc.so", 0) == 0) continue;
         if (label.rfind("libdl", 0) == 0) continue;
@@ -350,8 +455,11 @@ std::int32_t sys_read_write(Ctx& c, bool is_write) {
         is_write ? std::nullopt : guest_io_apk_read(fd, buf, len);
     const std::int32_t res =
         cached ? *cached
-               : run_blocking(c.thread, [&] {
-                     return result_of(is_write ? ::write(fd, buf, len) : ::read(fd, buf, len));
+               : run_blocking(c, [&] {
+                     return interruptible_syscall(c, is_write ? SYS_write : SYS_read,
+                                                  static_cast<long>(fd),
+                                                  reinterpret_cast<long>(buf),
+                                                  static_cast<long>(len));
                  });
     if (!is_write) {
         if (res > 0 && guest_io_note_read(fd, static_cast<std::size_t>(res), false)) note_apk_reader(c);
@@ -374,7 +482,13 @@ std::int32_t sys_pread_pwrite(Ctx& c, bool is_write) {
         is_write ? std::nullopt : guest_io_apk_pread(fd, buf, len, offset);
     const std::int32_t res =
         cached ? *cached
-               : result_of(is_write ? ::pwrite(fd, buf, len, offset) : ::pread(fd, buf, len, offset));
+               : run_blocking(c, [&] {
+                     return interruptible_syscall(c, is_write ? SYS_pwrite64 : SYS_pread64,
+                                                  static_cast<long>(fd),
+                                                  reinterpret_cast<long>(buf),
+                                                  static_cast<long>(len),
+                                                  static_cast<long>(offset));
+                 });
     if (!is_write) {
         guest_io_note_pread64(fd, static_cast<std::int64_t>(offset), len, res, cached.has_value());
         if (res > 0 && guest_io_note_read(fd, static_cast<std::size_t>(res), true)) note_apk_reader(c);
@@ -412,9 +526,11 @@ std::int32_t sys_readv_writev(Ctx& c, bool is_write) {
         is_write ? std::nullopt : guest_io_apk_readv(fd, iov_ptr, static_cast<int>(count));
     const std::int32_t res =
         cached ? *cached
-               : run_blocking(c.thread, [&] {
-                     return result_of(is_write ? ::writev(fd, iov_ptr, static_cast<int>(count))
-                                               : ::readv(fd, iov_ptr, static_cast<int>(count)));
+               : run_blocking(c, [&] {
+                     return interruptible_syscall(c, is_write ? SYS_writev : SYS_readv,
+                                                  static_cast<long>(fd),
+                                                  reinterpret_cast<long>(iov_ptr),
+                                                  static_cast<long>(static_cast<int>(count)));
                  });
     if (!is_write) {
         if (res > 0 && guest_io_note_read(fd, static_cast<std::size_t>(res), false)) note_apk_reader(c);
@@ -463,6 +579,7 @@ std::int32_t sys_mmap2(Ctx& c) {
 
     if (len == 0) return -EINVAL;
     const std::uint64_t size = page_round_up(len);
+    if (size == 0 || size >= kGuestSpaceSize) return -ENOMEM;
     const bool fixed = (flags & MAP_FIXED) != 0;
     const bool noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
 
@@ -470,6 +587,7 @@ std::int32_t sys_mmap2(Ctx& c) {
     if (fixed || noreplace) {
         if (addr & kPageMask) return -EINVAL;
         if (static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) return -ENOMEM;
+        if (overlaps_kuser_page(addr, size)) return -EINVAL;
         if (noreplace && !c.mem.range_free(addr, size)) return -EEXIST;
         at = addr;
     } else if (addr >= 0x10000 && (addr & kPageMask) == 0 && static_cast<std::uint64_t>(addr) + size <= c.proc.mmap_limit &&
@@ -508,6 +626,9 @@ std::int32_t sys_mmap2(Ctx& c) {
     if (had_exec || (effective_prot & PROT_EXEC)) {
         c.proc.invalidate(at, size);
     }
+    if (fixed) {
+        c.proc.invalidate_rodata(at, size);
+    }
     if (!(flags & MAP_ANONYMOUS) && size >= (256u << 10) && size <= (64u << 20) &&
         ((effective_prot & PROT_EXEC) != 0 || ((effective_prot & PROT_WRITE) == 0 && size >= (1u << 20)))) {
         (void)::madvise(c.mem.base() + at, size, MADV_WILLNEED);
@@ -537,13 +658,17 @@ std::int32_t sys_mremap(Ctx& c) {
     const std::uint32_t fixed_addr = c.a[4];
 
     if ((old_addr & kPageMask) != 0 || new_size == 0) return -EINVAL;
+    if (old_size >= kGuestSpaceSize || new_size >= kGuestSpaceSize) return -ENOMEM;
     if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) return -EINVAL;
     if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
     // Size 0 means "keep the old mapping and make another reference to it", which needs a shared
     // mapping; the guest allocators that use mremap never ask for it.
     if (old_size == 0) return -EINVAL;
+    if (overlaps_kuser_page(old_addr, old_size)) return -EINVAL;
     if (!c.mem.accessible(old_addr, old_size, kPageMapped)) return -EFAULT;
-    const int prot = prot_of_flags(c.mem.page_flags(old_addr));
+    if (c.mem.any_flag(old_addr, old_size, kPageShared)) return -EOPNOTSUPP;
+    const int prot = prot_of_flags(
+        c.mem.page_flags(old_addr + static_cast<std::uint32_t>(old_size - kPageSize)));
 
     const bool fixed = (flags & MREMAP_FIXED) != 0;
     if (!fixed && new_size <= old_size) {
@@ -554,11 +679,13 @@ std::int32_t sys_mremap(Ctx& c) {
             if (!c.mem.unmap(tail, cut)) return -EINVAL;
             c.proc.forget_mappings(tail, cut);
             if (had_exec) c.proc.invalidate(tail, cut);
+            c.proc.invalidate_rodata(tail, cut);
         }
         record_guest_mremap();
         return static_cast<std::int32_t>(old_addr);
     }
     if (!fixed && static_cast<std::uint64_t>(old_addr) + new_size <= kGuestSpaceSize &&
+        !overlaps_kuser_page(old_addr, new_size) &&
         c.mem.range_free(old_addr + static_cast<std::uint32_t>(old_size), new_size - old_size) &&
         c.mem.map_anon(old_addr + static_cast<std::uint32_t>(old_size), new_size - old_size, prot)) {
         record_guest_mremap();
@@ -570,6 +697,7 @@ std::int32_t sys_mremap(Ctx& c) {
     if (fixed) {
         if ((fixed_addr & kPageMask) != 0) return -EINVAL;
         if (static_cast<std::uint64_t>(fixed_addr) + new_size > kGuestSpaceSize) return -ENOMEM;
+        if (overlaps_kuser_page(fixed_addr, new_size)) return -EINVAL;
         // The kernel would unmap whatever sits there; refusing is safer than dropping a mapping
         // the guest still believes in, and no guest allocator relies on the overwrite.
         if (!c.mem.range_free(fixed_addr, new_size)) return -ENOMEM;
@@ -621,6 +749,7 @@ std::int32_t sys_mremap(Ctx& c) {
         c.proc.invalidate(old_addr, old_size);
         c.proc.invalidate(at, new_size);
     }
+    c.proc.invalidate_rodata(old_addr, old_size);
     record_guest_mremap();
     return static_cast<std::int32_t>(at);
 }
@@ -629,11 +758,13 @@ std::int32_t sys_munmap(Ctx& c) {
     const std::uint32_t addr = c.a[0];
     if ((addr & kPageMask) || c.a[1] == 0) return -EINVAL;
     const std::uint64_t size = page_round_up(c.a[1]);
-    if (static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) return -EINVAL;
+    if (size == 0 || static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) return -EINVAL;
+    if (overlaps_kuser_page(addr, size)) return -EINVAL;
     const bool had_exec = c.mem.any_flag(addr, size, kPageExec);
     if (!c.mem.unmap(addr, size)) return -EINVAL;
     c.proc.forget_mappings(addr, size);
     if (had_exec) c.proc.invalidate(addr, size);
+    c.proc.invalidate_rodata(addr, size);
     record_guest_munmap(size);
     return 0;
 }
@@ -643,12 +774,17 @@ std::int32_t sys_mprotect(Ctx& c) {
     if (addr & kPageMask) return -EINVAL;
     if (c.a[1] == 0) return 0;
     const std::uint64_t size = page_round_up(c.a[1]);
+    if (size == 0 || static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) return -ENOMEM;
+    if (overlaps_kuser_page(addr, size)) return -EINVAL;
     if (!c.mem.accessible(addr, size, 0)) return -ENOMEM;
     int prot = static_cast<int>(c.a[2]);
     if ((prot & PROT_EXEC) && c.proc.overlaps_textrel_range(addr, size)) prot |= PROT_WRITE;
     const bool had_exec = c.mem.any_flag(addr, size, kPageExec);
     if (!c.mem.protect(addr, size, prot)) return -EACCES;
     if (had_exec || (prot & PROT_EXEC)) c.proc.invalidate(addr, size);
+    if ((prot & PROT_WRITE) != 0 || (prot & PROT_READ) == 0) {
+        c.proc.invalidate_rodata(addr, size);
+    }
     return 0;
 }
 
@@ -657,10 +793,28 @@ std::int32_t sys_madvise(Ctx& c) {
     if (addr & kPageMask) return -EINVAL;
     if (c.a[1] == 0) return 0;
     const std::uint64_t size = page_round_up(c.a[1]);
-    if (!c.mem.accessible(addr, size, 0)) return -ENOMEM;
+    if (size == 0 || static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) return -ENOMEM;
     const int advice = static_cast<int>(c.a[2]);
+    const bool destructive =
+        advice == MADV_DONTNEED
+#ifdef MADV_FREE
+        || advice == MADV_FREE
+#endif
+#ifdef MADV_REMOVE
+        || advice == MADV_REMOVE
+#endif
+        ;
+    if (overlaps_kuser_page(addr, size)) {
+        return destructive ? -EINVAL : 0;
+    }
+    if (!c.mem.accessible(addr, size, 0)) return -ENOMEM;
     const std::int32_t res = result_of(::madvise(c.mem.base() + addr, size, advice));
-    if (res == 0 && advice == MADV_DONTNEED) record_guest_madvise_dontneed(size);
+    if (res == 0) {
+        if (advice == MADV_DONTNEED) record_guest_madvise_dontneed(size);
+        if (destructive && c.mem.any_flag(addr, size, kPageExec)) {
+            c.proc.invalidate(addr, size);
+        }
+    }
     return res;
 }
 
@@ -688,7 +842,7 @@ std::int32_t sys_rt_sigaction(Ctx& c) {
 
 std::int32_t sys_rt_sigprocmask(Ctx& c) {
     if (c.a[3] != 8) return -EINVAL;
-    const std::uint64_t old_mask = c.thread.sigmask;
+    const std::uint64_t old_mask = c.thread.sigmask.load(std::memory_order_acquire);
     if (c.a[1] != 0) {
         std::uint64_t set;
         if (!read_guest(c.mem, c.a[1], set)) return -EFAULT;
@@ -700,17 +854,54 @@ std::int32_t sys_rt_sigprocmask(Ctx& c) {
         default: return -EINVAL;
         }
         mask &= ~kUnblockableMask;
-        c.thread.sigmask = mask;
+        c.thread.sigmask.store(mask, std::memory_order_release);
     }
     if (c.a[2] != 0 && !write_guest(c.mem, c.a[2], old_mask)) return -EFAULT;
     return 0;
 }
 
 std::int32_t sys_sigaltstack(Ctx& c) {
+    constexpr std::uint32_t kSsOnstack = 1u;
+    constexpr std::uint32_t kSsDisable = 2u;
+    constexpr std::uint32_t kSsAutodisarm = 0x80000000u;
+    constexpr std::uint32_t kMinSigStkSz = 2048u;
+
+    const g::stack32& cur = c.thread.altstack;
+    const std::uint32_t cur_flags = static_cast<std::uint32_t>(cur.ss_flags);
+    const bool cur_enabled = (cur_flags & kSsDisable) == 0 && cur.ss_size != 0 &&
+                             static_cast<std::uint64_t>(cur.ss_sp) + cur.ss_size <= kGuestSpaceSize;
+    const std::uint32_t sp = c.thread.regs()[13];
+    const bool on_altstack = cur_enabled && sp >= cur.ss_sp && (sp - cur.ss_sp) < cur.ss_size;
+
     g::stack32 ss{};
     const bool has_new = c.a[0] != 0;
-    if (has_new && !read_guest(c.mem, c.a[0], ss)) return -EFAULT;
-    if (c.a[1] != 0 && !write_guest(c.mem, c.a[1], c.thread.altstack)) return -EFAULT;
+    if (has_new) {
+        if (!read_guest(c.mem, c.a[0], ss)) return -EFAULT;
+        if (on_altstack) return -EPERM;
+        const std::uint32_t new_flags = static_cast<std::uint32_t>(ss.ss_flags);
+        const std::uint32_t mode = new_flags & ~kSsAutodisarm;
+        if (mode != 0 && mode != kSsOnstack && mode != kSsDisable) return -EINVAL;
+        if (mode == kSsDisable) {
+            ss.ss_sp = 0;
+            ss.ss_size = 0;
+            ss.ss_flags = static_cast<std::int32_t>(kSsDisable);
+        } else {
+            if (ss.ss_size < kMinSigStkSz) return -ENOMEM;
+            // Per Linux do_sigaltstack, SS_ONSTACK is treated as 0 (enabled), preserving SS_AUTODISARM.
+            ss.ss_flags = static_cast<std::int32_t>(new_flags & kSsAutodisarm);
+        }
+    }
+    if (c.a[1] != 0) {
+        g::stack32 old_ss = cur;
+        if (!cur_enabled) {
+            old_ss.ss_flags = static_cast<std::int32_t>(kSsDisable);
+        } else if (on_altstack) {
+            old_ss.ss_flags = static_cast<std::int32_t>(kSsOnstack);
+        } else {
+            old_ss.ss_flags = 0;
+        }
+        if (!write_guest(c.mem, c.a[1], old_ss)) return -EFAULT;
+    }
     if (has_new) c.thread.altstack = ss;
     return 0;
 }
@@ -759,15 +950,20 @@ std::int32_t sys_sigsuspend(Ctx& c, bool rt) {
         // The legacy call takes the mask itself in the third argument, as one 32-bit set.
         mask = c.a[2];
     }
-    const std::uint64_t saved = c.thread.sigmask;
-    c.thread.sigmask = mask & ~kUnblockableMask;
+    const std::uint64_t saved = c.thread.sigmask.load(std::memory_order_acquire);
+    c.thread.sigmask.store(mask & ~kUnblockableMask, std::memory_order_release);
     {
         BlockingSection blocking(c.thread);
-        while (!has_deliverable_signal(c.thread)) {
+        while (!c.proc.exiting() && !has_deliverable_signal(c.proc, c.thread)) {
             const std::uint32_t token = c.thread.park_token();
-            if (has_deliverable_signal(c.thread)) break;
+            if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) break;
             c.thread.park(token);
         }
+    }
+    if (c.proc.exiting()) {
+        c.thread.sigmask.store(saved, std::memory_order_release);
+        c.stop = true;
+        return -EINTR;
     }
     // The handler runs under the temporary mask; its frame records the one to return to.
     c.thread.saved_sigmask = saved;
@@ -779,6 +975,7 @@ std::int32_t sys_clock_get(Ctx& c, bool res, bool time64) {
     const clockid_t clk = static_cast<clockid_t>(static_cast<std::int32_t>(c.a[0]));
     if ((res ? ::clock_getres(clk, &ts) : ::clock_gettime(clk, &ts)) != 0) return -errno;
     if (!res) {
+#if !defined(ZB_NO_TELEMETRY)
         // Unity's frame clock (Time.deltaTime, coroutine deadlines, WaitForSeconds) comes from
         // this call. A guest whose time source is frozen renders steadily while every
         // time-driven script stalls, which is indistinguishable from a hung game on screen.
@@ -798,6 +995,7 @@ std::int32_t sys_clock_get(Ctx& c, bool res, bool time64) {
                           static_cast<long long>(host_ns % 1000000000));
             runtime_report().note_watch_detail("clock-" + std::to_string(n < 3 ? n : 3), line);
         }
+#endif
     }
     if (c.a[1] == 0) return 0;
     return write_timespec(c.mem, c.a[1], time64, ts) ? 0 : -EFAULT;
@@ -817,16 +1015,18 @@ std::int32_t sys_gettimeofday(Ctx& c) {
 
 std::int32_t sys_clock_nanosleep(Ctx& c, bool time64) {
     timespec req;
-    timespec rem{};
     if (!read_timespec(c.mem, c.a[2], time64, req)) return -EFAULT;
     const clockid_t clk = static_cast<clockid_t>(static_cast<std::int32_t>(c.a[0]));
     const int flags = static_cast<int>(c.a[1]);
     BlockingSection blocking(c.thread);
     for (;;) {
-        if (has_deliverable_signal(c.thread)) return -EINTR;
-        const int rc = ::clock_nanosleep(clk, flags, &req, &rem);
-        if (rc != EINTR) return -rc;
-        if (has_deliverable_signal(c.thread)) {
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
+        timespec rem = req;
+        const std::int32_t res = interruptible_syscall(
+            c, SYS_clock_nanosleep, static_cast<long>(clk), static_cast<long>(flags),
+            reinterpret_cast<long>(&req), reinterpret_cast<long>(&rem));
+        if (res != -EINTR) return res;
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) {
             if (c.a[3] != 0 && (flags & TIMER_ABSTIME) == 0) write_timespec(c.mem, c.a[3], time64, rem);
             return -EINTR;
         }
@@ -836,15 +1036,15 @@ std::int32_t sys_clock_nanosleep(Ctx& c, bool time64) {
 
 std::int32_t sys_nanosleep(Ctx& c) {
     timespec req;
-    timespec rem{};
     if (!read_timespec(c.mem, c.a[0], false, req)) return -EFAULT;
     BlockingSection blocking(c.thread);
     for (;;) {
-        if (has_deliverable_signal(c.thread)) return -EINTR;
-        if (::nanosleep(&req, &rem) == 0) return 0;
-        const int err = errno;
-        if (err != EINTR) return -err;
-        if (has_deliverable_signal(c.thread)) {
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
+        timespec rem = req;
+        const std::int32_t res = interruptible_syscall(
+            c, SYS_nanosleep, reinterpret_cast<long>(&req), reinterpret_cast<long>(&rem));
+        if (res != -EINTR) return res;
+        if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) {
             if (c.a[1] != 0) write_timespec(c.mem, c.a[1], false, rem);
             return -EINTR;
         }
@@ -995,18 +1195,40 @@ std::int32_t sys_prctl(Ctx& c) {
     case PR_GET_NO_NEW_PRIVS:
         return result_of(::prctl(option, static_cast<unsigned long>(c.a[1]), static_cast<unsigned long>(c.a[2]),
                                  static_cast<unsigned long>(c.a[3]), static_cast<unsigned long>(c.a[4])));
-    case PR_SET_NAME:
     case PR_GET_NAME: {
-        std::uint8_t* name = c.mem.host_ptr(c.a[1], 16, option == PR_SET_NAME ? kPageRead : kPageWrite);
+        std::uint8_t* name = c.mem.host_ptr(c.a[1], 16, kPageWrite);
         if (!name) return -EFAULT;
-        const std::int32_t rc = result_of(::prctl(option, name, 0, 0, 0));
-        if (option == PR_SET_NAME && rc == 0) {
-            char label[17];
-            std::memcpy(label, name, 16);
-            label[16] = '\0';
+        return result_of(::prctl(PR_GET_NAME, name, 0, 0, 0));
+    }
+    case PR_SET_NAME: {
+        if (c.a[1] == 0) return -EFAULT;
+        char label[17]{};
+        for (std::size_t i = 0; i < 15; ++i) {
+            const std::uint64_t byte_addr = static_cast<std::uint64_t>(c.a[1]) + i;
+            if (byte_addr >= kGuestSpaceSize) return -EFAULT;
+            const std::uint8_t* ch =
+                c.mem.host_ptr(static_cast<std::uint32_t>(byte_addr), 1, kPageRead);
+            if (!ch) return -EFAULT;
+            label[i] = static_cast<char>(*ch);
+            if (*ch == '\0') break;
+        }
+        label[15] = '\0';
+        const std::int32_t rc = result_of(::prctl(PR_SET_NAME, label, 0, 0, 0));
+        if (rc == 0) {
             if (std::strncmp(label, "FMOD", 4) == 0 || std::strncmp(label, "Audio", 5) == 0) {
-                register_tuned_thread(c.thread.tid, CpuRole::AudioThread);
-                (void)::setpriority(PRIO_PROCESS, 0, -20);
+                const std::int32_t diag = c.thread.diagnostic_tid();
+                boost_audio_thread_priority(diag != 0 ? diag
+                                                      : static_cast<std::int32_t>(::syscall(SYS_gettid)));
+            } else if (std::strncmp(label, "UnityMain", 9) == 0 ||
+                       std::strncmp(label, "UnityGfxDevice", 14) == 0 ||
+                       std::strncmp(label, "RenderThread", 12) == 0 ||
+                       std::strncmp(label, "GameThread", 10) == 0 ||
+                       std::strncmp(label, "GLThread", 8) == 0 ||
+                       std::strncmp(label, "Loading.", 8) == 0 ||
+                       std::strncmp(label, "AsyncRead", 9) == 0) {
+                const std::int32_t diag = c.thread.diagnostic_tid();
+                register_tuned_thread(diag != 0 ? diag : static_cast<std::int32_t>(::syscall(SYS_gettid)),
+                                      CpuRole::MainThread);
             } else if (affinity_rebalance_enabled() && is_rebalance_worker_name(label)) {
                 cpu_set_t cur;
                 CPU_ZERO(&cur);
@@ -1059,7 +1281,7 @@ std::int32_t sys_futex(Ctx& c, bool time64) {
         for (;;) {
             // Ordered against post_signal(): the flag above is set before this check, and a poster
             // sets the pending bit before it reads the flag, so a signal is never missed here.
-            if (has_deliverable_signal(c.thread)) return -EINTR;
+            if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
             if (trace_futex) {
                 // Futex census: opt-in via ZB_FUTEX_TRACE=1 so normal frames avoid futex_mutex_ contention.
                 thread_local std::uint64_t t_fallback_tid = 0;
@@ -1070,12 +1292,15 @@ std::int32_t sys_futex(Ctx& c, bool time64) {
                 }
                 runtime_report().note_futex_wait(c.a[0], c.a[2], report_tid);
             }
-            const std::int32_t res = result_of(::syscall(SYS_futex, uaddr, op, c.a[2], tsp, nullptr, c.a[5]));
+            const std::int32_t res = interruptible_syscall(
+                c, SYS_futex, reinterpret_cast<long>(uaddr), static_cast<long>(op),
+                static_cast<long>(c.a[2]), reinterpret_cast<long>(tsp), 0,
+                static_cast<long>(c.a[5]));
             if (trace_futex) {
                 runtime_report().note_futex_returned(c.a[0], res);
             }
             if (res != -EINTR) return res;
-            if (has_deliverable_signal(c.thread)) return -EINTR;
+            if (c.proc.exiting() || has_deliverable_signal(c.proc, c.thread)) return -EINTR;
             // Interrupted by our own wakeup with nothing to deliver: wait again. A timed wait
             // restarts with its full timeout, as a restarted guest wait would.
         }
@@ -1190,8 +1415,18 @@ std::int32_t sys_poll(Ctx& c, bool ppoll, bool time64) {
     std::uint8_t* fds = c.mem.host_ptr(c.a[0], static_cast<std::uint64_t>(nfds) * sizeof(pollfd), kPageRead | kPageWrite);
     if (nfds != 0 && fds == nullptr) return -EFAULT;
     if (!ppoll) {
-        return run_blocking(c.thread, [&] {
-            return result_of(::poll(reinterpret_cast<pollfd*>(fds), nfds, static_cast<int>(c.a[2])));
+        const int timeout_ms = static_cast<int>(c.a[2]);
+        timespec ts{};
+        timespec* tsp = nullptr;
+        if (timeout_ms >= 0) {
+            ts.tv_sec = timeout_ms / 1000;
+            ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+            tsp = &ts;
+        }
+        return run_blocking(c, [&] {
+            return interruptible_syscall(c, SYS_ppoll, reinterpret_cast<long>(fds),
+                                         static_cast<long>(nfds), reinterpret_cast<long>(tsp),
+                                         0, 0);
         });
     }
     timespec ts;
@@ -1201,8 +1436,9 @@ std::int32_t sys_poll(Ctx& c, bool ppoll, bool time64) {
         tsp = &ts;
     }
     // The guest signal mask is emulated; a host mask would affect the wrong signals.
-    return run_blocking(c.thread, [&] {
-        return result_of(::ppoll(reinterpret_cast<pollfd*>(fds), nfds, tsp, nullptr));
+    return run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_ppoll, reinterpret_cast<long>(fds),
+                                     static_cast<long>(nfds), reinterpret_cast<long>(tsp), 0, 0);
     });
 }
 
@@ -1223,21 +1459,26 @@ std::int32_t sys_select(Ctx& c, bool pselect, bool time64) {
     fd_set* e = guest_fd_set(c.mem, c.a[3], fault);
     if (fault) return -EFAULT;
     if (!pselect) {
-        timeval tv;
-        timeval* tvp = nullptr;
+        timespec ts{};
+        timespec* tsp = nullptr;
         if (c.a[4] != 0) {
             g::timeval32 t;
             if (!read_guest(c.mem, c.a[4], t)) return -EFAULT;
-            tv.tv_sec = t.tv_sec;
-            tv.tv_usec = t.tv_usec;
-            tvp = &tv;
+            if (t.tv_sec < 0 || t.tv_usec < 0) return -EINVAL;
+            ts.tv_sec = static_cast<time_t>(t.tv_sec) + static_cast<time_t>(t.tv_usec / 1000000);
+            ts.tv_nsec = static_cast<long>(t.tv_usec % 1000000) * 1000L;
+            tsp = &ts;
         }
-        const std::int32_t res = run_blocking(c.thread, [&] {
-            return result_of(::select(nfds, r, w, e, tvp));
+        const std::int32_t res = run_blocking(c, [&] {
+            return interruptible_syscall(c, SYS_pselect6, static_cast<long>(nfds),
+                                         reinterpret_cast<long>(r), reinterpret_cast<long>(w),
+                                         reinterpret_cast<long>(e), reinterpret_cast<long>(tsp), 0);
         });
         if (res < 0) return res;
-        if (tvp != nullptr) {
-            write_guest(c.mem, c.a[4], g::timeval32{static_cast<std::int32_t>(tv.tv_sec), static_cast<std::int32_t>(tv.tv_usec)});
+        if (tsp != nullptr) {
+            write_guest(c.mem, c.a[4],
+                        g::timeval32{static_cast<std::int32_t>(ts.tv_sec),
+                                     static_cast<std::int32_t>(ts.tv_nsec / 1000L)});
         }
         return res;
     }
@@ -1247,8 +1488,10 @@ std::int32_t sys_select(Ctx& c, bool pselect, bool time64) {
         if (!read_timespec(c.mem, c.a[4], time64, ts)) return -EFAULT;
         tsp = &ts;
     }
-    return run_blocking(c.thread, [&] {
-        return result_of(::pselect(nfds, r, w, e, tsp, nullptr));
+    return run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_pselect6, static_cast<long>(nfds),
+                                     reinterpret_cast<long>(r), reinterpret_cast<long>(w),
+                                     reinterpret_cast<long>(e), reinterpret_cast<long>(tsp), 0);
     });
 }
 
@@ -1278,12 +1521,18 @@ std::int32_t sys_sockaddr_out(Ctx& c, long host_nr, bool with_flags) {
     }
     const bool may_block = host_nr == SYS_accept || host_nr == SYS_accept4;
     const auto invoke = [&] {
+        if (may_block) {
+            return interruptible_syscall(
+                c, host_nr, static_cast<long>(static_cast<int>(c.a[0])),
+                reinterpret_cast<long>(addr), reinterpret_cast<long>(len_ptr),
+                with_flags ? static_cast<long>(static_cast<int>(c.a[3])) : 0);
+        }
         if (with_flags) {
             return result_of(::syscall(host_nr, static_cast<int>(c.a[0]), addr, len_ptr, static_cast<int>(c.a[3])));
         }
         return result_of(::syscall(host_nr, static_cast<int>(c.a[0]), addr, len_ptr));
     };
-    const std::int32_t res = may_block ? run_blocking(c.thread, invoke) : invoke();
+    const std::int32_t res = may_block ? run_blocking(c, invoke) : invoke();
     if (res >= 0 && len != nullptr) {
         const std::uint32_t written = static_cast<std::uint32_t>(local_len);
         write_guest(c.mem, c.a[2], written);
@@ -1296,9 +1545,12 @@ std::int32_t sys_sendto(Ctx& c, std::uint32_t dest, std::uint32_t dest_len) {
     std::uint8_t* to = dest != 0 ? c.mem.host_ptr(dest, dest_len, kPageRead) : nullptr;
     if ((c.a[2] != 0 && buf == nullptr) || (dest != 0 && to == nullptr)) return -EFAULT;
     guest_log_note_write(static_cast<int>(c.a[0]), buf, c.a[2]);
-    return run_blocking(c.thread, [&] {
-        return result_of(::syscall(SYS_sendto, static_cast<int>(c.a[0]), buf, c.a[2], static_cast<int>(c.a[3]), to,
-                                   dest != 0 ? dest_len : 0));
+    return run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_sendto, static_cast<long>(static_cast<int>(c.a[0])),
+                                     reinterpret_cast<long>(buf), static_cast<long>(c.a[2]),
+                                     static_cast<long>(static_cast<int>(c.a[3])),
+                                     reinterpret_cast<long>(to),
+                                     static_cast<long>(dest != 0 ? dest_len : 0u));
     });
 }
 
@@ -1321,9 +1573,12 @@ std::int32_t sys_recvfrom(Ctx& c, std::uint32_t src, std::uint32_t src_len_addr)
         local_len = capacity;
         len_ptr = &local_len;
     }
-    const std::int32_t res = run_blocking(c.thread, [&] {
-        return result_of(::syscall(SYS_recvfrom, static_cast<int>(c.a[0]), buf, c.a[2], static_cast<int>(c.a[3]), from,
-                                   len_ptr));
+    const std::int32_t res = run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_recvfrom, static_cast<long>(static_cast<int>(c.a[0])),
+                                     reinterpret_cast<long>(buf), static_cast<long>(c.a[2]),
+                                     static_cast<long>(static_cast<int>(c.a[3])),
+                                     reinterpret_cast<long>(from),
+                                     reinterpret_cast<long>(len_ptr));
     });
     if (res >= 0 && from_len != nullptr) {
         const std::uint32_t written = static_cast<std::uint32_t>(local_len);
@@ -1440,19 +1695,39 @@ bool control_to_host(GuestMemory& m, std::uint32_t addr, std::uint32_t len, std:
     return true;
 }
 
+void close_scm_rights_cmsg(cmsghdr* h) {
+    if (h == nullptr || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) return;
+    if (h->cmsg_len < CMSG_LEN(0)) return;
+    const std::size_t data_len = h->cmsg_len - CMSG_LEN(0);
+    const std::size_t count = data_len / sizeof(int);
+    const unsigned char* data = CMSG_DATA(h);
+    for (std::size_t i = 0; i < count; ++i) {
+        int fd = -1;
+        std::memcpy(&fd, data + i * sizeof(int), sizeof(int));
+        if (fd >= 0) ::close(fd);
+    }
+}
+
 std::uint32_t control_to_guest(msghdr& host, std::uint8_t* dst, std::uint32_t capacity, int& flags) {
     std::uint32_t offset = 0;
     for (cmsghdr* h = CMSG_FIRSTHDR(&host); h != nullptr; h = CMSG_NXTHDR(&host, h)) {
+        if (h->cmsg_len < CMSG_LEN(0)) break;
         const std::size_t data_len = h->cmsg_len - CMSG_LEN(0);
-        const auto needed = static_cast<std::uint32_t>(sizeof(g::cmsghdr32) + data_len);
-        if (offset + needed > capacity) {
+        const std::uint64_t needed64 = static_cast<std::uint64_t>(sizeof(g::cmsghdr32)) + data_len;
+        if (needed64 > static_cast<std::uint64_t>(capacity - offset)) {
             flags |= MSG_CTRUNC;
+            for (cmsghdr* dropped = h; dropped != nullptr; dropped = CMSG_NXTHDR(&host, dropped)) {
+                close_scm_rights_cmsg(dropped);
+            }
             break;
         }
+        const auto needed = static_cast<std::uint32_t>(needed64);
         const g::cmsghdr32 header{needed, h->cmsg_level, h->cmsg_type};
         std::memcpy(dst + offset, &header, sizeof header);
         std::memcpy(dst + offset + sizeof header, CMSG_DATA(h), data_len);
-        offset = std::min(capacity, offset + ((needed + 3) & ~3u));
+        const std::uint64_t step64 = (needed64 + 3ULL) & ~3ULL;
+        const std::uint64_t next64 = static_cast<std::uint64_t>(offset) + step64;
+        offset = next64 >= capacity ? capacity : static_cast<std::uint32_t>(next64);
     }
     return offset;
 }
@@ -1467,12 +1742,15 @@ std::int32_t sys_sendmsg(Ctx& c) {
         hm.msg.msg_control = hm.control.data();
         hm.msg.msg_controllen = hm.control.size();
     }
-    return run_blocking(c.thread, [&] {
-        return result_of(::sendmsg(static_cast<int>(c.a[0]), &hm.msg, static_cast<int>(c.a[2])));
+    return run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_sendmsg, static_cast<long>(static_cast<int>(c.a[0])),
+                                     reinterpret_cast<long>(&hm.msg),
+                                     static_cast<long>(static_cast<int>(c.a[2])));
     });
 }
 
 std::int32_t sys_recvmsg(Ctx& c) {
+    constexpr std::size_t kMaxRecvmsgControlBytes = 1024u * 1024u;
     g::msghdr32 gm;
     if (!read_guest(c.mem, c.a[1], gm) || c.mem.host_ptr(c.a[1], sizeof gm, kPageWrite) == nullptr) return -EFAULT;
     HostMessage hm;
@@ -1481,12 +1759,15 @@ std::int32_t sys_recvmsg(Ctx& c) {
     if (gm.msg_controllen != 0) {
         guest_control = c.mem.host_ptr(gm.msg_control, gm.msg_controllen, kPageWrite);
         if (guest_control == nullptr) return -EFAULT;
-        hm.control.resize(static_cast<std::size_t>(gm.msg_controllen) * 2 + 64);
+        hm.control.resize(std::min<std::size_t>(static_cast<std::size_t>(gm.msg_controllen) * 2u + 64u,
+                                                kMaxRecvmsgControlBytes));
         hm.msg.msg_control = hm.control.data();
         hm.msg.msg_controllen = hm.control.size();
     }
-    const std::int32_t n = run_blocking(c.thread, [&] {
-        return result_of(::recvmsg(static_cast<int>(c.a[0]), &hm.msg, static_cast<int>(c.a[2])));
+    const std::int32_t n = run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_recvmsg, static_cast<long>(static_cast<int>(c.a[0])),
+                                     reinterpret_cast<long>(&hm.msg),
+                                     static_cast<long>(static_cast<int>(c.a[2])));
     });
     if (n < 0) return n;
     int flags = hm.msg.msg_flags;
@@ -1503,9 +1784,12 @@ std::int32_t sys_epoll_wait(Ctx& c) {
     std::uint8_t* events = c.mem.host_ptr(c.a[1], static_cast<std::uint64_t>(max_events) * sizeof(epoll_event), kPageWrite);
     if (events == nullptr) return -EFAULT;
     // epoll_pwait's guest signal mask is ignored: guest masks are emulated.
-    return run_blocking(c.thread, [&] {
-        return result_of(::epoll_pwait(static_cast<int>(c.a[0]), reinterpret_cast<epoll_event*>(events), max_events,
-                                       static_cast<int>(c.a[3]), nullptr));
+    return run_blocking(c, [&] {
+        return interruptible_syscall(c, SYS_epoll_pwait,
+                                     static_cast<long>(static_cast<int>(c.a[0])),
+                                     reinterpret_cast<long>(events),
+                                     static_cast<long>(max_events),
+                                     static_cast<long>(static_cast<int>(c.a[3])), 0, 0);
     });
 }
 
@@ -1637,6 +1921,7 @@ bool restartable_syscall(std::uint32_t nr, const std::uint32_t* args) {
     case NR_ppoll_time64:
     case NR_epoll_wait:
     case NR_epoll_pwait:
+    case NR__newselect:
     case NR_pselect6:
     case NR_pselect6_time64:
     case NR_rt_sigtimedwait:
@@ -1710,6 +1995,65 @@ bool try_fast_syscall(Process& proc, GuestThread& thread) {
     case NR_sched_yield:
         res = result_of(::sched_yield());
         break;
+    case NR_prctl:
+        if (static_cast<int>(regs[0]) != kPrSetVma) return false;
+        res = 0;
+        break;
+    case NR_madvise: {
+        const int advice = static_cast<int>(regs[2]);
+        if (advice != MADV_NORMAL && advice != MADV_RANDOM && advice != MADV_SEQUENTIAL &&
+            advice != MADV_WILLNEED && advice != MADV_DONTNEED) {
+            return false;
+        }
+        const std::uint32_t addr = regs[0];
+        if (addr & kPageMask) {
+            res = -EINVAL;
+            break;
+        }
+        if (regs[1] == 0) {
+            res = 0;
+            break;
+        }
+        const std::uint64_t size = page_round_up(regs[1]);
+        if (size == 0 || static_cast<std::uint64_t>(addr) + size > kGuestSpaceSize) {
+            res = -ENOMEM;
+            break;
+        }
+        if (overlaps_kuser_page(addr, size)) {
+            res = (advice == MADV_DONTNEED) ? -EINVAL : 0;
+            break;
+        }
+        // Never block on mm_mutex_ inside in-JIT fast SVC (avoids AB-BA deadlock with ClearCache).
+        std::unique_lock<std::mutex> mm_lock(proc.mm_mutex(), std::try_to_lock);
+        if (!mm_lock.owns_lock()) return false;
+        GuestMemory& mem = proc.memory();
+        if (!mem.accessible(addr, size, 0)) {
+            res = -ENOMEM;
+            break;
+        }
+        if (mem.any_flag(addr, size, kPageExec) || mem.any_flag(addr, size, kPageShared) ||
+            mem.has_rodata_folded(addr, size)) {
+            return false;
+        }
+        res = result_of(::madvise(mem.base() + addr, size, advice));
+        if (res == 0 && advice == MADV_DONTNEED) {
+            record_guest_madvise_dontneed(size);
+        }
+        break;
+    }
+    case NR_ARM_cacheflush: {
+        // Mono/V8 JITs flush freshly emitted code ranges that no Dynarmic thread has ever
+        // translated. Skip JIT exit and global thread invalidation when no 64-byte line in
+        // [start, end) has been read as code.
+        const std::uint32_t start = regs[0];
+        const std::uint32_t end = regs[1];
+        if (end <= start ||
+            !proc.memory().has_translated(start, static_cast<std::uint64_t>(end) - start)) {
+            res = 0;
+            break;
+        }
+        return false;
+    }
     case NR_rt_sigprocmask: {
         // Unblocking a pending signal must fall back to the slow path so delivery runs at this stop.
         if (thread.pending_signals() != 0) return false;
@@ -1813,7 +2157,7 @@ bool try_fast_syscall(Process& proc, GuestThread& thread) {
     return true;
 }
 
-bool handle_syscall(Process& proc, GuestThread& thread) {
+bool handle_syscall(Process& proc, GuestThread& thread, std::uint32_t call_pc) {
     auto& regs = thread.regs();
     Ctx c{proc, thread, proc.memory(), {regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]}};
     const std::uint32_t nr = regs[7];
@@ -1832,7 +2176,10 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
         if (pid == 0) return 0;
         return pid == guest_tid() ? static_cast<pid_t>(diag_tid()) : static_cast<pid_t>(pid);
     };
-    record_thread_activity(diag_tid(), ThreadActivityKind::kSyscall, nr);
+    record_thread_activity(diag_tid(), ThreadActivityKind::kSyscall, nr, call_pc, regs[14]);
+    // Diagnostics: name the syscall this handler is servicing, so a thread that is burning CPU
+    // inside one of the emulated calls is distinguishable from one between stops.
+    thread.set_host_phase(GuestThread::HostPhase::kSyscall, nr);
     // Marks the syscall finished on every exit path, so a thread sitting inside one (a blocking
     // futex, a poll) reads differently from a thread that merely stopped calling out.
     struct ActivityDone {
@@ -1848,6 +2195,16 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
         return false;
     case NR_exit_group:
         if (trace_enabled()) log("exit_group(%d)", static_cast<int>(c.a[0]));
+        // Bounded diagnostic: a guest that silently exits(1) names nothing else about where it
+        // decided to. Unity's PlayerInitEngineGraphics funnels every rejected-GPU branch into one
+        // exit call, so the return address is the only way to tell which branch ran.
+        {
+            const std::string caller = proc.describe_address(call_pc);
+            const std::string return_to = proc.describe_address(regs[14]);
+            runtime_report().note_crash_detail(
+                "exit-group-caller", caller + " lr=" + return_to + " r0=" +
+                                        std::to_string(static_cast<int>(c.a[0])));
+        }
         proc.request_exit(static_cast<int>(c.a[0] & 0xff));
         if (proc.thread_count() > 1) {
             std::fflush(stderr);
@@ -1889,6 +2246,7 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
     case NR_dup3: {
         const int from = static_cast<int>(c.a[0]);
         const int to = static_cast<int>(c.a[1]);
+        if (from != to && to >= 0) guest_io_prepare_dup_target(to);
         res = result_of(::dup3(from, to, static_cast<int>(c.a[2])));
         if (res >= 0) guest_io_note_dup(from, res);
         break;
@@ -2133,7 +2491,13 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
     }
     case NR_getrandom: {
         std::uint8_t* buf = c.mem.host_ptr(c.a[0], c.a[1], kPageWrite);
-        res = (c.a[1] != 0 && !buf) ? -EFAULT : result_of(::syscall(SYS_getrandom, buf, c.a[1], c.a[2]));
+        res = (c.a[1] != 0 && !buf)
+                  ? -EFAULT
+                  : run_blocking(c, [&] {
+                        return interruptible_syscall(c, SYS_getrandom, reinterpret_cast<long>(buf),
+                                                     static_cast<long>(c.a[1]),
+                                                     static_cast<long>(c.a[2]));
+                    });
         break;
     }
     case NR_prctl: res = sys_prctl(c); break;
@@ -2174,9 +2538,16 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
         if (!read_guest(c.mem, c.a[2], prio)) {
             res = -EFAULT;
         } else {
+            const int target_tid = host_target_tid(c.a[0]);
+            const int policy = static_cast<int>(c.a[1]);
             struct sched_param param {};
             param.sched_priority = prio;
-            res = result_of(::sched_setscheduler(host_target_tid(c.a[0]), static_cast<int>(c.a[1]), &param));
+            res = result_of(::sched_setscheduler(target_tid, policy, &param));
+            // Audio engines (FMOD/OpenSL workers) routinely request SCHED_FIFO/SCHED_RR and get
+            // EPERM on unprivileged Android; fall back to the highest permitted nice level.
+            if (res == -EPERM && (policy == SCHED_FIFO || policy == SCHED_RR)) {
+                boost_audio_thread_priority(target_tid);
+            }
         }
         break;
     }
@@ -2194,8 +2565,13 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
         break;
     case NR_connect: {
         std::uint8_t* addr = c.mem.host_ptr(c.a[1], c.a[2], kPageRead);
-        res = (c.a[2] != 0 && !addr) ? -EFAULT
-                                     : result_of(::syscall(SYS_connect, static_cast<int>(c.a[0]), addr, c.a[2]));
+        res = (c.a[2] != 0 && !addr)
+                  ? -EFAULT
+                  : run_blocking(c, [&] {
+                        return interruptible_syscall(
+                            c, SYS_connect, static_cast<long>(static_cast<int>(c.a[0])),
+                            reinterpret_cast<long>(addr), static_cast<long>(c.a[2]));
+                    });
         if (res == 0) guest_log_note_connect(static_cast<int>(c.a[0]), addr, c.a[2]);
         break;
     }
@@ -2268,12 +2644,18 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
     case NR_fchown32: res = result_of(::fchown(static_cast<int>(c.a[0]), c.a[1], c.a[2])); break;
     case NR_fsync: res = result_of(::fsync(static_cast<int>(c.a[0]))); break;
     case NR_fdatasync: res = result_of(::fdatasync(static_cast<int>(c.a[0]))); break;
-    case NR_flock: res = result_of(::flock(static_cast<int>(c.a[0]), static_cast<int>(c.a[1]))); break;
+    case NR_flock:
+        res = run_blocking(c, [&] {
+            return interruptible_syscall(c, SYS_flock, static_cast<long>(static_cast<int>(c.a[0])),
+                                         static_cast<long>(static_cast<int>(c.a[1])));
+        });
+        break;
     case NR_umask: res = static_cast<std::int32_t>(::umask(static_cast<mode_t>(c.a[0]))); break;
     case NR_fchdir: res = result_of(::fchdir(static_cast<int>(c.a[0]))); break;
     case NR_dup2: {
         const int from = static_cast<int>(c.a[0]);
         const int to = static_cast<int>(c.a[1]);
+        if (from != to && to >= 0) guest_io_prepare_dup_target(to);
         res = result_of(::dup2(from, to));
         if (res >= 0) guest_io_note_dup(from, res);
         break;
@@ -2420,8 +2802,12 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
     case NR_wait4: {
         int status = 0;
         rusage ru{};
-        const std::int32_t r = run_blocking(c.thread, [&] {
-            return result_of(::wait4(static_cast<pid_t>(c.a[0]), &status, static_cast<int>(c.a[2]), &ru));
+        const std::int32_t r = run_blocking(c, [&] {
+            return interruptible_syscall(c, SYS_wait4,
+                                         static_cast<long>(static_cast<pid_t>(c.a[0])),
+                                         reinterpret_cast<long>(&status),
+                                         static_cast<long>(static_cast<int>(c.a[2])),
+                                         reinterpret_cast<long>(&ru));
         });
         if (r < 0) {
             res = r;
@@ -2521,7 +2907,7 @@ bool handle_syscall(Process& proc, GuestThread& thread) {
     if (trace_enabled()) {
         log("%s(0x%x, 0x%x, 0x%x, 0x%x) = %d", syscall_name(nr), c.a[0], c.a[1], c.a[2], c.a[3], res);
     }
-    if (c.stop) return false;
+    if (c.stop || proc.exiting()) return false;
     // The pc of the svc itself: the stop recorded the instruction after it, and Thumb svc is two
     // bytes where ARM is four.
     thread.syscall_restartable = res == -EINTR && restartable_syscall(nr, c.a);

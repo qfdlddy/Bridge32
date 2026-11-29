@@ -4,6 +4,7 @@ else()
     set(_zb_default_disable_telemetry OFF)
 endif()
 option(ZB_DISABLE_TELEMETRY "Disable runtime diagnostics, watchdog, frame probe, GL census, and logging" ${_zb_default_disable_telemetry})
+option(ZB_ENABLE_LTO "Enable ThinLTO for Android Release builds" ON)
 
 add_library(zbcore STATIC
     src/android/host_looper.cpp
@@ -25,6 +26,8 @@ add_library(zbcore STATIC
     src/guest_thread.cpp
     src/guest_io.cpp
     src/hang_watchdog.cpp
+    src/host_math.cpp
+    src/host_zlib.cpp
     src/gl/egl_manual.cpp
     src/gl/gl_diagnostics.cpp
     src/gl/gl_manual.cpp
@@ -114,4 +117,14 @@ if (ANDROID)
     target_link_libraries(zbjni_reflection_compile_test PRIVATE zbcore)
     target_compile_options(zbjni_reflection_compile_test PRIVATE -Wall -Wextra)
     target_link_options(zbjni_reflection_compile_test PRIVATE -Wl,--no-undefined)
+
+    if (ZB_ENABLE_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_options(zbcore PRIVATE -flto=thin)
+        target_compile_options(zbridge PRIVATE -flto=thin)
+        target_link_options(zbridge PRIVATE -flto=thin)
+        target_link_options(zbjni_reflection_compile_test PRIVATE -flto=thin)
+        if (TARGET dynarmic)
+            target_compile_options(dynarmic PRIVATE -flto=thin)
+        endif()
+    endif()
 endif()

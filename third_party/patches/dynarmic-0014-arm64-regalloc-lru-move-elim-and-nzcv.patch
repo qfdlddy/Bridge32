@@ -1,0 +1,42 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: RegAlloc deterministic LRU + move elimination, ConditionalSelect NZCV/FCSEL, BFXIL CPSR writes, and direct FPR VCVT
+
+1. RegAlloc deterministic LRU eviction (reg_alloc.h, reg_alloc.cpp):
+   - Remove per-block std::mt19937 and std::random_device{}() seeding from RegAlloc
+     (eliminates a getrandom() syscall + 2.5 KB RNG state init on every compiled block).
+   - Track monotonic per-block use_clock on HostLocInfo::last_used and scan order
+     in a single zero-allocation pass to pick the first empty register or the
+     least-recently-used allocatable register.
+2. RegAlloc::RealizeReadWriteImpl move elimination (reg_alloc.h, reg_alloc.cpp,
+   emit_arm64_data_processing.cpp):
+   - Precompute allocatable_gpr_mask / allocatable_fpr_mask from gpr_order / fpr_order
+     so pinned A32 host GPRs (X19..X24, X26) are never mutated in-place.
+   - Reuse read_value's host register in-place when it is an allocatable register of
+     the same kind, has IsOneRemainingUse(), !realized, and locked == 1; downgrade
+     RAReg::rw to RWType::Write so ~RAReg does not touch the consumed read_value.
+   - Eliminates redundant MOVs on all ReadWrite* ops (NEON FMLA/FMLS/VectorSetElement/
+     VectorTableLookup/crypto) and adopts ReadWriteX/ReadWriteQ in Pack2x32To1x64 and
+     Pack2x64To1x128.
+3. Live host NZCV reuse + FCSEL in ConditionalSelect32/64/NZCV (emit_arm64.h,
+   emit_arm64.cpp, emit_arm64_a32.cpp, emit_arm64_data_processing.cpp):
+   - Expose RequiredNzcvMask(IR::Cond) and skip SpillFlags + LDR + MSR NZCV when
+     ctx.host_nzcv_valid_mask already covers the condition; mark ConditionalSelect*
+     as preserving host NZCV.
+   - Use ARM64 FCSEL (S/D) directly when both then/else operands reside in FPRs,
+     eliminating GPR<->FPR FMOV domain crossings on conditional VFP moves.
+4. Tighter A32SetCpsrNZ / A32SetCpsrNZC Flags fast path (emit_arm64_a32.cpp):
+   - Use BFXIL to merge new N/Z bits with preserved C/V bits in 4 instructions
+     (down from 6) for A32SetCpsrNZ and 5-6 instructions (down from 6-7) for
+     A32SetCpsrNZC.
+5. Direct FPR source for same-width FPFixed*ToSingle/Double (emit_arm64_floating_point.cpp):
+   - In EmitFromFixed (32->32 and 64->64), read FPR-resident inputs directly as S/D
+     for scalar SCVTF/UCVTF instead of bouncing through a GPR via FMOV.
+---
+ src/dynarmic/backend/arm64/reg_alloc.h                  | 21 ++++++--
+ src/dynarmic/backend/arm64/reg_alloc.cpp                | 59 ++++++++++++++++++----
+ src/dynarmic/backend/arm64/emit_arm64.h                 |  1 +
+ src/dynarmic/backend/arm64/emit_arm64.cpp               |  3 ++
+ src/dynarmic/backend/arm64/emit_arm64_a32.cpp           | 21 ++++----
+ src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp | 47 ++++++++++++-----
+ src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp  | 31 ++++++++---
+ 7 files changed, 134 insertions(+), 49 deletions(-)

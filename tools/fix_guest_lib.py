@@ -28,6 +28,7 @@ PT_DYNAMIC = 2
 DT_NULL = 0
 DT_NEEDED = 1
 DT_STRTAB = 5
+DT_STRSZ = 10
 DT_TEXTREL = 22
 DT_FLAGS = 30
 DF_TEXTREL = 0x4
@@ -38,11 +39,13 @@ DT_ZB_TEXTREL = 0x6000_5A42
 def vaddr_to_offset(loads, vaddr):
     for p_offset, p_vaddr, p_filesz in loads:
         if p_vaddr <= vaddr < p_vaddr + p_filesz:
-            return p_offset + (vaddr - p_vaddr)
+            rel = vaddr - p_vaddr
+            return p_offset + rel, p_filesz - rel
     raise ValueError("address 0x%x is not in a file-backed PT_LOAD" % vaddr)
 
 
 def fix(path):
+    st = os.stat(path)
     with open(path, "rb") as f:
         data = bytearray(f.read())
     if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
@@ -51,12 +54,12 @@ def fix(path):
     if e_machine != 40:
         return "skip (not ARM)"
     e_phoff, = struct.unpack_from("<I", data, 28)
-    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
-    if e_phnum > 1024:
+    _e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
+    if e_phnum == 0 or e_phnum > 1024:
         return "error: implausible e_phnum (%d)" % e_phnum
-    # Packed 32-bit ELFs (e.g. 5play's libRMS.so) sometimes spoof e_phentsize < 32; keep 32-byte
-    # Elf32_Phdr stride to match core/src/elf_fixups.cpp and the bionic linker.
-    phdr_stride = e_phentsize if e_phentsize >= 32 else 32
+    # Packed 32-bit ELFs (e.g. 5play's libRMS.so) sometimes spoof e_phentsize != 32; always use
+    # the 32-byte Elf32_Phdr stride to match core/src/elf_fixups.cpp and the bionic linker.
+    phdr_stride = 32
     if e_phoff + e_phnum * phdr_stride > len(data):
         return "error: program header table exceeds file size"
 
@@ -65,6 +68,8 @@ def fix(path):
     for i in range(e_phnum):
         p_type, p_offset, p_vaddr, _, p_filesz, _, _, _ = struct.unpack_from("<IIIIIIII", data, e_phoff + i * phdr_stride)
         if p_type == PT_LOAD:
+            if p_offset + p_filesz > len(data):
+                return "error: PT_LOAD exceeds file size"
             loads.append((p_offset, p_vaddr, p_filesz))
         elif p_type == PT_DYNAMIC:
             dynamic = (p_offset, p_filesz)
@@ -81,15 +86,36 @@ def fix(path):
         if tag == DT_NULL:
             break
 
-    strtab = next((vaddr_to_offset(loads, val) for _, tag, val in entries if tag == DT_STRTAB), None)
+    has_needed = any(tag == DT_NEEDED for _, tag, _ in entries)
+    strtab_vaddr = next((val for _, tag, val in entries if tag == DT_STRTAB), None)
+    declared_strsz = next((val for _, tag, val in entries if tag == DT_STRSZ), None)
+    strtab = None
+    strtab_size = 0
+    if has_needed:
+        if strtab_vaddr is None:
+            return "error: DT_STRTAB is missing"
+        try:
+            strtab, strtab_avail = vaddr_to_offset(loads, strtab_vaddr)
+        except ValueError as exc:
+            return "error: %s" % exc
+        if declared_strsz is not None:
+            if declared_strsz == 0 or declared_strsz > strtab_avail:
+                return "error: DT_STRSZ exceeds its file-backed segment"
+            strtab_size = declared_strsz
+        else:
+            strtab_size = strtab_avail
+
     changes = []
     textrel = False
     for off, tag, val in entries:
         if tag == DT_NEEDED and strtab is not None:
-            start = strtab + val
-            if start >= len(data):
+            if val >= strtab_size:
                 return "error: DT_NEEDED offset out of range"
-            end = data.find(b"\0", start)
+            start = strtab + val
+            table_end = strtab + strtab_size
+            if start >= len(data) or table_end > len(data):
+                return "error: DT_NEEDED offset out of range"
+            end = data.find(b"\0", start, table_end)
             if end < 0:
                 return "error: unterminated DT_NEEDED string"
             name = data[start:end].decode("latin-1")
@@ -122,6 +148,7 @@ def fix(path):
         try:
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
+            os.chmod(tmp_path, st.st_mode & 0o7777)
             os.replace(tmp_path, path)
         except BaseException:
             try:

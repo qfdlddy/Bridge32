@@ -2,10 +2,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 
 #ifdef __linux__
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -134,13 +136,77 @@ void register_tuned_thread(std::int32_t tid, CpuRole role) {
 #endif
 }
 
+void unregister_tuned_thread(std::int32_t tid) {
+#ifdef __linux__
+    const std::int32_t target = resolve_tid(tid);
+    if (target <= 0) return;
+    for (TunedSlot& slot : g_slots) {
+        std::int32_t expected = target;
+        if (slot.tid.compare_exchange_strong(expected, 0, std::memory_order_relaxed)) {
+            slot.role.store(0, std::memory_order_relaxed);
+            g_threads_version.fetch_add(1, std::memory_order_release);
+            return;
+        }
+    }
+#else
+    (void)tid;
+#endif
+}
+
+void boost_audio_thread_priority(std::int32_t tid) {
+#ifdef __linux__
+    const std::int32_t target = resolve_tid(tid);
+    if (target <= 0) return;
+    register_tuned_thread(target, CpuRole::AudioThread);
+    // Non-root Android devices clamp RLIMIT_NICE differently by OEM/API level; step down from
+    // ANDROID_PRIORITY_URGENT_AUDIO (-19) until the kernel accepts the priority raise.
+    static constexpr int kAudioNiceLevels[] = {-19, -16, -12, -8};
+    const id_t who = tid == 0 ? static_cast<id_t>(0) : static_cast<id_t>(target);
+    for (const int nice : kAudioNiceLevels) {
+        if (::setpriority(PRIO_PROCESS, who, nice) == 0) break;
+    }
+#else
+    (void)tid;
+#endif
+}
+
 void ensure_audio_thread_tuned() {
 #ifdef __linux__
     thread_local bool t_registered = false;
     if (__builtin_expect(!t_registered, 0)) {
         t_registered = true;
-        register_tuned_thread(0, CpuRole::AudioThread);
+        boost_audio_thread_priority(0);
     }
+#endif
+}
+
+void note_audio_work_for_tuning(std::uint64_t duration_ns) {
+#ifdef __ANDROID__
+    if (duration_ns < 8000000ULL) return;
+    AdpfState& st = adpf();
+    if (!st.initialized.load(std::memory_order_acquire) ||
+        !st.available.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static std::atomic<std::uint64_t> last_audio_hint_ns{0};
+    const auto now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    std::uint64_t prev = last_audio_hint_ns.load(std::memory_order_relaxed);
+    if (now_ns < prev + 16000000ULL) return;
+    if (!last_audio_hint_ns.compare_exchange_strong(prev, now_ns, std::memory_order_relaxed)) {
+        return;
+    }
+    // Never block an audio thread waiting on the render thread's ADPF lock.
+    std::unique_lock<std::mutex> lock(st.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || st.session == nullptr || st.report_duration == nullptr) return;
+    std::uint64_t clamped = duration_ns;
+    if (clamped < kMinReportNs) clamped = kMinReportNs;
+    if (clamped > kMaxReportNs) clamped = kMaxReportNs;
+    st.report_duration(st.session, static_cast<std::int64_t>(clamped));
+#else
+    (void)duration_ns;
 #endif
 }
 

@@ -4,12 +4,15 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "zb/log.h"
@@ -17,9 +20,35 @@
 #include "zb/runtime_report.h"
 #include "zb/syscalls.h"
 
+#if defined(__aarch64__)
+extern "C" {
+__attribute__((visibility("hidden"))) extern const char zb_irq_syscall_start[];
+__attribute__((visibility("hidden"))) extern const char zb_irq_syscall_end[];
+__attribute__((visibility("hidden"))) extern const char zb_irq_syscall_eintr[];
+}
+#endif
+
 namespace zb {
 
 namespace {
+
+#if defined(__aarch64__)
+// If a signal arrives inside zb_interruptible_syscall6's pre-svc window [start, end), redirect
+// the saved PC to zb_irq_syscall_eintr so the thread returns -EINTR instead of sleeping in svc #0
+// with a missed wakeup.
+void maybe_redirect_interruptible_syscall(void* uctx) {
+    if (uctx == nullptr) return;
+    auto* uc = static_cast<ucontext_t*>(uctx);
+    const auto pc = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+    const auto start = reinterpret_cast<std::uintptr_t>(&zb_irq_syscall_start[0]);
+    const auto end = reinterpret_cast<std::uintptr_t>(&zb_irq_syscall_end[0]);
+    if (pc >= start && pc < end) {
+        uc->uc_mcontext.pc = reinterpret_cast<std::uintptr_t>(&zb_irq_syscall_eintr[0]);
+    }
+}
+#else
+void maybe_redirect_interruptible_syscall(void*) {}
+#endif
 
 // Kernel sigaction flags (identical on arm and arm64).
 constexpr std::uint32_t kSaSiginfo = 0x00000004;
@@ -32,6 +61,7 @@ constexpr std::uint32_t kSigDfl = 0;
 constexpr std::uint32_t kSigIgn = 1;
 constexpr std::int32_t kSsOnstack = 1;
 constexpr std::int32_t kSsDisable = 2;
+constexpr std::uint32_t kSsAutodisarm = 0x80000000u;
 
 constexpr std::uint32_t kCpsrUserMode = 0x10;
 constexpr std::uint32_t kCpsrThumb = 0x20;
@@ -69,16 +99,21 @@ bool default_ignored(int sig) {
     return sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH;
 }
 
-void forward_host_signal(int sig, siginfo_t* info, void*) {
+void forward_host_signal(int sig, siginfo_t* info, void* uctx) {
+    const int saved_errno = errno;
     g::siginfo32 guest{};
     guest.si_signo = sig;
-    guest.si_code = info->si_code;
-    guest.fields[0] = static_cast<std::uint32_t>(info->si_pid);
-    guest.fields[1] = static_cast<std::uint32_t>(info->si_uid);
+    if (info != nullptr) {
+        guest.si_code = info->si_code;
+        guest.fields[0] = static_cast<std::uint32_t>(info->si_pid);
+        guest.fields[1] = static_cast<std::uint32_t>(info->si_uid);
+    }
     // This thread's own guest thread cannot be freed while a handler on this thread runs: its owner
     // clears t_current_thread in normal context on this same thread, after every handler returns.
     if (GuestThread* thread = t_current_thread) {
         thread->post_signal(guest);
+        maybe_redirect_interruptible_syscall(uctx);
+        errno = saved_errno;
         return;
     }
     // Register as a reader BEFORE loading the target. clear_process_signal_target() unpublishes the
@@ -87,6 +122,7 @@ void forward_host_signal(int sig, siginfo_t* info, void*) {
     g_target_readers.fetch_add(1, std::memory_order_seq_cst);
     if (GuestThread* thread = g_process_signal_target.load(std::memory_order_seq_cst)) thread->post_signal(guest);
     g_target_readers.fetch_sub(1, std::memory_order_seq_cst);
+    errno = saved_errno;
 }
 
 }  // namespace
@@ -145,38 +181,51 @@ int host_interrupt_signal() {
     return sig;
 }
 
-void interrupt_handler(int) {}  // NOLINT: the empty body is the point
+void interrupt_handler(int, siginfo_t*, void* uctx) {
+    maybe_redirect_interruptible_syscall(uctx);
+}
 
 void Process::install_host_signal_forwarding() {
+    // Install the interrupt handler BEFORE forwarding host signals so a forwarded signal that
+    // triggers post_signal() -> interrupt() never delivers host_interrupt_signal() with SIG_DFL.
+    struct sigaction interrupt;
+    std::memset(&interrupt, 0, sizeof interrupt);
+    interrupt.sa_sigaction = interrupt_handler;
+    interrupt.sa_flags = SA_SIGINFO;  // no SA_RESTART: the point is to end the syscall with EINTR
+    sigemptyset(&interrupt.sa_mask);
+    sigaction(host_interrupt_signal(), &interrupt, nullptr);
+
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = forward_host_signal;
     sa.sa_flags = SA_SIGINFO;  // no SA_RESTART: blocked host syscalls return EINTR to the guest
     sigemptyset(&sa.sa_mask);
     for (int sig : kForwardedHostSignals) sigaction(sig, &sa, nullptr);
-
-    struct sigaction interrupt;
-    std::memset(&interrupt, 0, sizeof interrupt);
-    interrupt.sa_handler = interrupt_handler;
-    interrupt.sa_flags = 0;  // no SA_RESTART: the point is to end the syscall with EINTR
-    sigemptyset(&interrupt.sa_mask);
-    sigaction(host_interrupt_signal(), &interrupt, nullptr);
 }
 
 bool Process::dispatch_pending_signals(GuestThread& thread) {
     g::siginfo32 info;
-    while (thread.take_signal(thread.sigmask, info)) {
+    while (thread.take_signal(thread.sigmask.load(std::memory_order_acquire), info)) {
         if (!deliver_signal(thread, info, false)) {
             log("guest terminated by signal %d", info.si_signo);
             request_exit(128 + info.si_signo);
             return false;
         }
     }
+    if (thread.syscall_restartable) {
+        // Only ignored signals were drained (no handler ran and cleared syscall_restartable):
+        // restart the interrupted syscall transparently so ignored signals never surface EINTR.
+        if (!exiting_.load(std::memory_order_acquire)) {
+            auto& regs = thread.regs();
+            for (unsigned i = 0; i < 8; ++i) regs[i] = thread.restart_regs[i];
+            regs[15] = thread.restart_pc;
+        }
+        thread.syscall_restartable = false;
+    }
     if (thread.saved_sigmask.has_value()) {
-        thread.sigmask = *thread.saved_sigmask;
+        thread.sigmask.store(*thread.saved_sigmask, std::memory_order_release);
         thread.saved_sigmask.reset();
     }
-    thread.syscall_restartable = false;
     return true;
 }
 
@@ -248,9 +297,10 @@ void Process::note_fault_details(GuestThread& thread, const g::siginfo32& info, 
     std::snprintf(line, sizeof line, "r14(lr)=%s", addr_of(regs[14]).c_str());
     runtime_report().note_crash_detail("fault-lr-" + suffix, line);
     std::snprintf(line, sizeof line, "r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x r5=0x%08x "
-                                     "r6=0x%08x r7=0x%08x r12=0x%08x sp=0x%08x",
-                  regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[12],
-                  regs[13]);
+                                     "r6=0x%08x r7=0x%08x r8=0x%08x r9=0x%08x r10=0x%08x "
+                                     "r11=0x%08x r12=0x%08x sp=0x%08x",
+                  regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8],
+                  regs[9], regs[10], regs[11], regs[12], regs[13]);
     runtime_report().note_crash_detail("fault-regs-" + suffix, line);
     std::snprintf(line, sizeof line, "tid=%d thumb=%d", thread.tid, (thread.cpsr() & kCpsrThumb) != 0);
     runtime_report().note_crash_detail("fault-thread-" + suffix, line);
@@ -269,6 +319,258 @@ void Process::note_fault_details(GuestThread& thread, const g::siginfo32& info, 
                       words[7]);
         runtime_report().note_crash_detail("fault-memory-" + std::to_string(index), line);
     }
+
+    // A call through a null function pointer leaves no caller in r14 (it holds the instruction after
+    // the call) and no module in pc, so the only remaining description of who asked for it is the
+    // guest's own stack. Scan one engine frame's worth of it and keep only the words that resolve
+    // to a mapped file: a return address, not a scalar that happens to look like one.
+    constexpr std::uint32_t kStackWindow = 0x600;
+    constexpr int kMaxStackFrames = 12;
+    std::string chain;
+    int frames = 0;
+    for (std::uint32_t offset = 0; offset < kStackWindow && frames < kMaxStackFrames; offset += 4) {
+        const std::uint8_t* bytes = mem_.host_ptr(regs[13] + offset, 4, kPageRead);
+        if (bytes == nullptr) {
+            if (offset == 0) break;
+            continue;
+        }
+        std::uint32_t word = 0;
+        std::memcpy(&word, bytes, sizeof word);
+        const std::string where = describe_code_address(word & ~1u);
+        if (where.empty()) continue;
+        if (!chain.empty()) chain += " <- ";
+        chain += where;
+        ++frames;
+    }
+    if (!chain.empty()) runtime_report().note_crash_detail("fault-stack-" + suffix, chain);
+
+    // A call through a null member also loses the object that held it: the register is reused for
+    // the arguments of the call it was about to make. Two independent views are recorded, both
+    // read-only and bounded.
+    const auto read_word = [this](std::uint32_t where, std::uint32_t* value) {
+        const std::uint8_t* bytes = mem_.host_ptr(where, 4, kPageRead);
+        if (bytes == nullptr) return false;
+        std::memcpy(value, bytes, sizeof *value);
+        return true;
+    };
+    // Itanium ABI: for an object whose first word points at the first function slot, the word
+    // before that slot is the type_info and the word at type_info+4 is the name pointer.
+    const auto read_rtti_name = [this](std::uint32_t type_info, std::string* name) {
+        if (type_info < 0x1000) return false;
+        std::uint32_t text = 0;
+        if (const std::uint8_t* field = mem_.host_ptr(type_info + 4, 4, kPageRead)) {
+            std::memcpy(&text, field, sizeof text);
+        }
+        if (text < 0x1000) return false;
+        for (std::uint32_t index = 0; index < 96; ++index) {
+            const std::uint8_t* ch = mem_.host_ptr(text + index, 1, kPageRead);
+            if (ch == nullptr || *ch == 0) break;
+            *name += static_cast<char>(*ch);
+        }
+        // A real RTTI name is mangled: it starts with N, S, a digit or a type code letter.
+        return !name->empty() && std::strchr("NST0123456789", (*name)[0]) != nullptr;
+    };
+
+    // 1. The accessor reached its singleton through the module's own GOT. The failing call site -
+    //    `ldr r0,[r6,r0]` for the GOT slot, then a load, then `ldr r7,[r0,#0x100]` - leaves the
+    //    pointer nowhere by the time it calls, so read the slot directly instead and name every
+    //    step: which module each word points into decides whether the null slot is a dispatch
+    //    table entry (a virtual call on the wrong class) or a member field (a callback that was
+    //    never installed). The vaddr is the slot the failing call site loads, proven from its
+    //    disassembly.
+    struct StaticProbe {
+        const char* module;
+        std::uint32_t got;
+    };
+    static constexpr StaticProbe kProbes[] = {{"libunity.so", 0xecd298}};
+    const auto where = [this](std::uint32_t addr) {
+        const std::string text = describe_code_address(addr);
+        return text.empty() ? std::string("?") : text;
+    };
+    // Which mapped file holds an address, and its load bias. A borrow of the registry rather than a
+    // copy keeps both readers below honest while a plugin is still loading.
+    const auto module_at = [this](std::uint32_t addr, std::uint32_t* base) {
+        std::lock_guard<std::mutex> lock(mm_mutex_);
+        for (const auto& mapped : file_mappings_) {
+            if (addr < mapped.start || addr - mapped.start >= mapped.length) continue;
+            if (mapped.offset > mapped.start) break;
+            *base = static_cast<std::uint32_t>(mapped.start - mapped.offset);
+            const char* slash = std::strrchr(mapped.path.c_str(), '/');
+            return std::string(slash != nullptr ? slash + 1 : mapped.path.c_str());
+        }
+        return std::string();
+    };
+    const auto module_base = [this](const char* suffix) {
+        const std::size_t length = std::strlen(suffix);
+        std::lock_guard<std::mutex> lock(mm_mutex_);
+        for (const auto& mapped : file_mappings_) {
+            if (mapped.path.size() < length) continue;
+            if (mapped.path.compare(mapped.path.size() - length, length, suffix) != 0) continue;
+            if (mapped.offset > mapped.start) continue;
+            return static_cast<std::uint32_t>(mapped.start - mapped.offset);
+        }
+        return 0u;
+    };
+    std::uint32_t caller_base = 0;
+    const std::string caller_module = module_at(regs[14] & ~1u, &caller_base);
+    if (!caller_module.empty()) {
+        std::snprintf(line, sizeof line, "module=%s base=%08x lr=%08x", caller_module.c_str(),
+                      caller_base, regs[14] & ~1u);
+        runtime_report().note_crash_detail("fault-module-" + suffix, line);
+    }
+
+    // A get-or-create helper that caches its object in a bionic thread-specific value dies when the
+    // second lookup returns null and it stores through that null. The register dump cannot tell the
+    // two possible reasons apart: a key that pthread_key_create never published (both calls reject
+    // it, consistently) or a thread whose own copy of a valid key was lost (the second call reads a
+    // different TLS block). Both answers are one bounded read away - the key slot the helper loads,
+    // the process-wide g_keys entry for its index, and this thread's copy through the thread
+    // pointer - so they are recorded instead of guessed. Only a faulting pc whose module and offset
+    // this bridge knows takes the extra reads.
+    struct TlsKeySite {
+        const char* module;
+        std::uint32_t pc;
+        std::uint32_t key;
+    };
+    // libunity.so 5.3.6f1 (`WitchSpring 2 Lite`): `strb r1,[r6]` at +0x4e045c, reached when the
+    // second `pthread_getspecific` of the helper at +0x4e03ec answers null. Every load in that
+    // helper resolves its key as (pc + 0x9edc54) + 0x1735f8 = module + 0x1041650.
+    static constexpr TlsKeySite kTlsKeySites[] = {{"libunity.so", 0x4e045c, 0x1041650}};
+    // bionic's process-wide key table in the guest libc, `g_keys`, is 8 bytes per key: the
+    // publication sequence word (bit 0 set once pthread_key_create ran) and the data word.
+    // `pthread_getspecific` @0x5892c computes it as pc(0x58942) + 0x6e74a; the same sum is what
+    // `pthread_setspecific` @0x58968 uses, so the value is shared, not a guess.
+    static constexpr std::uint32_t kLibcKeys = 0xc708c;
+    static constexpr std::uint32_t kLibcGetspecific = 0x5892c;
+    {
+        std::uint32_t fault_base = 0;
+        const std::string fault_module = module_at(regs[15], &fault_base);
+        for (const TlsKeySite& site : kTlsKeySites) {
+            const std::size_t length = std::strlen(site.module);
+            if (fault_module.size() < length) continue;
+            if (fault_module.compare(fault_module.size() - length, length, site.module) != 0) continue;
+            if (regs[15] - fault_base != site.pc) continue;
+            std::uint32_t before = 0;
+            std::uint32_t key = 0;
+            std::uint32_t after = 0;
+            read_word(fault_base + site.key - 8, &before);
+            read_word(fault_base + site.key, &key);
+            read_word(fault_base + site.key + 4, &after);
+            std::snprintf(line, sizeof line, "slot=%08x-8=%08x value=%08x +4=%08x",
+                          fault_base + site.key, before, key, after);
+            runtime_report().note_crash_detail("fault-tlskey-" + suffix, line);
+
+            const std::uint32_t index = key & 0xFFu;
+            const std::uint32_t tp = thread.tls();
+            std::uint32_t tp_keys = 0;
+            std::uint32_t thread_seq = 0;
+            std::uint32_t thread_data = 0;
+            if (tp > 4 && read_word(tp - 4, &tp_keys) && tp_keys != 0) {
+                read_word(tp_keys + index * 8, &thread_seq);
+                read_word(tp_keys + index * 8 + 4, &thread_data);
+            }
+            const std::uint32_t libc_base = module_base("libc.so");
+            std::uint32_t libc_code = 0;
+            std::uint32_t global_seq = 0;
+            std::uint32_t global_data = 0;
+            if (libc_base != 0) {
+                read_word(libc_base + kLibcGetspecific, &libc_code);
+                read_word(libc_base + kLibcKeys + index * 8, &global_seq);
+                read_word(libc_base + kLibcKeys + index * 8 + 4, &global_data);
+            }
+            // The guest rejects a key above 0x80000081 in a signed comparison, so 0 and every
+            // small value fail; only a created key (bit 31 set, index in the low byte) passes.
+            const bool key_valid =
+                static_cast<std::int32_t>(key) <= static_cast<std::int32_t>(0x80000081);
+            std::snprintf(line, sizeof line,
+                          "key=%08x valid=%s index=%u tp=%08x tp[-4]=%08x tls=%08x/%08x "
+                          "global=%08x/%08x libc=%08x code=%08x",
+                          key, key_valid ? "yes" : "no", index, tp, tp_keys, thread_seq, thread_data,
+                          global_seq, global_data, libc_base, libc_code);
+            runtime_report().note_crash_detail("fault-tlsthread-" + suffix, line);
+            break;
+        }
+    }
+    for (const StaticProbe& probe : kProbes) {
+        const std::size_t length = std::strlen(probe.module);
+        if (caller_module.size() < length) continue;
+        if (caller_module.compare(caller_module.size() - length, length, probe.module) != 0) continue;
+        std::uint32_t statics = 0;
+        if (!read_word(caller_base + probe.got, &statics) || statics < 0x1000) continue;
+        std::uint32_t words[4] = {0, 0, 0, 0};
+        for (std::size_t index = 0; index < 4; ++index) read_word(statics + 4 * index, &words[index]);
+        std::uint32_t object = words[0];
+        std::uint32_t kind = 0;
+        std::uint32_t field100 = 0;
+        std::uint32_t field108 = 0;
+        read_word(object, &kind);
+        read_word(object + 0x100, &field100);
+        read_word(object + 0x108, &field108);
+        std::snprintf(line, sizeof line,
+                      "got=%08x static=%08x[%s] w0=%08x w1=%08x w2=%08x w3=%08x "
+                      "object=%08x[%s] kind=%08x[%s] +100=%08x +108=%08x",
+                      caller_base + probe.got, statics, where(statics).c_str(), words[0], words[1],
+                      words[2], words[3], object, where(object).c_str(), kind,
+                      where(kind).c_str(), field100, field108);
+        runtime_report().note_crash_detail("fault-static-" + suffix, line);
+
+        // The first word of that heap record is code in the guest GLES library, so the record looks
+        // like a table of entry points, not an object with a vtable: 62 slots resolve into that
+        // library and the 19 after them are null. Dump the whole span so the slot set can be named
+        // against the library's own symbols, and name the library base so the offsets are absolute.
+        std::snprintf(line, sizeof line, "gles=%08x unity=%08x", module_base("libGLESv2.so"),
+                      module_base("libunity.so"));
+        runtime_report().note_crash_detail("fault-table-base-" + suffix, line);
+        for (std::uint32_t chunk = 0; chunk < 4; ++chunk) {
+            char words_text[256];
+            int used = std::snprintf(words_text, sizeof words_text, "%03x:",
+                                     static_cast<unsigned>(chunk * 0x50));
+            for (std::uint32_t index = 0; index < 20 && used > 0 &&
+                                          static_cast<std::size_t>(used) < sizeof words_text;
+                 ++index) {
+                const std::uint32_t offset = chunk * 0x50 + index * 4;
+                std::uint32_t value = 0;
+                read_word(object + offset, &value);
+                used += std::snprintf(words_text + used, sizeof words_text - used, " %08x", value);
+            }
+            runtime_report().note_crash_detail(
+                "fault-table-words-" + suffix + "-" + std::to_string(chunk + 1), words_text);
+        }
+        break;
+    }
+
+    // 2. The frame can still name an object: keep only words whose first word is a dispatch table
+    //    with a readable RTTI name and whose slot at +0x100 is null. The name is the whole point;
+    //    a word that merely looks object-shaped is noise.
+    static constexpr std::uint32_t kSlotOffsets[5] = {0x1c, 0x44, 0xd8, 0xdc, 0x108};
+    int objects = 0;
+    // Deepest first: a function pushes its callee-saved registers and its caller's locals sit
+    // above them, so the highest offsets are the most likely home of the saved object.
+    for (int offset = static_cast<int>(kStackWindow) - 4; offset >= 0 && objects < 3; offset -= 4) {
+        const std::uint8_t* bytes =
+            mem_.host_ptr(regs[13] + static_cast<std::uint32_t>(offset), 4, kPageRead);
+        if (bytes == nullptr) continue;
+        std::uint32_t candidate = 0;
+        std::memcpy(&candidate, bytes, sizeof candidate);
+        if (candidate < 0x1000 || (candidate & 3) != 0) continue;
+        std::uint32_t table = 0;
+        std::uint32_t branch = 1;
+        if (!read_word(candidate, &table) || table < 8) continue;
+        if (!read_word(candidate + 0x100, &branch) || branch != 0) continue;
+        std::uint32_t type_info = 0;
+        std::string type_name;
+        if (!read_word(table - 4, &type_info) || !read_rtti_name(type_info, &type_name)) continue;
+        std::uint32_t slots[5] = {0, 0, 0, 0, 0};
+        for (std::size_t index = 0; index < 5; ++index) {
+            read_word(candidate + kSlotOffsets[index], &slots[index]);
+        }
+        std::snprintf(line, sizeof line,
+                      "at=%08x table=%08x %s +1c=%08x +44=%08x +d8=%08x +dc=%08x +108=%08x",
+                      candidate, table, type_name.c_str(), slots[0], slots[1], slots[2], slots[3],
+                      slots[4]);
+        runtime_report().note_crash_detail(
+            "fault-object-" + std::to_string(++objects) + "-" + suffix, line);
+    }
 }
 
 bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool forced) {
@@ -276,12 +578,13 @@ bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool
     if (sig < 1 || sig > 64) return true;
 
     g::ksigaction32 act;
+    const std::uint64_t current_mask = thread.sigmask.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lock(signal_mutex_);
         act = sigactions[sig];
         const bool has_handler = act.handler > kSigIgn;
         // A fault the guest cannot handle (default, ignored or blocked) kills the process.
-        if (forced && (!has_handler || (thread.sigmask & sig_bit(sig)) != 0)) return false;
+        if (forced && (!has_handler || (current_mask & sig_bit(sig)) != 0)) return false;
         if (sig == SIGKILL || sig == SIGSTOP) return false;
         if (act.handler == kSigIgn) return true;
         if (act.handler == kSigDfl) return default_ignored(sig);
@@ -310,13 +613,16 @@ bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool
                                              sa_restart, sa_restart);
         thread.syscall_restartable = false;
     }
-    const g::stack32& alt = thread.altstack;
-    const bool alt_enabled = alt.ss_flags != kSsDisable && alt.ss_size != 0 &&
+    const g::stack32 alt = thread.altstack;
+    const std::uint32_t alt_flags = static_cast<std::uint32_t>(alt.ss_flags);
+    const bool alt_enabled = (alt_flags & static_cast<std::uint32_t>(kSsDisable)) == 0 && alt.ss_size != 0 &&
                              static_cast<std::uint64_t>(alt.ss_sp) + alt.ss_size <= kGuestSpaceSize;
     const bool on_altstack = alt_enabled && regs[13] >= alt.ss_sp && regs[13] - alt.ss_sp < alt.ss_size;
     std::uint64_t frame_top = regs[13];
+    bool switched_to_altstack = false;
     if ((act.flags & kSaOnstack) && alt_enabled && !on_altstack) {
         frame_top = static_cast<std::uint64_t>(alt.ss_sp) + alt.ss_size;
+        switched_to_altstack = true;
     }
 
     const bool rt = (act.flags & kSaSiginfo) != 0;
@@ -326,12 +632,24 @@ bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool
             static_cast<unsigned long long>(frame_top));
         return false;
     }
-    const std::uint32_t frame = static_cast<std::uint32_t>((frame_top - frame_size) & ~7ULL);
+    const std::uint64_t frame64 = (frame_top - frame_size) & ~7ULL;
+    if (switched_to_altstack && frame64 < alt.ss_sp) {
+        log("cannot write the signal %d frame: altstack too small (sp=0x%08x size=0x%x)", sig, alt.ss_sp,
+            alt.ss_size);
+        return false;
+    }
+    const std::uint32_t frame = static_cast<std::uint32_t>(frame64);
 
     g::ucontext32 uc{};
     uc.uc_stack = alt;
-    uc.uc_stack.ss_flags = alt_enabled ? (on_altstack ? kSsOnstack : 0) : kSsDisable;
-    const std::uint64_t frame_mask = thread.saved_sigmask.value_or(thread.sigmask);
+    if (!alt_enabled) {
+        uc.uc_stack.ss_flags = kSsDisable;
+    } else {
+        const std::uint32_t autodisarm = alt_flags & kSsAutodisarm;
+        uc.uc_stack.ss_flags = static_cast<std::int32_t>(
+            (on_altstack ? static_cast<std::uint32_t>(kSsOnstack) : 0u) | autodisarm);
+    }
+    const std::uint64_t frame_mask = thread.saved_sigmask.value_or(current_mask);
     thread.saved_sigmask.reset();
     uc.uc_mcontext.oldmask = static_cast<std::uint32_t>(frame_mask);
     for (int i = 0; i < 16; ++i) uc.uc_mcontext.regs[i] = regs[i];
@@ -358,9 +676,13 @@ bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool
         std::memcpy(dst, &f, sizeof f);
     }
 
-    std::uint64_t mask = thread.sigmask | (static_cast<std::uint64_t>(act.mask[1]) << 32) | act.mask[0];
+    if (switched_to_altstack && (alt_flags & kSsAutodisarm) != 0) {
+        thread.altstack = g::stack32{0, kSsDisable, 0};
+    }
+
+    std::uint64_t mask = current_mask | (static_cast<std::uint64_t>(act.mask[1]) << 32) | act.mask[0];
     if (!(act.flags & kSaNodefer)) mask |= sig_bit(sig);
-    thread.sigmask = mask & ~kUnblockable;
+    thread.sigmask.store(mask & ~kUnblockable, std::memory_order_release);
 
     regs[0] = static_cast<std::uint32_t>(sig);
     if (rt) {
@@ -378,7 +700,10 @@ bool Process::deliver_signal(GuestThread& thread, const g::siginfo32& info, bool
 
 bool Process::sigreturn(GuestThread& thread, bool rt) {
     auto& regs = thread.regs();
-    const std::uint32_t uc_addr = regs[13] + (rt ? sizeof(g::siginfo32) : 0);
+    const std::uint64_t offset = rt ? sizeof(g::siginfo32) : 0;
+    const std::uint64_t uc_addr64 = static_cast<std::uint64_t>(regs[13]) + offset;
+    if (uc_addr64 + sizeof(g::ucontext32) > kGuestSpaceSize) return false;
+    const std::uint32_t uc_addr = static_cast<std::uint32_t>(uc_addr64);
     const std::uint8_t* src = mem_.host_ptr(uc_addr, sizeof(g::ucontext32), kPageRead);
     if (src == nullptr) return false;
     g::ucontext32 uc;
@@ -386,13 +711,21 @@ bool Process::sigreturn(GuestThread& thread, bool rt) {
 
     for (int i = 0; i < 16; ++i) regs[i] = uc.uc_mcontext.regs[i];
     thread.set_cpsr((uc.uc_mcontext.cpsr & kCpsrUserRestorable) | kCpsrUserMode);
-    thread.sigmask = uc.uc_sigmask & ~kUnblockable;
+    thread.sigmask.store(uc.uc_sigmask & ~kUnblockable, std::memory_order_release);
     if (uc.uc_regspace[0] == kVfpFrameMagic) {
         std::memcpy(thread.ext_regs().data(), &uc.uc_regspace[1], kVfpWords * sizeof(std::uint32_t));
         thread.set_fpscr(uc.uc_regspace[1 + kVfpWords]);
     }
-    if (uc.uc_stack.ss_flags == 0 || uc.uc_stack.ss_flags == kSsDisable) {
-        thread.altstack = uc.uc_stack;
+    const std::uint32_t uc_ss_flags = static_cast<std::uint32_t>(uc.uc_stack.ss_flags);
+    const std::uint32_t uc_ss_mode = uc_ss_flags & ~kSsAutodisarm;
+    if (uc_ss_mode == 0 || uc_ss_mode == static_cast<std::uint32_t>(kSsOnstack)) {
+        if (uc.uc_stack.ss_size != 0 &&
+            static_cast<std::uint64_t>(uc.uc_stack.ss_sp) + uc.uc_stack.ss_size <= kGuestSpaceSize) {
+            thread.altstack = uc.uc_stack;
+            thread.altstack.ss_flags = static_cast<std::int32_t>(uc_ss_flags & kSsAutodisarm);
+        }
+    } else if (uc_ss_mode == static_cast<std::uint32_t>(kSsDisable)) {
+        thread.altstack = g::stack32{0, kSsDisable, 0};
     }
     return true;
 }

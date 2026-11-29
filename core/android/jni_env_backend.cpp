@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -13,6 +14,14 @@
 namespace zb {
 
 namespace {
+
+// Tracks how JniEnvBackend::attach_current_thread obtained this thread's JVM attachment:
+// - None: not attached via JniEnvBackend
+// - Borrowed: thread was already attached to Android's JVM (e.g. a Java-owned thread);
+//   detach_current_thread succeeds cleanly without detaching Android's thread from the JVM
+// - Owned: JniEnvBackend attached this native thread and must call vm_->DetachCurrentThread()
+enum class ThreadAttachState : std::uint8_t { None = 0, Borrowed = 1, Owned = 2 };
+thread_local ThreadAttachState t_attach_state = ThreadAttachState::None;
 
 static_assert(sizeof(jvalue) == sizeof(JValue) && alignof(jvalue) == alignof(JValue));
 
@@ -528,12 +537,17 @@ JniBackend::Ref JniEnvBackend::filter_bluetooth_audio_devices(Env env, Ref devic
     }
     auto array = static_cast<jobjectArray>(O(devices));
     const jsize length = e->GetArrayLength(array);
-    if (length <= 0) return devices;
+    if (length <= 0 || length > std::numeric_limits<jsize>::max() - 8) return devices;
 
     auto is_bluetooth_type = [](jint type) {
         // AudioDeviceInfo: SCO=7, A2DP=8, BLE_HEADSET=26, BLE_SPEAKER=27, BLE_BROADCAST=30.
         return type == 7 || type == 8 || type == 26 || type == 27 || type == 30;
     };
+
+    if (e->PushLocalFrame(length + 8) != 0) {
+        if (e->ExceptionCheck()) e->ExceptionClear();
+        return devices;
+    }
 
     std::vector<jobject> kept;
     kept.reserve(static_cast<std::size_t>(length));
@@ -541,15 +555,14 @@ JniBackend::Ref JniEnvBackend::filter_bluetooth_audio_devices(Env env, Ref devic
         jobject item = e->GetObjectArrayElement(array, i);
         if (e->ExceptionCheck()) {
             e->ExceptionClear();
-            for (jobject obj : kept) e->DeleteLocalRef(obj);
+            e->PopLocalFrame(nullptr);
             return devices;
         }
         if (item == nullptr) continue;
         const jint type = e->CallIntMethod(item, ids->device_get_type);
         if (e->ExceptionCheck()) {
             e->ExceptionClear();
-            e->DeleteLocalRef(item);
-            for (jobject obj : kept) e->DeleteLocalRef(obj);
+            e->PopLocalFrame(nullptr);
             return devices;
         }
         if (is_bluetooth_type(type)) {
@@ -560,22 +573,31 @@ JniBackend::Ref JniEnvBackend::filter_bluetooth_audio_devices(Env env, Ref devic
     }
 
     if (kept.size() == static_cast<std::size_t>(length)) {
-        for (jobject obj : kept) e->DeleteLocalRef(obj);
+        e->PopLocalFrame(nullptr);
         return devices;
     }
 
     jobjectArray filtered = e->NewObjectArray(static_cast<jsize>(kept.size()), ids->device_info_class, nullptr);
     if (filtered == nullptr || e->ExceptionCheck()) {
         if (e->ExceptionCheck()) e->ExceptionClear();
-        for (jobject obj : kept) e->DeleteLocalRef(obj);
+        e->PopLocalFrame(nullptr);
         return devices;
     }
     for (jsize i = 0; i < static_cast<jsize>(kept.size()); ++i) {
         e->SetObjectArrayElement(filtered, i, kept[static_cast<std::size_t>(i)]);
-        e->DeleteLocalRef(kept[static_cast<std::size_t>(i)]);
+        if (e->ExceptionCheck()) {
+            e->ExceptionClear();
+            e->PopLocalFrame(nullptr);
+            return devices;
+        }
+    }
+    auto promoted = static_cast<jobjectArray>(e->PopLocalFrame(filtered));
+    if (promoted == nullptr || e->ExceptionCheck()) {
+        if (e->ExceptionCheck()) e->ExceptionClear();
+        return devices;
     }
     e->DeleteLocalRef(array);
-    return R(filtered);
+    return R(promoted);
 }
 
 JniBackend::Id JniEnvBackend::get_method_id(Env env, Ref cls, const char* name, const char* signature,
@@ -770,13 +792,13 @@ bool JniEnvBackend::get_string_utf_region(Env env, Ref str, std::int32_t start, 
                                           std::string& out) {
     JNIEnv* e = E(env);
     auto jstr = static_cast<jstring>(O(str));
-    if (jstr != nullptr && !e->ExceptionCheck()) {
-        const jsize str_len = e->GetStringLength(jstr);
-        if (start < 0 || length < 0 || start > str_len || length > str_len - start) {
-            char small_buf[1] = {'\0'};
-            e->GetStringUTFRegion(jstr, start, length, small_buf);
-            return false;
-        }
+    if (jstr == nullptr || e->ExceptionCheck()) return false;
+    const jsize str_len = e->GetStringLength(jstr);
+    if (e->ExceptionCheck()) return false;
+    if (start < 0 || length < 0 || start > str_len || length > str_len - start) {
+        char small_buf[1] = {'\0'};
+        e->GetStringUTFRegion(jstr, start, length, small_buf);
+        return false;
     }
     // Modified UTF-8 needs at most 3 bytes per UTF-16 unit and never contains a zero byte.
     std::vector<char> buffer(length > 0 ? 3 * static_cast<std::size_t>(length) + 1 : 1, '\0');
@@ -961,6 +983,15 @@ std::int64_t JniEnvBackend::get_direct_buffer_capacity(Env env, Ref buffer) {
 }
 
 JniBackend::Env JniEnvBackend::attach_current_thread(bool daemon, const char* name, Ref group) {
+    JNIEnv* existing = nullptr;
+    if (vm_->GetEnv(reinterpret_cast<void**>(&existing), JNI_VERSION_1_6) == JNI_OK && existing != nullptr) {
+        // Already attached to the JVM (e.g. a Java-owned thread or an externally attached native
+        // thread): return its JNIEnv without taking JVM detach ownership.
+        if (t_attach_state == ThreadAttachState::None) {
+            t_attach_state = ThreadAttachState::Borrowed;
+        }
+        return static_cast<Env>(reinterpret_cast<std::uintptr_t>(existing));
+    }
     JavaVMAttachArgs args = {JNI_VERSION_1_6, const_cast<char*>(name), O(group)};
     JNIEnv* env = nullptr;
 #if defined(__ANDROID__)
@@ -969,11 +1000,20 @@ JniBackend::Env JniEnvBackend::attach_current_thread(bool daemon, const char* na
     auto out = reinterpret_cast<void**>(&env);
     const jint rc = daemon ? vm_->AttachCurrentThreadAsDaemon(out, &args) : vm_->AttachCurrentThread(out, &args);
 #endif
-    return rc == JNI_OK ? static_cast<Env>(reinterpret_cast<std::uintptr_t>(env)) : 0;
+    if (rc != JNI_OK || env == nullptr) return 0;
+    t_attach_state = ThreadAttachState::Owned;
+    return static_cast<Env>(reinterpret_cast<std::uintptr_t>(env));
 }
 
 std::int32_t JniEnvBackend::detach_current_thread() {
-    return vm_->DetachCurrentThread();
+    if (t_attach_state == ThreadAttachState::None) return JNI_ERR;
+    if (t_attach_state == ThreadAttachState::Borrowed) {
+        t_attach_state = ThreadAttachState::None;
+        return JNI_OK;
+    }
+    const jint rc = vm_->DetachCurrentThread();
+    if (rc == JNI_OK) t_attach_state = ThreadAttachState::None;
+    return rc;
 }
 
 }  // namespace zb

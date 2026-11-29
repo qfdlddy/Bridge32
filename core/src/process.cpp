@@ -26,6 +26,9 @@
 
 #include <dynarmic/interface/exclusive_monitor.h>
 
+#include "cpu_tuning.h"
+#include "host_math.h"
+#include "host_zlib.h"
 #include "zb/elf_loader.h"
 #include "zb/hang_watchdog.h"
 #include "zb/initial_stack.h"
@@ -37,6 +40,59 @@
 
 namespace {
 
+// Every GuestThread executing guest code, keyed by the host thread that runs it. The registered
+// lists (`threads_`, `borrowers_`) are not enough for diagnostics: a Java thread can enter the
+// guest through a carrier lease held by another object, and nothing in either list then names the
+// GuestThread that is actually running. `call_guest` is the one funnel every entry passes through,
+// so publishing it here gives the watchdog a safe handle on the running thread, and the pointer is
+// valid for as long as the entry frame is (the caller holds the GuestThread by reference).
+struct RunningThreadSlot {
+    std::atomic<std::int32_t> host_tid{0};
+    std::atomic<zb::GuestThread*> thread{nullptr};
+};
+
+constexpr std::size_t kMaxRunningThreads = 64;
+RunningThreadSlot g_running_threads[kMaxRunningThreads];
+
+thread_local zb::GuestThread* t_published_thread = nullptr;
+
+class RunningThreadGuard {
+public:
+    explicit RunningThreadGuard(zb::GuestThread& thread) {
+        if (t_published_thread != nullptr) return;  // an outer entry frame already published it
+        thread_local const std::int32_t t_tid = static_cast<std::int32_t>(::syscall(SYS_gettid));
+        const std::int32_t tid = t_tid;
+        for (RunningThreadSlot& slot : g_running_threads) {
+            std::int32_t expected = 0;
+            if (!slot.host_tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) continue;
+            slot.thread.store(&thread, std::memory_order_release);
+            slot_ = &slot;
+            t_published_thread = &thread;
+            return;
+        }
+    }
+    ~RunningThreadGuard() {
+        if (slot_ == nullptr) return;
+        slot_->thread.store(nullptr, std::memory_order_release);
+        slot_->host_tid.store(0, std::memory_order_release);
+        t_published_thread = nullptr;
+    }
+    RunningThreadGuard(const RunningThreadGuard&) = delete;
+    RunningThreadGuard& operator=(const RunningThreadGuard&) = delete;
+
+private:
+    RunningThreadSlot* slot_ = nullptr;
+};
+
+zb::GuestThread* running_thread_for(std::int32_t tid) {
+    for (RunningThreadSlot& slot : g_running_threads) {
+        if (slot.host_tid.load(std::memory_order_acquire) != tid) continue;
+        return slot.thread.load(std::memory_order_acquire);
+    }
+    return nullptr;
+}
+
+#if !defined(ZB_NO_TELEMETRY)
 // Fast monotonic milliseconds for >=1000ms slow-host-call detection: CLOCK_MONOTONIC_COARSE reads
 // the kernel-updated vDSO page without hardware counter barriers on every GL/JNI/OpenSL host call.
 inline std::uint64_t coarse_now_ms() {
@@ -69,6 +125,7 @@ inline std::uint64_t host_call_now_ticks() {
     return val;
 }
 #endif
+#endif  // !ZB_NO_TELEMETRY
 
 struct HostFpcrGuard {
 #if defined(__aarch64__)
@@ -103,6 +160,103 @@ std::size_t worker_code_cache_size() {
     }();
     return size;
 }
+
+bool shared_code_cache_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("ZB_SHARED_CODE_CACHE");
+        if (v == nullptr || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+std::size_t shared_code_cache_size() {
+    static const std::size_t size = [] {
+        const char* v = std::getenv("ZB_SHARED_CODE_CACHE_MB");
+        if (v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long mb = std::strtoul(v, &end, 10);
+            if (end != v && *end == '\0' && mb >= 16 && mb <= 128) {
+                return static_cast<std::size_t>(mb) * 1024u * 1024u;
+            }
+        }
+        return zb::kDefaultCodeCacheSize;
+    }();
+    return size;
+}
+
+// Stateless process-lifetime callbacks used exclusively by Dynarmic's SharedCodeCache during
+// compile-time translation and read-only constant folding. Runtime execution always dispatches
+// through each thread's own GuestThread* stored in A32JitState::callbacks.
+class SharedCodeCallbacks final : public Dynarmic::A32::UserCallbacks {
+public:
+    explicit SharedCodeCallbacks(zb::GuestMemory& mem) : mem_(mem) {}
+
+    std::uint8_t MemoryRead8(std::uint32_t vaddr) override {
+        return mem_.accessible(vaddr, 1, zb::kPageRead) ? mem_.base()[vaddr] : 0;
+    }
+    std::uint16_t MemoryRead16(std::uint32_t vaddr) override {
+        if (!mem_.accessible(vaddr, 2, zb::kPageRead)) return 0;
+        std::uint16_t v = 0;
+        std::memcpy(&v, mem_.base() + vaddr, sizeof v);
+        return v;
+    }
+    std::uint32_t MemoryRead32(std::uint32_t vaddr) override {
+        if (!mem_.accessible(vaddr, 4, zb::kPageRead)) return 0;
+        std::uint32_t v = 0;
+        std::memcpy(&v, mem_.base() + vaddr, sizeof v);
+        return v;
+    }
+    std::uint64_t MemoryRead64(std::uint32_t vaddr) override {
+        if (!mem_.accessible(vaddr, 8, zb::kPageRead)) return 0;
+        std::uint64_t v = 0;
+        std::memcpy(&v, mem_.base() + vaddr, sizeof v);
+        return v;
+    }
+    void MemoryWrite8(std::uint32_t, std::uint8_t) override {}
+    void MemoryWrite16(std::uint32_t, std::uint16_t) override {}
+    void MemoryWrite32(std::uint32_t, std::uint32_t) override {}
+    void MemoryWrite64(std::uint32_t, std::uint64_t) override {}
+    std::optional<std::uint32_t> MemoryReadCode(std::uint32_t vaddr) override {
+        if (!mem_.accessible(vaddr, 4, zb::kPageExec)) return std::nullopt;
+        mem_.mark_translated(vaddr, 4);
+        std::uint32_t v = 0;
+        std::memcpy(&v, mem_.base() + vaddr, sizeof v);
+        return v;
+    }
+    bool IsReadOnlyMemory(std::uint32_t vaddr) override {
+        if (!mem_.accessible(vaddr, 8, zb::kPageRead) || mem_.any_flag(vaddr, 8, zb::kPageWrite) ||
+            mem_.any_flag(vaddr, 8, zb::kPageShared)) {
+            return false;
+        }
+        if (mem_.accessible(vaddr, 8, zb::kPageExec)) {
+            mem_.mark_translated(vaddr, 8);
+            mem_.mark_rodata_folded(vaddr, 8);
+            if (!mem_.accessible(vaddr, 8, zb::kPageRead | zb::kPageExec) ||
+                mem_.any_flag(vaddr, 8, zb::kPageWrite) || mem_.any_flag(vaddr, 8, zb::kPageShared)) {
+                return false;
+            }
+            return true;
+        }
+        if (!mem_.accessible(vaddr, 8, zb::kPageFileBacked)) {
+            return false;
+        }
+        mem_.mark_rodata_folded(vaddr, 8);
+        if (!mem_.accessible(vaddr, 8, zb::kPageRead | zb::kPageFileBacked) ||
+            mem_.any_flag(vaddr, 8, zb::kPageWrite) || mem_.any_flag(vaddr, 8, zb::kPageShared)) {
+            return false;
+        }
+        return true;
+    }
+    void InterpreterFallback(std::uint32_t, std::size_t) override {}
+    void CallSVC(std::uint32_t) override {}
+    void ExceptionRaised(std::uint32_t, Dynarmic::A32::Exception) override {}
+    void AddTicks(std::uint64_t) override {}
+    std::uint64_t GetTicksRemaining() override { return 0; }
+
+private:
+    zb::GuestMemory& mem_;
+};
 
 }  // namespace
 #include "zb/runtime_report.h"
@@ -274,6 +428,16 @@ std::pair<const char*, const char*> host_call_name(std::uint32_t index) {
     // anonymous multi-minute stall in the report.
     if (index == ZB_SERVICE_READY_INDEX) return {"guest runtime", "ready"};
     if (index == ZB_CARRIER_PARK_INDEX) return {"guest runtime", "carrier-park"};
+    if (index == ZB_FAST_MEMCPY_INDEX) return {"libzbcompat.so", "fast_memcpy"};
+    if (index == ZB_FAST_MEMMOVE_INDEX) return {"libzbcompat.so", "fast_memmove"};
+    if (index == ZB_FAST_MEMSET_INDEX) return {"libzbcompat.so", "fast_memset"};
+    if (index == ZB_FAST_MEMCMP_INDEX) return {"libzbcompat.so", "fast_memcmp"};
+    if (index == ZB_FAST_ZLIB_CRC32_INDEX) return {"libzbcompat.so", "fast_crc32"};
+    if (index == ZB_FAST_ZLIB_ADLER32_INDEX) return {"libzbcompat.so", "fast_adler32"};
+    if (index == ZB_FAST_ZLIB_OP_INDEX) return {"libzbcompat.so", "fast_zlib"};
+    if (index == ZB_FAST_MATH_F32_INDEX) return {"libzbcompat.so", "fast_math_f32"};
+    if (index == ZB_FAST_MATH_F64_INDEX) return {"libzbcompat.so", "fast_math_f64"};
+    if (index == ZB_FAST_STR_OP_INDEX) return {"libzbcompat.so", "fast_str"};
     // The flat JNI host calls (0xFB00+) are generated into their own table, so without this
     // fallback every one of them would print as an unhelpful "? ?". A JNI call is not a stub
     // library call, but naming its guest library keeps the report's two fields meaningful.
@@ -306,43 +470,117 @@ Process::Process() : monitor_(std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxT
     } else if (const char* precise = std::getenv("ZB_PRECISE_FAULTS")) {
         precise_faults_ = precise[0] == '1';
     }
+    // One line that says which JIT configuration the run used: precise memory faults are what
+    // enables the per-memory-access halt check the live pc sampler relies on.
+    runtime_report().note_watch_detail("precise-faults", precise_faults_ ? "yes" : "no");
 }
 
 Process::~Process() {
-    if (reporter_process == this) reporter_process = nullptr;
+    if (shared_code_cache_) {
+        const std::uint64_t clears = shared_code_cache_->ClearCount();
+        if (clears != 0) {
+            runtime_report().note_watch_detail("shared-cache-clears", std::to_string(clears));
+        }
+    }
+    stop_hang_watchdog(this);
+    {
+        Process* expected = this;
+        reporter_process.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    }
+    std::vector<std::unique_ptr<GuestThread>> drained;
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        drained.swap(pooled_borrowers_);
+    }
+    for (auto& pooled : drained) {
+        if (!pooled) continue;
+        const std::size_t pid = pooled->processor_id();
+        monitor_->ClearProcessor(pid);
+        pooled.reset();
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        processor_ids_.reset(pid);
+    }
 }
 
 void Process::request_exit(int status) {
-    exit_status_ = status;
-    exiting_ = true;
+    exit_status_.store(status, std::memory_order_release);
+    exiting_.store(true, std::memory_order_seq_cst);
     runtime_report().note_guest_exit("guest exited with status " + std::to_string(status));
+    std::lock_guard<std::mutex> lock(threads_mutex_);
+    for (GuestThread* t : threads_) t->request_stop();
+    for (GuestThread* t : borrowers_) t->request_stop();
 }
 
 void Process::invalidate(std::uint32_t addr, std::uint64_t len) {
     if (len == 0) return;
+    if (!mem_.has_translated(addr, len)) return;
     record_jit_invalidate();
+    if (shared_code_cache_) {
+        if (len >= kGuestSpaceSize || static_cast<std::uint64_t>(addr) + len > kGuestSpaceSize) {
+            shared_code_cache_->ClearCache();
+        } else {
+            shared_code_cache_->InvalidateCacheRange(addr, static_cast<std::size_t>(len));
+        }
+        return;
+    }
     std::lock_guard<std::mutex> lock(threads_mutex_);
     for (GuestThread* t : threads_) t->invalidate(addr, len);
     for (GuestThread* t : borrowers_) t->invalidate(addr, len);
+    for (const auto& t : pooled_borrowers_) t->invalidate(addr, len);
+}
+
+void Process::invalidate_rodata(std::uint32_t addr, std::uint64_t len) {
+    if (len == 0) return;
+    if (!mem_.take_rodata_folded(addr, len)) return;
+    record_jit_invalidate();
+#if !defined(ZB_NO_TELEMETRY)
+    static std::atomic<std::uint64_t> g_rodata_clears{0};
+    const std::uint64_t clears = g_rodata_clears.fetch_add(1, std::memory_order_relaxed) + 1;
+    runtime_report().note_watch_detail("rodata-clears", std::to_string(clears));
+#endif
+    if (shared_code_cache_) {
+        shared_code_cache_->ClearCache();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(threads_mutex_);
+    for (GuestThread* t : threads_) t->invalidate(0, kGuestSpaceSize);
+    for (GuestThread* t : borrowers_) t->invalidate(0, kGuestSpaceSize);
+    for (const auto& t : pooled_borrowers_) t->invalidate(0, kGuestSpaceSize);
 }
 
 void Process::post_process_signal(GuestThread& fallback, const g::siginfo32& info) {
     const int sig = info.si_signo;
     if (sig < 1 || sig > 64) return;
     const std::uint64_t bit = 1ULL << (sig - 1);
-    if ((fallback.sigmask & bit) == 0) {
+    if (!fallback.leased_carrier.load(std::memory_order_acquire) &&
+        (fallback.sigmask.load(std::memory_order_acquire) & bit) == 0) {
         fallback.post_signal(info);
         return;
     }
     std::lock_guard<std::mutex> lock(threads_mutex_);
     for (GuestThread* t : borrowers_) {
-        if ((t->sigmask & bit) == 0) {
+        if ((t->sigmask.load(std::memory_order_acquire) & bit) == 0) {
             t->post_signal(info);
             return;
         }
     }
     for (GuestThread* t : threads_) {
-        if ((t->sigmask & bit) == 0) {
+        if (t->leased_carrier.load(std::memory_order_acquire)) continue;
+        if ((t->sigmask.load(std::memory_order_acquire) & bit) == 0) {
+            t->post_signal(info);
+            return;
+        }
+    }
+    if (!fallback.leased_carrier.load(std::memory_order_acquire)) {
+        fallback.post_signal(info);
+        return;
+    }
+    for (GuestThread* t : borrowers_) {
+        t->post_signal(info);
+        return;
+    }
+    for (GuestThread* t : threads_) {
+        if (!t->leased_carrier.load(std::memory_order_acquire)) {
             t->post_signal(info);
             return;
         }
@@ -563,7 +801,7 @@ static std::string probe_method_name(GuestMemory& mem, std::uint32_t method_info
 
 bool Process::handle_probe(GuestThread& thread, const Stop& stop) {
     const std::uint32_t index = stop.swi & 0xFFFFu;
-    std::lock_guard<std::mutex> plock(probe_mutex_);
+    std::unique_lock<std::mutex> plock(probe_mutex_);
     if (index >= probes_.size()) return false;
     GuestProbe& probe = probes_[index];
     if (!probe.installed || probe.original == 0) return false;
@@ -591,12 +829,28 @@ bool Process::handle_probe(GuestThread& thread, const Stop& stop) {
     for (unsigned reg = 0; reg < 16; ++reg) {
         if ((list & (1u << reg)) != 0) ++count;
     }
-    const std::uint32_t sp = thread.regs()[13] - 4u * count;
-    std::uint32_t cursor = sp;
+    const std::uint32_t bytes = 4u * count;
+    const std::uint32_t old_sp = thread.regs()[13];
+    const std::uint32_t sp = old_sp - bytes;
+    std::uint8_t* stack_dst = (bytes == 0 || old_sp < bytes) ? nullptr : mem_.host_ptr(sp, bytes, kPageWrite);
+    if (bytes != 0 && stack_dst == nullptr) {
+        const std::uint32_t probe_addr = probe.address;
+        plock.unlock();
+        Stop fault;
+        fault.kind = StopKind::MemoryFault;
+        fault.fault_addr = sp;
+        fault.fault_write = true;
+        fault.pc = probe_addr;
+        thread.regs()[15] = probe_addr;
+        (void)fault_or_crash(thread, fault);
+        return true;
+    }
+    std::uint32_t offset = 0;
     for (unsigned reg = 0; reg < 16; ++reg) {
         if ((list & (1u << reg)) == 0) continue;
-        thread.MemoryWrite32(cursor, thread.regs()[reg]);
-        cursor += 4;
+        const std::uint32_t val = thread.regs()[reg];
+        std::memcpy(stack_dst + offset, &val, sizeof val);
+        offset += 4;
     }
     thread.regs()[13] = sp;
     if (!probe.hit) {
@@ -820,40 +1074,71 @@ std::string Process::describe_code_address(std::uint32_t addr) const {
     return describe_code_address_locked(addr);
 }
 
+std::string Process::describe_code_address_trylock(std::uint32_t addr) const {
+    std::unique_lock<std::mutex> lock(mm_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return std::string();
+    return describe_code_address_locked(addr);
+}
+
+GuestThread* Process::find_diagnostic_thread_locked(std::int32_t tid) const {
+    for (GuestThread* t : borrowers_) {
+        if (t->host_tid.load(std::memory_order_relaxed) == tid) return t;
+    }
+    for (GuestThread* t : borrowers_) {
+        if (t->host_tid.load(std::memory_order_relaxed) == 0 && t->tid == tid) return t;
+    }
+    for (GuestThread* t : threads_) {
+        if (t->tid == tid) return t;
+    }
+    // A guest pthread's `tid` is its host tid, but a carrier owned by a Java thread keeps the
+    // carrier's guest tid while `host_tid` names the Java thread that borrowed it. Match either
+    // key in both lists before giving up.
+    for (GuestThread* t : borrowers_) {
+        if (t->tid == tid) return t;
+    }
+    for (GuestThread* t : threads_) {
+        if (t->host_tid.load(std::memory_order_relaxed) == tid) return t;
+    }
+    if (GuestThread* running = running_thread_for(tid)) return running;
+    return activity_thread(tid);
+}
+
 bool Process::sample_thread_state(std::int32_t tid, ThreadStateSample& out) {
     out = ThreadStateSample{};
+    bool have_regs = false;
     {
         std::lock_guard<std::mutex> lock(threads_mutex_);
-        GuestThread* thread = nullptr;
-        for (GuestThread* t : borrowers_) {
-            if (t->host_tid.load(std::memory_order_relaxed) == tid) {
-                thread = t;
-                break;
-            }
-        }
-        if (thread == nullptr) {
-            for (GuestThread* t : borrowers_) {
-                if (t->host_tid.load(std::memory_order_relaxed) == 0 && t->tid == tid) {
-                    thread = t;
-                    break;
-                }
-            }
-        }
-        if (thread == nullptr) {
-            for (GuestThread* t : threads_) {
-                if (t->tid == tid) {
-                    thread = t;
-                    break;
-                }
-            }
-        }
+        GuestThread* thread = find_diagnostic_thread_locked(tid);
         if (thread == nullptr) return false;
-        const std::array<std::uint32_t, 16>& regs = thread->regs();
-        out.pc = regs[15];
-        out.lr = regs[14];
-        out.sp = regs[13];
-        out.fp = regs[11];
-        for (std::size_t i = 0; i < 4; ++i) out.arg[i] = regs[i];
+        GuestThread::DiagnosticRegs snap;
+        if (thread->read_diagnostic_regs(snap)) {
+            out.pc = snap.pc;
+            out.lr = snap.lr;
+            out.sp = snap.sp;
+            out.fp = snap.fp;
+            out.cpsr = snap.cpsr;
+            for (std::size_t i = 0; i < 4; ++i) out.arg[i] = snap.arg[i];
+            have_regs = true;
+        } else {
+            std::uint32_t seq = 0;
+            if (thread->read_pc_sample(out.pc, out.lr, out.sp, out.fp, out.cpsr, seq)) {
+                have_regs = true;
+            }
+        }
+        out.host_phase = thread->host_phase();
+        out.host_phase_tag = thread->host_phase_tag();
+        out.run_entries = thread->run_entries();
+        out.phase_valid = true;
+    }
+    if (!have_regs) {
+        ThreadStateSample live;
+        if (sample_live_guest_pc(tid, live)) {
+            out.pc = live.pc;
+            out.lr = live.lr;
+            out.sp = live.sp;
+            out.fp = live.fp;
+            out.cpsr = live.cpsr;
+        }
     }
     if (out.sp == 0) return true;
     std::lock_guard<std::mutex> lock(mm_mutex_);
@@ -881,6 +1166,96 @@ bool Process::sample_thread_state(std::int32_t tid, ThreadStateSample& out) {
         out.chain.push_back(std::move(label));
     }
     return true;
+}
+
+bool Process::sample_live_guest_pc(std::int32_t tid, ThreadStateSample& out, int timeout_ms) {
+    out = ThreadStateSample{};
+    GuestThread* thread = nullptr;
+    std::uint32_t before = 0;
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        thread = find_diagnostic_thread_locked(tid);
+        if (thread == nullptr) return false;
+        std::uint32_t pc = 0;
+        std::uint32_t lr = 0;
+        std::uint32_t sp = 0;
+        std::uint32_t fp = 0;
+        std::uint32_t cpsr = 0;
+        thread->read_pc_sample(pc, lr, sp, fp, cpsr, before);
+        out.host_phase = thread->host_phase();
+        out.host_phase_tag = thread->host_phase_tag();
+        out.run_entries = thread->run_entries();
+        out.phase_valid = true;
+        thread->request_pc_sample();
+    }
+    // The sample is published by the thread that owns the JIT; never read its registers from here.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        std::uint32_t pc = 0;
+        std::uint32_t lr = 0;
+        std::uint32_t sp = 0;
+        std::uint32_t fp = 0;
+        std::uint32_t cpsr = 0;
+        std::uint32_t sequence = 0;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            // It may have exited while we waited; re-resolve instead of touching a pointer that
+            // unregister_thread may already have freed.
+            if (find_diagnostic_thread_locked(tid) != thread) return false;
+            if (thread->read_pc_sample(pc, lr, sp, fp, cpsr, sequence) && sequence != before) {
+                out.pc = pc;
+                out.lr = lr;
+                out.sp = sp;
+                out.fp = fp;
+                out.cpsr = cpsr;
+                out.in_jit = true;
+                out.host_phase = thread->host_phase();
+                out.host_phase_tag = thread->host_phase_tag();
+                out.run_entries = thread->run_entries();
+                out.phase_valid = true;
+                return pc != 0;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                out.in_jit = thread->is_executing_guest();
+                out.host_phase = thread->host_phase();
+                out.host_phase_tag = thread->host_phase_tag();
+                out.run_entries = thread->run_entries();
+                out.phase_valid = true;
+                out.sample_timeout = true;
+                return false;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+std::string Process::describe_thread_registry() const {
+    std::lock_guard<std::mutex> lock(threads_mutex_);
+    char text[512];
+    int at = std::snprintf(text, sizeof text, "threads=%zu", threads_.size());
+    for (const GuestThread* t : threads_) {
+        if (at + 24 >= static_cast<int>(sizeof text)) break;
+        at += std::snprintf(text + at, sizeof text - at, " %d/%d", t->tid,
+                            t->host_tid.load(std::memory_order_relaxed));
+    }
+    if (at + 32 < static_cast<int>(sizeof text)) {
+        at += std::snprintf(text + at, sizeof text - at, " borrowers=%zu", borrowers_.size());
+    }
+    for (const GuestThread* t : borrowers_) {
+        if (at + 24 >= static_cast<int>(sizeof text)) break;
+        at += std::snprintf(text + at, sizeof text - at, " %d/%d", t->tid,
+                            t->host_tid.load(std::memory_order_relaxed));
+    }
+    if (at + 16 < static_cast<int>(sizeof text)) {
+        at += std::snprintf(text + at, sizeof text - at, " running=");
+    }
+    for (const RunningThreadSlot& slot : g_running_threads) {
+        const std::int32_t host_tid = slot.host_tid.load(std::memory_order_acquire);
+        if (host_tid == 0) continue;
+        if (at + 24 >= static_cast<int>(sizeof text)) break;
+        at += std::snprintf(text + at, sizeof text - at, " %d", host_tid);
+    }
+    return text;
 }
 
 void Process::add_textrel_range(std::uint32_t start, std::uint32_t length) {
@@ -922,11 +1297,21 @@ void Process::add_library_dir(std::string dir) {
 // file - fonts, configuration, application data - are not looked up in add_library_dir().
 static bool is_system_library_path(std::string_view path) {
     if (path.size() < 4 || path.back() == '/') return false;
-    if (path.find(".so") == std::string_view::npos) return false;
-    const std::string_view dir = path.substr(0, path.find_last_of('/'));
-    const std::size_t slash = dir.find_last_of('/');
-    const std::string_view component = slash == std::string_view::npos ? dir : dir.substr(slash + 1);
-    return component == "lib" || component == "lib64";
+    const std::size_t last_slash = path.find_last_of('/');
+    if (last_slash == std::string_view::npos) return false;
+    const std::string_view name = path.substr(last_slash + 1);
+    if (name.find(".so") == std::string_view::npos) return false;
+    const std::string_view dir = path.substr(0, last_slash);
+    std::size_t pos = 0;
+    while (pos < dir.size()) {
+        const std::size_t next = dir.find('/', pos);
+        const std::string_view component =
+            next == std::string_view::npos ? dir.substr(pos) : dir.substr(pos, next - pos);
+        if (component == "lib" || component == "lib64") return true;
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return false;
 }
 
 std::string Process::translate_path(const char* guest_path) const {
@@ -937,7 +1322,8 @@ std::string Process::translate_path(const char* guest_path) const {
         const std::string* best_from = nullptr;
         const std::string* best_to = nullptr;
         for (const auto& [from, to] : path_aliases_) {
-            if (path.substr(0, from.size()) != from) continue;
+            if (path.size() < from.size() || path.substr(0, from.size()) != from) continue;
+            if (from.back() != '/' && path.size() != from.size() && path[from.size()] != '/') continue;
             if (best_from == nullptr || from.size() > best_from->size()) {
                 best_from = &from;
                 best_to = &to;
@@ -1025,12 +1411,26 @@ std::string Process::pending_signal_summary() const {
 }
 
 int Process::allocate_processor_id() {
-    std::lock_guard<std::mutex> lock(threads_mutex_);
-    for (std::size_t i = 0; i < processor_ids_.size(); ++i) {
-        if (!processor_ids_.test(i)) {
-            processor_ids_.set(i);
-            return static_cast<int>(i);
+    std::unique_ptr<GuestThread> evicted;
+    std::size_t evicted_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        for (std::size_t i = 0; i < processor_ids_.size(); ++i) {
+            if (!processor_ids_.test(i)) {
+                processor_ids_.set(i);
+                return static_cast<int>(i);
+            }
         }
+        if (!pooled_borrowers_.empty()) {
+            evicted = std::move(pooled_borrowers_.back());
+            pooled_borrowers_.pop_back();
+            evicted_id = evicted->processor_id();
+        }
+    }
+    if (evicted) {
+        monitor_->ClearProcessor(evicted_id);
+        evicted.reset();
+        return static_cast<int>(evicted_id);
     }
     return -1;
 }
@@ -1065,12 +1465,67 @@ bool Process::post_signal_to(std::int32_t tid, const g::siginfo32& info) {
     return false;
 }
 
+namespace {
+
+struct ProcessorIdGuard {
+    std::mutex& mutex;
+    std::bitset<Process::kMaxThreads>& bits;
+    int id = -1;
+    bool active = true;
+    ~ProcessorIdGuard() {
+        if (active && id >= 0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            bits.reset(static_cast<std::size_t>(id));
+        }
+    }
+    void release() { active = false; }
+};
+
+}  // namespace
+
+void Process::add_thread_exit_hook(ThreadExitHook hook) {
+    if (!hook) return;
+    std::lock_guard<std::mutex> lock(thread_exit_hooks_mutex_);
+    thread_exit_hooks_.push_back(std::move(hook));
+}
+
+void Process::set_main_teardown_hook(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(thread_exit_hooks_mutex_);
+    main_teardown_hook_ = std::move(hook);
+}
+
+void Process::notify_thread_exit(std::uint64_t thread_uid) {
+    std::vector<ThreadExitHook> hooks;
+    {
+        std::lock_guard<std::mutex> lock(thread_exit_hooks_mutex_);
+        hooks = thread_exit_hooks_;
+    }
+    for (const auto& hook : hooks) {
+        if (hook) hook(thread_uid);
+    }
+}
+
 std::unique_ptr<GuestThread> Process::create_borrower(GuestThread& carrier) {
-    const int processor_id = allocate_processor_id();
-    if (processor_id < 0) return nullptr;
-    auto borrower =
-        std::make_unique<GuestThread>(mem_, monitor_.get(), static_cast<std::size_t>(processor_id), precise_faults_);
-    configure_thread(*borrower);
+    std::unique_ptr<GuestThread> borrower;
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        if (!pooled_borrowers_.empty()) {
+            borrower = std::move(pooled_borrowers_.back());
+            pooled_borrowers_.pop_back();
+        }
+    }
+    int allocated_id = -1;
+    if (!borrower) {
+        allocated_id = allocate_processor_id();
+        if (allocated_id < 0) return nullptr;
+    }
+    ProcessorIdGuard id_guard{threads_mutex_, processor_ids_, allocated_id};
+    if (!borrower) {
+        borrower = std::make_unique<GuestThread>(
+            mem_, monitor_.get(), static_cast<std::size_t>(allocated_id), precise_faults_,
+            kDefaultCodeCacheSize, shared_code_cache_);
+        configure_thread(*borrower);
+    }
     borrower->regs().fill(0);
     borrower->regs()[13] = carrier.regs()[13] & ~7u;
     borrower->ext_regs().fill(0);
@@ -1078,13 +1533,16 @@ std::unique_ptr<GuestThread> Process::create_borrower(GuestThread& carrier) {
     borrower->set_fpscr(carrier.fpscr());
     borrower->set_tls(carrier.tls());
     borrower->tid = carrier.tid;
-    borrower->sigmask = carrier.sigmask;
+    borrower->sigmask.store(carrier.sigmask.load(std::memory_order_acquire), std::memory_order_release);
     borrower->altstack = carrier.altstack;
+    borrower->publish_diagnostic_regs();
+    carrier.leased_carrier.store(true, std::memory_order_release);
     record_guest_borrower();
     {
         std::lock_guard<std::mutex> lock(threads_mutex_);
         borrowers_.push_back(borrower.get());
     }
+    id_guard.release();
     // Drain any signals that arrived on the carrier between parking and lease acquisition.
     g::siginfo32 pending_info;
     while (carrier.take_signal(0, pending_info)) borrower->post_signal(pending_info);
@@ -1097,47 +1555,116 @@ std::unique_ptr<GuestThread> Process::create_borrower(GuestThread& carrier) {
 // exists. A borrower is never published as the process signal target, and only the borrowing host
 // thread names it as current (cleared by the caller before this), so no forwarding reader can
 // still hold it.
-namespace {
-
-void release_gl_slot(GuestMemory& mem, GuestThread& thread) {
-    const std::uint32_t batch_addr = thread.gl_batch_addr();
-    if (batch_addr != 0) {
-        if (auto* hdr = reinterpret_cast<zb_gl_batch_header*>(
-                mem.host_ptr(batch_addr, sizeof(zb_gl_batch_header), kPageRead | kPageWrite))) {
-            hdr->count = 0;
-            hdr->used_words = 0;
-            hdr->disabled = 0;
-        }
-        thread.set_gl_batch_addr(0);
+void Process::set_gl_batch_flush_hook(std::uint64_t owner_id, GlBatchFlushHook hook) {
+    std::lock_guard<std::mutex> lock(gl_batch_flush_mutex_);
+    if (!hook) {
+        gl_batch_flush_slot_.store(nullptr, std::memory_order_release);
+        return;
     }
-    const std::uint32_t slot_addr = thread.gl_slot_addr();
-    if (slot_addr != 0) {
-        if (auto* slot = reinterpret_cast<std::uint32_t*>(
-                mem.host_ptr(slot_addr, 16, kPageRead | kPageWrite))) {
-            slot[1] = 0;  // batch_registered
-            slot[2] = 0;  // host_epoch
-            slot[3] = 0;  // delete_epoch
-            __atomic_store_n(&slot[0], 0u, __ATOMIC_RELEASE);  // tag
+    auto slot = std::make_unique<GlBatchFlushSlot>(GlBatchFlushSlot{owner_id, std::move(hook)});
+    const GlBatchFlushSlot* raw = slot.get();
+    gl_batch_flush_retired_.push_back(std::move(slot));
+    gl_batch_flush_slot_.store(raw, std::memory_order_release);
+}
+
+void Process::clear_gl_batch_flush_hook(std::uint64_t owner_id) {
+    std::lock_guard<std::mutex> lock(gl_batch_flush_mutex_);
+    const GlBatchFlushSlot* current = gl_batch_flush_slot_.load(std::memory_order_relaxed);
+    if (current == nullptr || current->owner_id != owner_id) return;
+    gl_batch_flush_slot_.store(nullptr, std::memory_order_release);
+}
+
+void Process::flush_gl_batch(GuestThread& thread, bool sync_context) {
+    const std::uint32_t batch_addr = thread.gl_batch_addr();
+    // A thread that has never registered a GL batch/cache slot has no guest GL state to flush
+    // or synchronize; never force an unconditional eglGetCurrentContext() on non-GL threads.
+    if (batch_addr == 0) return;
+    if (!sync_context) {
+        const auto* hdr = static_cast<const zb_gl_batch_header*>(thread.gl_batch_host_ptr());
+        const std::uint64_t cur_epoch = mem_.protection_epoch();
+        if (hdr == nullptr || thread.gl_batch_epoch() != cur_epoch) {
+            hdr = reinterpret_cast<const zb_gl_batch_header*>(
+                mem_.host_ptr(batch_addr, sizeof(zb_gl_batch_header), kPageRead));
         }
-        thread.set_gl_slot_addr(0);
+        if (hdr == nullptr || (hdr->count == 0 && hdr->pending_active_tex == 0)) return;
+    }
+    if (const GlBatchFlushSlot* slot = gl_batch_flush_slot_.load(std::memory_order_acquire)) {
+        slot->hook(thread);
+        return;
+    }
+    if (fast_host_call_handler_ != nullptr &&
+        fast_host_call_handler_(fast_host_call_ctx_, ZB_GL_BATCH_FLUSH_INDEX, thread)) {
+        return;
+    }
+    if (host_call_handler_) {
+        (void)host_call_handler_(ZB_GL_BATCH_FLUSH_INDEX, thread);
     }
 }
 
-}  // namespace
+void Process::release_gl_slot(GuestThread& thread) {
+    flush_gl_batch(thread);
+    const std::uint32_t batch_addr = thread.gl_batch_addr();
+    if (batch_addr != 0) {
+        if (auto* hdr = reinterpret_cast<zb_gl_batch_header*>(
+                mem_.host_ptr(batch_addr, sizeof(zb_gl_batch_header), kPageRead | kPageWrite))) {
+            hdr->count = 0;
+            hdr->used_words = 0;
+            hdr->disabled = 0;
+            hdr->pending_active_tex = 0;
+        }
+        thread.set_gl_batch_addr(0);
+    }
+    for (const std::uint32_t slot_addr : thread.gl_slot_addrs()) {
+        if (slot_addr != 0) {
+            if (auto* slot = reinterpret_cast<std::uint32_t*>(
+                    mem_.host_ptr(slot_addr, 16, kPageRead | kPageWrite))) {
+                slot[1] = 0;  // batch_registered
+                slot[2] = 0;  // host_epoch
+                slot[3] = 0;  // delete_epoch
+                __atomic_store_n(&slot[0], 0u, __ATOMIC_RELEASE);  // tag
+            }
+        }
+    }
+    thread.clear_gl_slot_addrs();
+}
 
 void Process::destroy_borrower(std::unique_ptr<GuestThread> borrower, GuestThread& carrier) {
     if (!borrower) return;
-    release_gl_slot(mem_, *borrower);
-    carrier.sigmask = borrower->sigmask;
+    const std::uint64_t thread_uid = borrower->unique_id();
+    const std::int32_t host_tid = static_cast<std::int32_t>(::syscall(SYS_gettid));
+    const std::int32_t diag_tid = borrower->diagnostic_tid();
+    release_gl_slot(*borrower);
+    if (host_tid != 0) {
+        release_thread_activity(host_tid);
+        unregister_tuned_thread(host_tid);
+    }
+    if (diag_tid != 0 && diag_tid != host_tid && diag_tid != carrier.tid) {
+        release_thread_activity(diag_tid);
+    }
+    carrier.sigmask.store(borrower->sigmask.load(std::memory_order_acquire), std::memory_order_release);
     carrier.altstack = borrower->altstack;
     {
         std::lock_guard<std::mutex> lock(threads_mutex_);
         std::erase(borrowers_, borrower.get());
     }
+    notify_thread_exit(thread_uid);
     g::siginfo32 info;
     while (borrower->take_signal(0, info)) carrier.post_signal(info);
+    carrier.leased_carrier.store(false, std::memory_order_release);
     const std::size_t processor_id = borrower->processor_id();
     monitor_->ClearProcessor(processor_id);
+    // Keep up to kMaxPooledBorrowers reusable borrower contexts so short-lived Java threads
+    // (AsyncTask, Binder, WWW callbacks) avoid repeatedly reallocating per-thread fast-dispatch
+    // tables (and cold-recompiling private caches when ZB_SHARED_CODE_CACHE=0).
+    if (!exiting_.load(std::memory_order_acquire)) {
+        borrower->reset_for_reuse();
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        if (!exiting_.load(std::memory_order_acquire) &&
+            pooled_borrowers_.size() < kMaxPooledBorrowers) {
+            pooled_borrowers_.push_back(std::move(borrower));
+            return;
+        }
+    }
     borrower.reset();
     std::lock_guard<std::mutex> lock(threads_mutex_);
     processor_ids_.reset(processor_id);
@@ -1215,8 +1742,26 @@ int Process::run(const std::string& path, const std::vector<std::string>& argv, 
     }
     initial_sp_ = sp;
 
-    main_ = std::make_unique<GuestThread>(mem_, monitor_.get(), static_cast<std::size_t>(allocate_processor_id()),
-                                          precise_faults_);
+    if (shared_code_cache_enabled()) {
+        const std::size_t shared_bytes = shared_code_cache_size();
+        shared_code_callbacks_ = std::make_unique<SharedCodeCallbacks>(mem_);
+        shared_code_cache_ = create_shared_code_cache(
+            mem_, monitor_.get(), shared_code_callbacks_.get(), precise_faults_, shared_bytes);
+        runtime_report().note_watch_detail(
+            "shared-code-cache", "yes " + std::to_string(shared_bytes / (1024u * 1024u)) + "MiB");
+    } else {
+        runtime_report().note_watch_detail("shared-code-cache", "no");
+    }
+
+    const int main_proc_id = allocate_processor_id();
+    if (main_proc_id < 0) {
+        log("cannot allocate processor id for main guest thread");
+        return 1;
+    }
+    ProcessorIdGuard main_id_guard{threads_mutex_, processor_ids_, main_proc_id};
+    main_ = std::make_unique<GuestThread>(mem_, monitor_.get(), static_cast<std::size_t>(main_proc_id),
+                                          precise_faults_, kDefaultCodeCacheSize, shared_code_cache_);
+    main_id_guard.release();
     configure_thread(*main_);
     auto& regs = main_->regs();
     regs.fill(0);
@@ -1225,6 +1770,7 @@ int Process::run(const std::string& path, const std::vector<std::string>& argv, 
     main_->set_cpsr(kCpsrUserMode | ((start_pc & 1) ? kCpsrThumb : 0));
     main_->tid = static_cast<std::int32_t>(::syscall(SYS_gettid));
     main_->host_tid.store(main_->tid, std::memory_order_relaxed);
+    main_->publish_diagnostic_regs();
     register_thread(main_.get());
     set_process_signal_target(main_.get());
     install_host_signal_forwarding();
@@ -1259,6 +1805,69 @@ bool Process::fast_svc_entry(void* ctx, GuestThread& thread, std::uint32_t swi) 
     return static_cast<Process*>(ctx)->try_fast_svc(thread, swi);
 }
 
+bool Process::handle_fast_mem_op(std::uint32_t index, GuestThread& thread) {
+    auto& regs = thread.regs();
+    switch (index) {
+    case ZB_FAST_MEMCPY_INDEX:
+    case ZB_FAST_MEMMOVE_INDEX: {
+        const std::uint32_t dst = regs[0];
+        const std::uint32_t src = regs[1];
+        const std::uint32_t len = regs[2];
+        if (len == 0 || dst == src) {
+            regs[3] = 1u;
+            return true;
+        }
+        std::uint8_t* const d = mem_.host_ptr(dst, len, kPageWrite);
+        const std::uint8_t* const s = mem_.host_ptr(src, len, kPageRead);
+        if (__builtin_expect(d == nullptr || s == nullptr, 0)) {
+            regs[3] = 0u;
+            return true;
+        }
+        std::memmove(d, s, len);
+        regs[3] = 1u;
+        return true;
+    }
+    case ZB_FAST_MEMSET_INDEX: {
+        const std::uint32_t dst = regs[0];
+        const std::uint32_t val = regs[1];
+        const std::uint32_t len = regs[2];
+        if (len == 0) {
+            regs[3] = 1u;
+            return true;
+        }
+        std::uint8_t* const d = mem_.host_ptr(dst, len, kPageWrite);
+        if (__builtin_expect(d == nullptr, 0)) {
+            regs[3] = 0u;
+            return true;
+        }
+        std::memset(d, static_cast<int>(val & 0xFFu), len);
+        regs[3] = 1u;
+        return true;
+    }
+    case ZB_FAST_MEMCMP_INDEX: {
+        const std::uint32_t s1 = regs[0];
+        const std::uint32_t s2 = regs[1];
+        const std::uint32_t len = regs[2];
+        if (len == 0 || s1 == s2) {
+            regs[0] = 0u;
+            regs[3] = 1u;
+            return true;
+        }
+        const std::uint8_t* const p1 = mem_.host_ptr(s1, len, kPageRead);
+        const std::uint8_t* const p2 = mem_.host_ptr(s2, len, kPageRead);
+        if (__builtin_expect(p1 == nullptr || p2 == nullptr, 0)) {
+            regs[3] = 0u;
+            return true;
+        }
+        regs[0] = static_cast<std::uint32_t>(std::memcmp(p1, p2, len));
+        regs[3] = 1u;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 bool Process::try_fast_svc(GuestThread& thread, std::uint32_t swi) {
     if (__builtin_expect(exiting_.load(std::memory_order_relaxed), 0)) return false;
     if (__builtin_expect(!probes_.empty(), 0)) {
@@ -1271,14 +1880,39 @@ bool Process::try_fast_svc(GuestThread& thread, std::uint32_t swi) {
         // Pure-integer fast syscalls do not invoke external driver code or modify host FPCR.
         return try_fast_syscall(*this, thread);
     }
-    if ((swi & 0xFF0000u) == kHostCallBase && swi != kHostReturnSwi && fast_host_call_handler_ != nullptr) {
-        HostFpcrGuard fpcr_guard;
-        return fast_host_call_handler_(fast_host_call_ctx_, swi & 0xFFFFu, thread);
+    if ((swi & 0xFF0000u) == kHostCallBase && swi != kHostReturnSwi) {
+        const std::uint32_t index = swi & 0xFFFFu;
+        if (index >= ZB_FAST_MEMCPY_INDEX && index <= ZB_FAST_MEMCMP_INDEX) {
+            // Pure memory operations do not modify host FPCR; skip HostFpcrGuard.
+            return handle_fast_mem_op(index, thread);
+        }
+        if (index >= ZB_FAST_ZLIB_CRC32_INDEX && index <= ZB_FAST_ZLIB_OP_INDEX) {
+            // Pure integer/NEON zlib operations do not modify host FPCR; skip HostFpcrGuard.
+            return handle_fast_zlib_op(mem_, index, thread);
+        }
+        if (index == ZB_FAST_MATH_F32_INDEX || index == ZB_FAST_MATH_F64_INDEX) {
+            // MathFpcrGuard inside handle_fast_math_op restores standard host FPCR when needed.
+            return handle_fast_math_op(mem_, index, thread);
+        }
+        if (index == ZB_FAST_STR_OP_INDEX) {
+            // Pure byte scans do not modify host FPCR; skip HostFpcrGuard.
+            return handle_fast_str_op(mem_, thread);
+        }
+        if (fast_host_call_handler_ != nullptr) {
+            HostFpcrGuard fpcr_guard;
+            return fast_host_call_handler_(fast_host_call_ctx_, index, thread);
+        }
     }
     return false;
 }
 
 bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
+    // Diagnostics only: name the stop this dispatcher is servicing (kind in the low nibble, the
+    // svc immediate above it), so a thread that never re-enters translated code can be attributed
+    // to one of our own handlers instead of looking like a silent guest loop.
+    thread.set_host_phase(GuestThread::HostPhase::kDispatch,
+                          static_cast<std::uint32_t>(stop.kind) |
+                              (stop.kind == StopKind::Svc ? (stop.swi << 4) : 0u));
     if (probes_resolved_.load(std::memory_order_acquire) < probes_.size()) install_probes();
     // Periodic self-check of every installed probe. A rewrite of the image text (this APK carries
     // text relocations) would restore the prologue silently, and then the absence of a hit says
@@ -1289,7 +1923,7 @@ bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
     switch (stop.kind) {
     case StopKind::Svc:
         if (stop.swi == 0) {
-            if (handle_syscall(*this, thread)) return true;
+            if (handle_syscall(*this, thread, stop.pc >= 4 ? stop.pc - 4 : 0)) return true;
             if (!exiting_ && thread.call_depth > 0) {
                 // bionic has already released this thread's TLS and stack; nothing may run on it.
                 log("guest thread exited inside a host-to-guest call");
@@ -1309,12 +1943,29 @@ bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
             return fault_or_crash(thread, illegal);
         }
         if ((stop.swi & 0xFF0000u) == kProbeSwiBase) {
-            if (handle_probe(thread, stop)) return true;
+            if (handle_probe(thread, stop)) return !exiting_;
         }
         if ((stop.swi & 0xFF0000u) == kHostCallBase) {
             const std::uint32_t index = stop.swi & 0xFFFFu;
+            if (index >= ZB_FAST_MEMCPY_INDEX && index <= ZB_FAST_MEMCMP_INDEX) {
+                handle_fast_mem_op(index, thread);
+                return !exiting_;
+            }
+            if (index >= ZB_FAST_ZLIB_CRC32_INDEX && index <= ZB_FAST_ZLIB_OP_INDEX) {
+                handle_fast_zlib_op(mem_, index, thread);
+                return !exiting_;
+            }
+            if (index == ZB_FAST_MATH_F32_INDEX || index == ZB_FAST_MATH_F64_INDEX) {
+                handle_fast_math_op(mem_, index, thread);
+                return !exiting_;
+            }
+            if (index == ZB_FAST_STR_OP_INDEX) {
+                handle_fast_str_op(mem_, thread);
+                return !exiting_;
+            }
             const std::int32_t diag_tid = thread.diagnostic_tid();
-            record_thread_activity(diag_tid, ThreadActivityKind::kHostCall, index);
+            record_thread_activity(diag_tid, ThreadActivityKind::kHostCall, index,
+                                   stop.pc >= 4 ? stop.pc - 4 : 0, thread.regs()[14]);
             // A host call is host C++ called from translated guest code, and an exception that
             // escapes it has no frame above to catch it: the process dies with "terminating" and
             // nothing else. The name of the call and the reason are worth far more than the
@@ -1332,6 +1983,7 @@ bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
 #endif
 #endif  // !ZB_NO_TELEMETRY
             try {
+                thread.set_host_phase(GuestThread::HostPhase::kHostCall, index);
                 served = host_call_handler_ && host_call_handler_(index, thread);
             } catch (const std::exception& failure) {
                 const auto [failed_library, failed_name] = host_call_name(index);
@@ -1406,7 +2058,7 @@ bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
         thread.regs()[0] = static_cast<std::uint32_t>(-ENOSYS);
         return true;
     case StopKind::Interrupted:
-        return true;
+        return !exiting_.load(std::memory_order_acquire);
     case StopKind::MemoryFault:
     case StopKind::Exception:
         return fault_or_crash(thread, stop);
@@ -1420,6 +2072,7 @@ bool Process::dispatch_stop(GuestThread& thread, const Stop& stop) {
 }
 
 bool Process::fault_or_crash(GuestThread& thread, const Stop& stop) {
+    thread.set_host_phase(GuestThread::HostPhase::kFault, static_cast<std::uint32_t>(stop.kind));
     if (deliver_fault(thread, stop)) return true;
     crash_report(stop, thread);
     request_exit(128 + (stop.kind == StopKind::MemoryFault ? SIGSEGV : SIGILL));
@@ -1428,12 +2081,18 @@ bool Process::fault_or_crash(GuestThread& thread, const Stop& stop) {
 }
 
 bool Process::after_stop(GuestThread& thread) {
-    if (!thread.has_pending_signals(thread.sigmask) || dispatch_pending_signals(thread)) return true;
+    if (!thread.has_pending_signals(thread.sigmask.load(std::memory_order_acquire)) &&
+        !thread.syscall_restartable && !thread.saved_sigmask.has_value()) {
+        return true;
+    }
+    if (dispatch_pending_signals(thread)) {
+        return true;
+    }
     if (thread_count() > 1) exit_host_process();
     return false;
 }
 
-Process* Process::reporter_process = nullptr;
+std::atomic<Process*> Process::reporter_process{nullptr};
 
 // The translator does not always throw when it cannot go on: a failed check inside it calls
 // std::terminate directly, and the process dies with the message "terminating" and a stripped
@@ -1444,7 +2103,7 @@ void Process::install_terminate_reporter() {
     static std::once_flag once;
     // One guest process has one Process, and it outlives everything: the handler needs it only to
     // name the library an address belongs to.
-    reporter_process = this;
+    reporter_process.store(this, std::memory_order_release);
     std::call_once(once, [] {
         previous = std::set_terminate([] {
             if (GuestThread* thread = Process::current_thread()) {
@@ -1452,16 +2111,16 @@ void Process::install_terminate_reporter() {
                 // it, which is exactly what the crash report already resolves.
                 const std::uint32_t pc = thread->regs()[15];
                 std::string where;
-                if (reporter_process != nullptr) {
-                    std::unique_lock<std::mutex> lock(reporter_process->mm_mutex_, std::try_to_lock);
-                    if (lock.owns_lock()) where = reporter_process->describe_address_locked(pc);
+                if (Process* proc = reporter_process.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lock(proc->mm_mutex_, std::try_to_lock);
+                    if (lock.owns_lock()) where = proc->describe_address_locked(pc);
                 }
                 char detail[192];
                 std::snprintf(detail, sizeof detail, "pc 0x%08x %s", pc, where.c_str());
                 log("terminating while running guest code at %s", detail);
-                runtime_report().note_jni_detail("translator-gave-up", detail, true);
+                runtime_report().note_crash_detail("translator-gave-up", detail);
             } else {
-                runtime_report().note_jni_detail("translator-gave-up", "outside guest code", true);
+                runtime_report().note_crash_detail("translator-gave-up", "outside guest code");
             }
             if (previous != nullptr) previous();
             std::abort();
@@ -1492,7 +2151,10 @@ void Process::thread_loop(GuestThread& thread) {
     // and no hint of which instruction it was. The program counter and the reason are the whole
     // answer, so they go into the report and this guest thread ends instead.
     try {
-        while (dispatch_stop(thread, thread.run()) && after_stop(thread)) {
+        while (!exiting_.load(std::memory_order_acquire) &&
+               dispatch_stop(thread, thread.run()) &&
+               !exiting_.load(std::memory_order_acquire) &&
+               after_stop(thread)) {
         }
     } catch (const std::exception& failure) {
         report_translator_gave_up(*this, thread, failure.what());
@@ -1502,6 +2164,16 @@ void Process::thread_loop(GuestThread& thread) {
 }
 
 std::optional<GuestResult> Process::call_guest(GuestThread& thread, std::uint32_t target, const GuestCall& args) {
+    const RunningThreadGuard published(thread);
+    // Diagnostics: an entry that never comes back is either inside translated code or inside one
+    // of our handlers, and the phase this frame restores on every exit path says which.
+    struct PhaseScope {
+        GuestThread& thread;
+        int previous;
+        std::uint32_t previous_tag;
+        ~PhaseScope() { thread.set_host_phase(static_cast<GuestThread::HostPhase>(previous), previous_tag); }
+    } phase_scope{thread, thread.host_phase(), thread.host_phase_tag()};
+    thread.set_host_phase(GuestThread::HostPhase::kCallGuest);
     try {
         return thread.call(target, args,
                            [&](const Stop& stop) { return dispatch_stop(thread, stop) && after_stop(thread); });
@@ -1518,11 +2190,12 @@ std::int32_t Process::clone_thread(GuestThread& parent, std::uint32_t flags, std
                                    std::uint32_t parent_tid_addr, std::uint32_t tls, std::uint32_t child_tid_addr) {
     const int processor_id = allocate_processor_id();
     if (processor_id < 0) return -EAGAIN;
+    ProcessorIdGuard id_guard{threads_mutex_, processor_ids_, processor_id};
 
     const std::size_t code_cache_size =
         parent.child_code_cache_size != 0 ? parent.child_code_cache_size : worker_code_cache_size();
     auto child = std::make_unique<GuestThread>(mem_, monitor_.get(), static_cast<std::size_t>(processor_id),
-                                               precise_faults_, code_cache_size);
+                                               precise_faults_, code_cache_size, shared_code_cache_);
     configure_thread(*child);
     child->regs() = parent.regs();
     child->regs()[0] = 0;
@@ -1531,8 +2204,9 @@ std::int32_t Process::clone_thread(GuestThread& parent, std::uint32_t flags, std
     child->set_cpsr(parent.cpsr());
     child->set_fpscr(parent.fpscr());
     child->set_tls((flags & kCloneSetTls) ? tls : parent.tls());
-    child->sigmask = parent.sigmask;
+    child->sigmask.store(parent.sigmask.load(std::memory_order_acquire), std::memory_order_release);
     if (flags & kCloneChildClearTid) child->clear_child_tid = child_tid_addr;
+    child->publish_diagnostic_regs();
 
     auto tid_promise = std::make_shared<std::promise<pid_t>>();
     std::future<pid_t> tid_future = tid_promise->get_future();
@@ -1548,10 +2222,9 @@ std::int32_t Process::clone_thread(GuestThread& parent, std::uint32_t flags, std
             promise->set_value(tid);
             thread_main(std::move(owned));
         }).detach();
+        id_guard.release();
     } catch (const std::system_error&) {
         child.reset();
-        std::lock_guard<std::mutex> lock(threads_mutex_);
-        processor_ids_.reset(static_cast<std::size_t>(processor_id));
         return -EAGAIN;
     }
 
@@ -1570,27 +2243,41 @@ void Process::thread_main(std::unique_ptr<GuestThread> thread) {
 
 void Process::finish_thread(std::unique_ptr<GuestThread>& thread) {
     if (!thread) return;
-    if (thread->clear_child_tid != 0) {
-        if (std::uint8_t* p = mem_.host_ptr(thread->clear_child_tid, 4, kPageWrite)) {
-            const std::uint32_t zero = 0;
-            std::memcpy(p, &zero, 4);
+    const std::uint32_t clear_tid = thread->clear_child_tid;
+    // Unregister and destroy the GuestThread (releasing its processor_id) BEFORE clearing
+    // *clear_child_tid and waking pthread_join() waiters.
+    unregister_thread(thread);
+    if (clear_tid != 0 && (clear_tid & 3u) == 0) {
+        if (std::uint8_t* p = mem_.host_ptr(clear_tid, 4, kPageWrite)) {
+            __atomic_store_n(reinterpret_cast<std::uint32_t*>(p), 0u, __ATOMIC_RELEASE);
             ::syscall(SYS_futex, p, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
         }
     }
-    unregister_thread(thread);
 }
 
 void Process::unregister_thread(std::unique_ptr<GuestThread>& thread) {
     if (!thread) return;
-    release_gl_slot(mem_, *thread);
+    const bool is_main = (thread.get() == main_.get());
+    const std::uint64_t thread_uid = thread->unique_id();
+    release_gl_slot(*thread);
     const std::size_t processor_id = thread->processor_id();
     const std::int32_t exiting_tid = thread->diagnostic_tid();
+    if (exiting_tid != 0) unregister_tuned_thread(exiting_tid);
     release_thread_activity(exiting_tid);
     // Waits for in-flight forwarding handlers, so the caller may free the thread afterwards.
     clear_process_signal_target(thread.get());
     {
         std::lock_guard<std::mutex> lock(threads_mutex_);
         std::erase(threads_, thread.get());
+    }
+    notify_thread_exit(thread_uid);
+    if (is_main) {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(thread_exit_hooks_mutex_);
+            hook = main_teardown_hook_;
+        }
+        if (hook) hook();
     }
     monitor_->ClearProcessor(processor_id);
     // Destroy the GuestThread/JIT before releasing its processor_id so no new thread can claim

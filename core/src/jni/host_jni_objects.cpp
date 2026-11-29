@@ -143,10 +143,26 @@ bool HostJni::Impl::serve_objects(JniCall& call) {
     case ZB_JNI_HC_GetObjectRefType: {
         // JNIInvalidRefType 0, JNILocalRefType 1, JNIGlobalRefType 2, JNIWeakGlobalRefType 3.
         const std::uint32_t handle = call.arg(0);
-        const std::uint32_t kind = handle & 3u;
-        const bool valid = (kind == 1 && state.locals.get(handle)) || (kind == 2 && globals.get(handle)) ||
-                           (kind == 3 && weaks.get(handle));
-        call.set(handle != 0 && valid ? kind : 0);
+        if (handle == 0) {
+            call.set(0);
+            return true;
+        }
+        std::uint32_t ref_type = 0;
+        switch (handle & 3u) {
+        case static_cast<std::uint32_t>(HandleKind::ArgLocal):
+        case static_cast<std::uint32_t>(HandleKind::Local):
+            if (state.locals.get(handle) || retired.get(handle)) ref_type = 1;
+            break;
+        case static_cast<std::uint32_t>(HandleKind::Global):
+            if (globals.get(handle)) ref_type = 2;
+            break;
+        case static_cast<std::uint32_t>(HandleKind::WeakGlobal):
+            if (weaks.get(handle)) ref_type = 3;
+            break;
+        default:
+            break;
+        }
+        call.set(ref_type);
         return true;
     }
     case ZB_JNI_HC_NewGlobalRef: {
@@ -189,10 +205,21 @@ bool HostJni::Impl::serve_objects(JniCall& call) {
         const JniBackend::Env env = call.env();
         const std::uint32_t handle = call.arg(0);
         if (handle == 0) return true;
-        const std::optional<std::uint64_t> removed = state.locals.remove(handle);
-        if (!removed) fatal(env, "DeleteLocalRef: invalid local reference 0x%08x", handle);
-        backend.delete_local_ref(env, *removed);
-        return true;
+        bool in_top_frame = false;
+        if (const std::optional<std::uint64_t> removed = state.locals.remove_with_scope(handle, in_top_frame)) {
+            // Only delete host locals that belong to the current top JNI frame; outer-frame locals
+            // are invalidated in our handle table now and released when their outer frame pops,
+            // avoiding ART CheckJNI "DeleteLocalRef failed to find entry" warnings.
+            if (in_top_frame) backend.delete_local_ref(env, *removed);
+            return true;
+        }
+        // A reference the guest kept past its call lives in the retired table as a global one.
+        std::optional<std::uint64_t> retired_to_delete;
+        if (retired.remove(handle, retired_to_delete)) {
+            if (retired_to_delete) backend.delete_global_ref(env, *retired_to_delete);
+            return true;
+        }
+        fatal(env, "DeleteLocalRef: invalid local reference 0x%08x", handle);
     }
     case ZB_JNI_HC_EnsureLocalCapacity:
         call.set(static_cast<std::uint32_t>(backend.ensure_local_capacity(call.env(), static_cast<std::int32_t>(call.arg(0)))));

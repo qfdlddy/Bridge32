@@ -144,12 +144,49 @@ final class LoadedPlugin {
         PluginContext appContext = new PluginContext(host.getBaseContext(), p);
         p.application = (Application) cl.loadClass(appClass).getDeclaredConstructor().newInstance();
         Reflect.method(Application.class, "attach", Context.class).invoke(p.application, appContext);
+        Application previousApp = installInitialApplication(p.application);
         if (!BuildConfig.DISABLE_DIAGNOSTICS) {
             Log.i(TAG, "plugin " + p.packageName + ": application " + appClass + " attached");
         }
-        installProviders(p, info, ai);
-        p.application.onCreate();
+        try {
+            installProviders(host, p, info, ai);
+            p.application.onCreate();
+        } catch (Throwable t) {
+            if (previousApp != null) {
+                installInitialApplication(previousApp);
+            }
+            throw t;
+        }
         return p;
+    }
+
+    /**
+     * Makes the plugin Application the process-wide one.
+     *
+     * <p>Framework code reaches the process Application through
+     * {@code ActivityThread.currentApplication()}. WebView is the one that matters here: its
+     * {@code AndroidProtocolHandler} resolves {@code file:///android_asset/} against
+     * {@code <process application>.getAssets()}. With the launcher Application in that slot a guest
+     * help page can only ever see this APK's assets; with the plugin Application, whose base context
+     * is a {@link PluginContext}, the same URL resolves to the plugin APK.
+     *
+     * <p>This runs before {@code Application.onCreate}, so a guest that initializes WebView there
+     * already gets the plugin context, and before any activity instantiates one.
+     */
+    private static Application installInitialApplication(Application application) {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object thread = Reflect.method(activityThread, "currentActivityThread").invoke(null);
+            Object previous = Reflect.tryGet(activityThread, thread, "mInitialApplication");
+            if (Reflect.trySet(activityThread, thread, "mInitialApplication", application)
+                    && !BuildConfig.DISABLE_DIAGNOSTICS) {
+                Log.i(TAG, "process application -> " + application.getClass().getName());
+            }
+            return previous instanceof Application ? (Application) previous : null;
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot replace the process Application", t);
+            return null;
+        }
     }
 
     /**
@@ -157,7 +194,7 @@ final class LoadedPlugin {
      * Startup, Firebase, WorkManager) run before Application.onCreate. They are not registered
      * with the system: resolving their authorities through ContentResolver does not work yet.
      */
-    private static void installProviders(LoadedPlugin p, PackageInfo info, ApplicationInfo ai) {
+    private static void installProviders(Application host, LoadedPlugin p, PackageInfo info, ApplicationInfo ai) {
         if (info.providers == null) return;
         for (ProviderInfo pi : info.providers) {
             try {
@@ -170,7 +207,7 @@ final class LoadedPlugin {
                     Log.i(TAG, "plugin " + p.packageName + ": provider " + pi.name + " started");
                 }
             } catch (Throwable t) {
-                Diagnostics.report(p.application, "plugin " + p.packageName + ": provider " + pi.name + " failed", t,
+                Diagnostics.report(host, "plugin " + p.packageName + ": provider " + pi.name + " failed", t,
                         false);
             }
         }

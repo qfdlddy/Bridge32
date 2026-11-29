@@ -1,13 +1,20 @@
 package com.zettabridge.launcher;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.View;
 import android.widget.Toast;
 
@@ -18,9 +25,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Direct entry point for standalone builds: ensures bundled game assets and runtime are staged
@@ -36,10 +47,38 @@ public class StandaloneLaunchActivity extends Activity {
     private static final String BUNDLE_INFO_ASSET = "bundled/bundle-info.properties";
     private static final String BUNDLE_APK_ASSET = "bundled/base.apk";
     private static final String BUNDLE_OBB_ASSET = "bundled/patch.obb";
+    private static final String BUNDLE_OBB_DIR = "bundled/obb/";
     private static final String BUNDLE_MARKER = ".standalone-version";
 
+    private static final String PREFS = "zb";
+    private static final String PREF_NOTIFICATIONS_ASKED = "notification-permission-asked";
+    private static final String PREF_STORAGE_ASKED = "storage-permission-asked";
+    private static final int REQUEST_NOTIFICATIONS = 1;
+    private static final int REQUEST_STORAGE = 2;
+
+    private static final Pattern OBB_NAME_PATTERN =
+            Pattern.compile("^(main|patch|extras)\\.([0-9]+)\\.(.+)\\.obb$");
+
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+
+    private Properties bundleInfo;
+    private String pluginPackage;
+    private boolean stagingDone;
+    private boolean permissionsDone;
     private boolean launched;
+    private AlertDialog storageDialog;
+
+    private static final class BundledObb {
+        final String assetPath;
+        final String targetName;
+        final long expectedSize;
+
+        BundledObb(String assetPath, String targetName, long expectedSize) {
+            this.assetPath = assetPath;
+            this.targetName = targetName;
+            this.expectedSize = expectedSize;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -49,40 +88,153 @@ public class StandaloneLaunchActivity extends Activity {
         setContentView(blank);
 
         final Context app = getApplicationContext();
-        final Properties bundleInfo;
         try {
             bundleInfo = readBundleInfo(app);
         } catch (IOException e) {
             fail(e);
             return;
         }
-        final String pluginPackage = pluginPackage(app, bundleInfo);
+        pluginPackage = pluginPackage(app, bundleInfo);
         if (!PluginStore.isValidPackageName(pluginPackage)) {
             fail(new IOException("Invalid bundled package name: " + pluginPackage));
             return;
         }
 
         if (isAlreadyInstalled(app, bundleInfo)) {
-            startGame(app, pluginPackage);
-            return;
+            stagingDone = true;
+        } else {
+            final Handler main = new Handler(Looper.getMainLooper());
+            final Properties info = bundleInfo;
+            EXECUTOR.execute(() -> {
+                try {
+                    installStandaloneAssets(app, info);
+                    main.post(() -> {
+                        stagingDone = true;
+                        maybeStartGame();
+                    });
+                } catch (Throwable t) {
+                    main.post(() -> fail(t));
+                }
+            });
         }
 
-        final Handler main = new Handler(Looper.getMainLooper());
-        EXECUTOR.execute(() -> {
-            try {
-                installStandaloneAssets(app, bundleInfo);
-                main.post(() -> startGame(app, pluginPackage));
-            } catch (Throwable t) {
-                main.post(() -> fail(t));
-            }
-        });
+        if (!requestNotificationPermission()) {
+            continueAfterNotifications();
+        }
     }
 
     @Override
     protected void onDestroy() {
+        if (storageDialog != null) {
+            AlertDialog dialog = storageDialog;
+            storageDialog = null;
+            if (dialog.isShowing()) {
+                try {
+                    dialog.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                    // Window already detached.
+                }
+            }
+        }
         // Keep the app-scoped bootstrap executor alive so an in-progress first-launch extraction
         // finishes cleanly even if the launcher activity is recreated or backgrounded.
         super.onDestroy();
+    }
+
+    private boolean requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false;
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_NOTIFICATIONS_ASKED, false)) return false;
+        prefs.edit().putBoolean(PREF_NOTIFICATIONS_ASKED, true).apply();
+        requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        return true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_NOTIFICATIONS && !isFinishing() && !isDestroyed()) {
+            continueAfterNotifications();
+        }
+    }
+
+    private void continueAfterNotifications() {
+        if (!askForStorageAccess()) {
+            permissionsDone = true;
+            maybeStartGame();
+        }
+    }
+
+    private boolean needsExternalStorage(Context app, Properties info) {
+        if (info == null) return false;
+        if (!bundledObbs(app, info).isEmpty()) return true;
+        long targetSdk = parseLong(info.getProperty("targetSdk"), DEFAULT_TARGET_SDK);
+        return targetSdk < Build.VERSION_CODES.R;
+    }
+
+    private boolean askForStorageAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+        if (Environment.isExternalStorageManager()) return false;
+        if (isFinishing() || isDestroyed()) return false;
+        if (!needsExternalStorage(getApplicationContext(), bundleInfo)) return false;
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_STORAGE_ASKED, false)) return false;
+        prefs.edit().putBoolean(PREF_STORAGE_ASKED, true).apply();
+        CharSequence label = getApplicationInfo().loadLabel(getPackageManager());
+        String appName = (label != null && label.length() > 0) ? label.toString() : "this app";
+        storageDialog = new AlertDialog.Builder(this)
+                .setTitle("File access")
+                .setMessage("This app may need access to /sdcard for expansion files and saved data."
+                        + " Grant \"All files access\" to " + appName + " so saves and assets work.")
+                .setPositiveButton("Open settings", (dialog, which) -> openStorageSettings())
+                .setNegativeButton("Later", (dialog, which) -> {
+                    permissionsDone = true;
+                    maybeStartGame();
+                })
+                .setOnCancelListener(dialog -> {
+                    permissionsDone = true;
+                    maybeStartGame();
+                })
+                .setOnDismissListener(d -> {
+                    if (storageDialog == d) storageDialog = null;
+                })
+                .show();
+        return true;
+    }
+
+    private void openStorageSettings() {
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + getPackageName()));
+        try {
+            startActivityForResult(intent, REQUEST_STORAGE);
+        } catch (Exception unavailable) {
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        REQUEST_STORAGE);
+            } catch (Exception alsoUnavailable) {
+                Diagnostics.report(this, "cannot open the all-files-access settings", alsoUnavailable, false);
+                permissionsDone = true;
+                maybeStartGame();
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_STORAGE && !isFinishing() && !isDestroyed()) {
+            permissionsDone = true;
+            maybeStartGame();
+        }
+    }
+
+    private void maybeStartGame() {
+        if (!stagingDone || !permissionsDone) return;
+        startGame(getApplicationContext(), pluginPackage);
     }
 
     private void startGame(Context app, String pluginPackage) {
@@ -133,10 +285,17 @@ public class StandaloneLaunchActivity extends Activity {
         } catch (IOException e) {
             return false;
         }
-        long expectedObbSize = parseLong(bundleInfo.getProperty("obbSize"), -1L);
-        if (expectedObbSize > 0) {
-            File obbFile = targetObbFile(app, bundleInfo);
-            if (obbFile == null || !obbFile.isFile() || obbFile.length() != expectedObbSize) return false;
+        List<BundledObb> obbs = bundledObbs(app, bundleInfo);
+        if (!obbs.isEmpty()) {
+            File obbRoot = PluginStore.obbRoot(app);
+            if (obbRoot == null) return false;
+            for (BundledObb obb : obbs) {
+                File obbFile = new File(obbRoot, obb.targetName);
+                if (!obbFile.isFile()) return false;
+                if (obb.expectedSize > 0 ? obbFile.length() != obb.expectedSize : obbFile.length() <= 0) {
+                    return false;
+                }
+            }
         }
         return RuntimeBundle.proxyLibrary(app).isFile();
     }
@@ -166,8 +325,8 @@ public class StandaloneLaunchActivity extends Activity {
             record.label = hostLabel != null && hostLabel.length() > 0 ? hostLabel.toString() : pluginPackage;
             record.launcherActivity = bundleInfo.getProperty("launcher", DEFAULT_LAUNCHER).trim();
             if (record.launcherActivity.isEmpty()) record.launcherActivity = DEFAULT_LAUNCHER;
-            String appOverride = bundleInfo.getProperty("application", android.app.Application.class.getName()).trim();
-            record.application = appOverride.isEmpty() ? android.app.Application.class.getName() : appOverride;
+            String appOverride = bundleInfo.getProperty("application", "").trim();
+            record.application = appOverride.isEmpty() ? null : appOverride;
             record.versionName = bundleInfo.getProperty("versionName", DEFAULT_VERSION).trim();
             record.targetSdk = (int) parseLong(bundleInfo.getProperty("targetSdk"), DEFAULT_TARGET_SDK);
             String selectedAbi = bundleInfo.getProperty("selectedAbi", PluginRecord.ABI_ARM32_V7A).trim();
@@ -205,12 +364,26 @@ public class StandaloneLaunchActivity extends Activity {
                 }
             }
 
-            long expectedObbSize = parseLong(bundleInfo.getProperty("obbSize"), -1L);
-            if (expectedObbSize > 0) {
-                File obbOut = targetObbFile(app, bundleInfo);
-                if (obbOut != null && (!obbOut.isFile() || obbOut.length() != expectedObbSize)) {
-                    try (InputStream in = assets.open(BUNDLE_OBB_ASSET, AssetManager.ACCESS_STREAMING)) {
-                        PluginFiles.copyAtomic(in, obbOut);
+            List<BundledObb> obbs = bundledObbs(app, bundleInfo);
+            if (!obbs.isEmpty()) {
+                File obbRoot = PluginStore.obbRoot(app);
+                if (obbRoot == null) throw new IOException("OBB storage is unavailable");
+                if (!obbRoot.isDirectory() && !obbRoot.mkdirs()) {
+                    throw new IOException("cannot create " + obbRoot);
+                }
+                for (BundledObb obb : obbs) {
+                    File obbOut = new File(obbRoot, obb.targetName);
+                    boolean upToDate = obbOut.isFile()
+                            && (obb.expectedSize > 0 ? obbOut.length() == obb.expectedSize : obbOut.length() > 0);
+                    if (!upToDate) {
+                        try (InputStream in = assets.open(obb.assetPath, AssetManager.ACCESS_STREAMING)) {
+                            PluginFiles.copyAtomic(in, obbOut);
+                        }
+                    }
+                    // The OBB root is shared with every plugin, so this one must record what it put
+                    // there: a delete removes only its own files.
+                    if (obbOut.isFile() && !record.obbNames.contains(obbOut.getName())) {
+                        record.obbNames.add(obbOut.getName());
                     }
                 }
             }
@@ -232,13 +405,50 @@ public class StandaloneLaunchActivity extends Activity {
         }
     }
 
-    private static File targetObbFile(Context app, Properties bundleInfo) {
-        File obbRoot = app.getObbDir();
-        if (obbRoot == null) return null;
-        File dir = new File(obbRoot, pluginPackage(app, bundleInfo));
+    private static List<BundledObb> bundledObbs(Context app, Properties bundleInfo) {
+        List<BundledObb> out = new ArrayList<>();
+        String hostPackage = app.getPackageName();
+        String obbsProp = bundleInfo.getProperty("obbs", "").trim();
+        if (!obbsProp.isEmpty()) {
+            for (String raw : obbsProp.split(",")) {
+                String name = raw.trim();
+                if (name.isEmpty() || !PluginFiles.safeRelativePath(name) || name.indexOf('/') >= 0) {
+                    continue;
+                }
+                String targetName = normalizeTargetObbName(name, hostPackage);
+                long expectedSize = parseLong(bundleInfo.getProperty("obbSize." + name), -1L);
+                out.add(new BundledObb(BUNDLE_OBB_DIR + name, targetName, expectedSize));
+            }
+            return out;
+        }
+
+        // Backwards compatibility with legacy single-OBB bundles.
+        String legacyObb = bundleInfo.getProperty("obb", "").trim();
+        long legacySize = parseLong(bundleInfo.getProperty("obbSize"), -1L);
+        if (!legacyObb.isEmpty() && PluginFiles.safeRelativePath(legacyObb) && legacyObb.indexOf('/') < 0) {
+            String assetPath = "patch.obb".equals(legacyObb) ? BUNDLE_OBB_ASSET : (BUNDLE_OBB_DIR + legacyObb);
+            String targetName = "patch.obb".equals(legacyObb)
+                    ? legacyPatchObbName(app, bundleInfo)
+                    : normalizeTargetObbName(legacyObb, hostPackage);
+            long expectedSize = parseLong(bundleInfo.getProperty("obbSize." + legacyObb), legacySize);
+            out.add(new BundledObb(assetPath, targetName, expectedSize));
+        } else if (legacySize > 0) {
+            out.add(new BundledObb(BUNDLE_OBB_ASSET, legacyPatchObbName(app, bundleInfo), legacySize));
+        }
+        return out;
+    }
+
+    private static String normalizeTargetObbName(String name, String hostPackage) {
+        Matcher m = OBB_NAME_PATTERN.matcher(name);
+        if (m.matches() && hostPackage != null && !hostPackage.isEmpty()) {
+            return m.group(1) + "." + m.group(2) + "." + hostPackage + ".obb";
+        }
+        return name;
+    }
+
+    private static String legacyPatchObbName(Context app, Properties bundleInfo) {
         long versionCode = parseLong(bundleInfo.getProperty("versionCode"), DEFAULT_VERSION_CODE);
-        String name = "patch." + versionCode + "." + app.getPackageName() + ".obb";
-        return new File(dir, name);
+        return PluginFiles.obbFileName("patch", versionCode, app.getPackageName());
     }
 
     private static long parseLong(String value, long fallback) {

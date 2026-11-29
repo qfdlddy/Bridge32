@@ -1,0 +1,45 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: skip IR VerificationPass in Release (NDEBUG) builds
+
+Optimization::VerificationPass allocates a std::map<IR::Inst*, size_t> per
+compiled basic block and validates every IR argument type and use count.
+Running it unconditionally in Release builds adds substantial JIT compile
+latency and heap allocator contention when dozens of guest threads compile
+concurrently during game startup and scene loading.
+
+Guard VerificationPass behind #ifndef NDEBUG in A32AddressSpace::GenerateIR
+and A64AddressSpace::GenerateIR so Debug builds keep full IR verification
+while Release builds compile basic blocks without verification overhead.
+---
+ src/dynarmic/backend/arm64/a32_address_space.cpp | 2 ++
+ src/dynarmic/backend/arm64/a64_address_space.cpp | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 0000000..0000000 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -264,7 +264,9 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         Optimization::DeadCodeElimination(ir_block);
+     }
+     Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
+     Optimization::VerificationPass(ir_block);
++#endif
+ 
+     return ir_block;
+ }
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+index 0000000..0000000 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -345,7 +345,9 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
+         Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
+     }
++#ifndef NDEBUG
+     Optimization::VerificationPass(ir_block);
++#endif
+ 
+     return ir_block;
+ }

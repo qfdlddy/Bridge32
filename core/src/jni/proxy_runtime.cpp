@@ -457,6 +457,29 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
     if (asset_backend != nullptr) {
         host_assets_ = new HostAssets(*runtime_, *asset_backend, *host_jni_);
     }
+    {
+        HostJni* jni_for_destroy = host_jni_;
+        JniBackend* java_for_destroy = &backend_;
+        HostAssets* assets_for_destroy = host_assets_;
+        host_native_activity_->set_resource_releaser(
+            [jni_for_destroy, java_for_destroy, assets_for_destroy](std::uint32_t activity_handle,
+                                                                    std::uint32_t asset_manager) {
+                if (asset_manager != 0 && assets_for_destroy != nullptr) {
+                    assets_for_destroy->remove_manager(asset_manager);
+                }
+                if (activity_handle != 0) {
+                    const JniBackend::Ref removed =
+                        jni_for_destroy->remove_global_handle(activity_handle);
+                    if (removed != 0) {
+                        JniBackend::Env env = jni_for_destroy->current_env();
+                        if (env == 0) {
+                            env = java_for_destroy->attach_current_thread(false, "zb-native-activity", 0);
+                        }
+                        if (env != 0) java_for_destroy->delete_global_ref(env, removed);
+                    }
+                }
+            });
+    }
     if (configuration_backend != nullptr) {
         HostAssets* assets = host_assets_;
         host_configuration_ = new HostConfiguration(*runtime_, *configuration_backend,
@@ -499,6 +522,12 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
             windows = [host_windows](std::uint32_t handle) { return host_windows->value_for(handle); };
         }
         host_egl_ = new HostEgl(*runtime_, *egl_backend, HostEgl::GuestAllocator{}, std::move(windows));
+        // Keep the version the guest is told from falling below the context it created: a 3.1
+        // guest that is told 3.0 refuses its own GPU (Unity 5.3 does, and exits).
+        if (host_gl_ != nullptr) {
+            HostEgl* egl = host_egl_;
+            host_gl_->set_client_version_probe([egl] { return egl->max_client_version(); });
+        }
     }
     if (opensl_backend != nullptr) {
         // The buffer callback arrives on OpenSL's own mixer thread, which runs no guest code, so
@@ -621,6 +650,10 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
             if (index >= ZB_JNI_SLOT_STUB_FIRST) {
                 return self->host_jni_->handle_fast_host_call(index, thread);
             }
+            if (is_opensl_host_call(index)) {
+                return self->host_opensl_ != nullptr &&
+                       self->host_opensl_->handle_fast_host_call(index, thread);
+            }
             return self->host_gl_ != nullptr && self->host_gl_->handle_fast_host_call(index, thread);
         },
         this);
@@ -671,10 +704,24 @@ bool GuestJniEngine::create_native_activity(JniBackend::Env env, std::uint64_t a
     }
     description.guest_vm = host_jni_->guest_java_vm();
     description.guest_env = host_jni_->ensure_guest_env_for_current(env);
+    if (description.guest_env == 0) {
+        error = "cannot allocate guest JNIEnv for NativeActivity";
+        return false;
+    }
     // The activity object is held for the life of the activity: the guest keeps the jobject in
     // its own structure and calls Java through it long after this returns.
-    const JniBackend::Ref activity_global = backend_.new_global_ref(env, facts.activity_object);
+    const JniBackend::Ref activity_global =
+        facts.activity_object != 0 ? backend_.new_global_ref(env, facts.activity_object) : 0;
+    if (facts.activity_object != 0 && activity_global == 0) {
+        error = "cannot retain global JNI reference for NativeActivity";
+        return false;
+    }
     description.activity_handle = host_jni_->new_global_handle(activity_global);
+    if (activity_global != 0 && description.activity_handle == 0) {
+        backend_.delete_global_ref(env, activity_global);
+        error = "cannot allocate JNI handle for NativeActivity";
+        return false;
+    }
     description.asset_manager =
         host_assets_ != nullptr ? host_assets_->handle_for_manager(facts.asset_manager) : 0;
     description.sdk_version = facts.sdk_version;
@@ -684,6 +731,9 @@ bool GuestJniEngine::create_native_activity(JniBackend::Env env, std::uint64_t a
 
     const auto guest = host_native_activity_->create(description, saved_state, saved_state_size, error);
     if (!guest) {
+        if (description.asset_manager != 0 && host_assets_ != nullptr) {
+            host_assets_->remove_manager(description.asset_manager);
+        }
         if (description.activity_handle != 0) {
             const JniBackend::Ref removed = host_jni_->remove_global_handle(description.activity_handle);
             if (removed != 0) backend_.delete_global_ref(env, removed);

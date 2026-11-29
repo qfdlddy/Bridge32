@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <string>
 
 #include "zb/log.h"
 #include "zb/runtime_report.h"
@@ -35,6 +36,64 @@ std::size_t element_size(char type) {
     }
 }
 
+std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t size) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+std::string hex_head(const std::uint8_t* data, std::size_t size) {
+    static const char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2);
+    for (std::size_t i = 0; i < size; ++i) {
+        out.push_back(kDigits[data[i] >> 4]);
+        out.push_back(kDigits[data[i] & 0x0f]);
+    }
+    return out;
+}
+
+// Whether every byte of [host, host + size) can be written, taken from the process's own mapping
+// list. A direct buffer does not have to be writable memory: a READ_ONLY MappedByteBuffer over
+// the plugin's APK is passed to the guest so it can read the archive, and the copy-back at the end
+// of the native call must leave that file mapping alone. Touching the memory to find out is not an
+// option - a store to a read-only mapping faults, and under a translated runtime that fault is
+// retried at the same instruction instead of surfacing as an error. A range we cannot resolve is
+// reported as writable: that is the old behaviour, and the only answer that keeps a guest -> Java
+// write working on a platform whose /proc we cannot read.
+bool host_range_writable(const void* host, std::size_t size) {
+    if (host == nullptr || size == 0) return true;
+    std::uint64_t cursor = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(host));
+    std::uint64_t remaining = static_cast<std::uint64_t>(size);
+    std::FILE* file = std::fopen("/proc/self/maps", "r");
+    if (file == nullptr) return true;
+    bool writable = false;
+    char line[512];
+    while (std::fgets(line, sizeof line, file) != nullptr) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3) continue;
+        if (end <= start) continue;
+        if (cursor < static_cast<std::uint64_t>(start)) break;  // gap before cursor
+        if (cursor >= static_cast<std::uint64_t>(end)) continue;
+        // /proc/self/maps permissions are "rwxp": the write permission bit is perms[1].
+        if (perms[1] != 'w') break;
+        const std::uint64_t avail = static_cast<std::uint64_t>(end) - cursor;
+        if (remaining <= avail) {
+            writable = true;
+            break;
+        }
+        cursor = static_cast<std::uint64_t>(end);
+        remaining -= avail;
+    }
+    std::fclose(file);
+    return writable;
+}
+
 }  // namespace
 
 std::uint32_t HostJni::Impl::mirror_direct_buffer(JniBackend::Env env, JniBackend::Ref buffer,
@@ -49,96 +108,218 @@ std::uint32_t HostJni::Impl::mirror_direct_buffer(JniBackend::Env env, JniBacken
         return 0;
     }
     const auto size = static_cast<std::uint64_t>(capacity);
-    std::uint32_t existing_guest = 0;
-    std::uint64_t existing_size = 0;
-    {
-        std::lock_guard<std::mutex> lock(mirror_mutex);
-        auto found = mirrors.find(host);
-        if (found != mirrors.end() && found->second.size >= size) {
-            existing_guest = found->second.guest;
-            existing_size = found->second.size;
-        } else {
-            const std::uint64_t existing_bytes = found != mirrors.end() ? found->second.size : 0;
-            if (mirrored_bytes - existing_bytes + size > kMirrorCapBytes) {
-                ++mirror_failures;
-                failure = "over-cap";
-                return 0;
+    auto free_guest = [&](std::uint32_t addr) {
+        if (addr == 0) return;
+        GuestCall free_args;
+        free_args.regs = {addr, 0, 0, 0};
+        (void)invoke(thread(), runtime.service_api().free_fn, free_args);
+    };
+    auto quarantine_guest_locked = [&](std::uint32_t addr, std::uint64_t bytes,
+                                       std::vector<std::uint32_t>& to_free) {
+        if (addr == 0) return;
+        mirror_quarantine.push_back(QuarantinedGuest{addr, bytes});
+        mirror_quarantine_bytes += bytes;
+        while (mirror_quarantine.size() > kMirrorQuarantineMax ||
+               (mirror_quarantine.size() > 1 && mirror_quarantine_bytes > kMirrorQuarantineCapBytes)) {
+            to_free.push_back(mirror_quarantine.front().guest);
+            mirror_quarantine_bytes -= mirror_quarantine.front().size;
+            mirror_quarantine.pop_front();
+        }
+    };
+    auto release_use = [&](const std::shared_ptr<BufferMirror>& m, bool& was_retired) {
+        std::vector<std::uint32_t> retired_guests;
+        JniBackend::Ref retired_global = 0;
+        {
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            --m->in_use;
+            was_retired = m->retired.load(std::memory_order_acquire);
+            if (m->in_use == 0 && was_retired) {
+                if (m->guest != 0) {
+                    quarantine_guest_locked(m->guest, m->size, retired_guests);
+                    m->guest = 0;
+                }
+                retired_global = m->global;
+                m->global = 0;
             }
         }
-    }
-    if (existing_guest != 0) {
-        std::uint8_t* dst = runtime.memory().host_ptr(existing_guest, size, kPageWrite);
-        if (dst == nullptr) {
+        if (retired_global != 0) backend.delete_global_ref(env, retired_global);
+        for (const std::uint32_t g : retired_guests) free_guest(g);
+    };
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::shared_ptr<BufferMirror> existing;
+        {
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            auto found = mirrors.find(host);
+            if (found != mirrors.end() && found->second->size >= size) {
+                existing = found->second;
+                ++existing->in_use;
+            } else {
+                const std::uint64_t existing_bytes = found != mirrors.end() ? found->second->size : 0;
+                if (mirrored_bytes - existing_bytes + size > kMirrorCapBytes) {
+                    ++mirror_failures;
+                    failure = "over-cap";
+                    return 0;
+                }
+            }
+        }
+        if (existing) {
+            const std::uint32_t existing_guest = existing->guest;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> io_lock(existing->io_mutex);
+                if (!existing->retired.load(std::memory_order_acquire)) {
+                    std::uint8_t* dst = runtime.memory().host_ptr(existing_guest, size, kPageWrite);
+                    ok = dst != nullptr;
+                    if (ok) std::memcpy(dst, host, size);
+                }
+            }
+            bool was_retired = false;
+            release_use(existing, was_retired);
+            if (!was_retired) {
+                if (!ok) {
+                    std::lock_guard<std::mutex> lock(mirror_mutex);
+                    ++mirror_failures;
+                    failure = "unwritable-mirror";
+                    return 0;
+                }
+                return existing_guest;
+            }
+            // Another thread retired `existing` while we refreshed it; fall through to allocate or
+            // pick up the replacement.
+        }
+
+        // Guest malloc runs guest code on this thread, so it must never run under mirror_mutex:
+        // another thread holding the guest allocator's own lock and waiting here would deadlock.
+        runtime_report().note_jni_detail("direct-buffer-allocating", "size=" + std::to_string(size), true);
+        GuestCall args;
+        args.regs = {static_cast<std::uint32_t>(size), 0, 0, 0};
+        const auto allocated = invoke(thread(), runtime.service_api().malloc_fn, args);
+        if (!allocated || allocated->r0 == 0) {
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            ++mirror_failures;
+            failure = "no-guest-memory";
+            return 0;
+        }
+        const std::uint32_t guest = allocated->r0;
+
+        // Validate writability and copy the initial contents before taking a global ref or publishing
+        // into `mirrors`, so failed lookups never leak a map entry or mirrored_bytes.
+        std::uint8_t* new_dst = runtime.memory().host_ptr(guest, size, kPageWrite);
+        if (new_dst == nullptr) {
+            free_guest(guest);
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            ++mirror_failures;
             failure = "unwritable-mirror";
             return 0;
         }
-        std::memcpy(dst, host, size);
-        (void)existing_size;
-        return existing_guest;
-    }
+        std::memcpy(new_dst, host, size);
 
-    // Guest malloc runs guest code on this thread, so it must never run under mirror_mutex:
-    // another thread holding the guest allocator's own lock and waiting here would deadlock.
-    runtime_report().note_jni_detail("direct-buffer-allocating", "size=" + std::to_string(size), true);
-    GuestCall args;
-    args.regs = {static_cast<std::uint32_t>(size), 0, 0, 0};
-    const auto allocated = runtime.call_on_current(runtime.service_api().malloc_fn, args);
-    if (!allocated || allocated->r0 == 0) {
-        std::lock_guard<std::mutex> lock(mirror_mutex);
-        ++mirror_failures;
-        failure = "no-guest-memory";
-        return 0;
-    }
-    const std::uint32_t guest = allocated->r0;
-    const JniBackend::Ref new_global = backend.new_global_ref(env, buffer);
+        const JniBackend::Ref new_global = backend.new_global_ref(env, buffer);
+        if (new_global == 0 || backend.exception_check(env)) {
+            if (backend.exception_check(env)) backend.exception_clear(env);
+            if (new_global != 0) backend.delete_global_ref(env, new_global);
+            free_guest(guest);
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            ++mirror_failures;
+            failure = "no-global-ref";
+            return 0;
+        }
 
-    std::uint32_t unused_guest = 0;
-    JniBackend::Ref unused_global = 0;
-    std::uint32_t result_guest = 0;
-    {
-        std::lock_guard<std::mutex> lock(mirror_mutex);
-        auto found = mirrors.find(host);
-        if (found != mirrors.end() && found->second.size >= size) {
-            // A concurrent call already installed a big-enough mirror; release ours outside the lock.
-            unused_guest = guest;
-            unused_global = new_global;
-            result_guest = found->second.guest;
-        } else {
-            const std::uint64_t old_size = found != mirrors.end() ? found->second.size : 0;
-            if (mirrored_bytes - old_size + size > kMirrorCapBytes) {
-                ++mirror_failures;
-                failure = "over-cap";
-                unused_guest = guest;
+        auto created = std::make_shared<BufferMirror>();
+        created->guest = guest;
+        created->size = size;
+        created->global = new_global;
+        // Decide once whether the guest's bytes may be copied back. A direct buffer over a read-only
+        // mapping (the plugin's own APK handed down as a READ_ONLY MappedByteBuffer) is readable and
+        // must still be mirrored, but the write-back has to be skipped: the store faults, and under
+        // the translator that fault is retried at the same instruction instead of returning an error.
+        created->writable = host_range_writable(host, static_cast<std::size_t>(size));
+        if (!created->writable) {
+            char text[160];
+            std::snprintf(text, sizeof text, "host=%p size=%llu guest=0x%08x",
+                          static_cast<const void*>(host), static_cast<unsigned long long>(size), guest);
+            runtime_report().note_jni_detail("direct-buffer-readonly", text, false);
+        }
+
+        std::vector<std::uint32_t> guests_to_free;
+        JniBackend::Ref unused_global = 0;
+        std::uint32_t result_guest = 0;
+        std::shared_ptr<BufferMirror> winner;
+        {
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            auto found = mirrors.find(host);
+            if (found != mirrors.end() && found->second->size >= size) {
+                // A concurrent call already installed a big-enough mirror; our unpublished
+                // allocation was never exposed to guest code and can be freed outside the lock.
+                guests_to_free.push_back(guest);
                 unused_global = new_global;
+                winner = found->second;
+                ++winner->in_use;
             } else {
-                if (found != mirrors.end()) {
-                    unused_guest = found->second.guest;
-                    unused_global = found->second.global;
-                    mirrored_bytes -= found->second.size;
-                    found->second = BufferMirror{guest, size, new_global};
+                const std::uint64_t old_size = found != mirrors.end() ? found->second->size : 0;
+                if (mirrored_bytes - old_size + size > kMirrorCapBytes) {
+                    ++mirror_failures;
+                    failure = "over-cap";
+                    guests_to_free.push_back(guest);
+                    unused_global = new_global;
                 } else {
-                    mirrors.emplace(host, BufferMirror{guest, size, new_global});
+                    if (found != mirrors.end()) {
+                        std::shared_ptr<BufferMirror> old = found->second;
+                        mirrored_bytes -= old->size;
+                        old->retired.store(true, std::memory_order_release);
+                        if (old->in_use == 0) {
+                            if (old->guest != 0) {
+                                quarantine_guest_locked(old->guest, old->size, guests_to_free);
+                                old->guest = 0;
+                            }
+                            unused_global = old->global;
+                            old->global = 0;
+                        }
+                        found->second = created;
+                    } else {
+                        mirrors.emplace(host, created);
+                    }
+                    mirrored_bytes += size;
+                    has_mirrors.store(true, std::memory_order_release);
+                    result_guest = guest;
                 }
-                mirrored_bytes += size;
-                has_mirrors.store(true, std::memory_order_release);
-                result_guest = guest;
             }
         }
+        if (unused_global != 0) backend.delete_global_ref(env, unused_global);
+        for (const std::uint32_t g : guests_to_free) free_guest(g);
+
+        if (winner) {
+            const std::uint32_t winner_guest = winner->guest;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> io_lock(winner->io_mutex);
+                if (!winner->retired.load(std::memory_order_acquire)) {
+                    std::uint8_t* dst = runtime.memory().host_ptr(winner_guest, size, kPageWrite);
+                    ok = dst != nullptr;
+                    if (ok) std::memcpy(dst, host, size);
+                }
+            }
+            bool was_retired = false;
+            release_use(winner, was_retired);
+            if (!was_retired) {
+                if (!ok) {
+                    std::lock_guard<std::mutex> lock(mirror_mutex);
+                    ++mirror_failures;
+                    failure = "unwritable-mirror";
+                    return 0;
+                }
+                return winner_guest;
+            }
+            if (attempt == 0) continue;  // retry once if `winner` was concurrently retired
+            std::lock_guard<std::mutex> lock(mirror_mutex);
+            ++mirror_failures;
+            failure = "mirror-retired";
+            return 0;
+        }
+        return result_guest;
     }
-    if (unused_global != 0) backend.delete_global_ref(env, unused_global);
-    if (unused_guest != 0) {
-        GuestCall free_args;
-        free_args.regs = {unused_guest, 0, 0, 0};
-        (void)runtime.call_on_current(runtime.service_api().free_fn, free_args);
-    }
-    if (result_guest == 0) return 0;
-    std::uint8_t* dst = runtime.memory().host_ptr(result_guest, size, kPageWrite);
-    if (dst == nullptr) {
-        failure = "unwritable-mirror";
-        return 0;
-    }
-    std::memcpy(dst, host, size);
-    return result_guest;
+    return 0;
 }
 
 void HostJni::Impl::flush_buffer_mirrors(JniBackend::Env env) {
@@ -146,9 +327,7 @@ void HostJni::Impl::flush_buffer_mirrors(JniBackend::Env env) {
     if (backend.exception_check(env)) return;
     struct Snapshot {
         const void* host = nullptr;
-        std::uint32_t guest = 0;
-        std::uint64_t size = 0;
-        JniBackend::Ref global = 0;
+        std::shared_ptr<BufferMirror> mirror;
     };
     std::vector<Snapshot> snapshot;
     {
@@ -158,40 +337,94 @@ void HostJni::Impl::flush_buffer_mirrors(JniBackend::Env env) {
             return;
         }
         snapshot.reserve(mirrors.size());
-        for (const auto& [h, m] : mirrors) snapshot.push_back({h, m.guest, m.size, m.global});
+        for (const auto& [h, m] : mirrors) {
+            ++m->in_use;
+            snapshot.push_back({h, m});
+        }
     }
     std::vector<std::uint32_t> stale_guests;
     std::vector<JniBackend::Ref> stale_globals;
-    for (const Snapshot& s : snapshot) {
-        // Ask Java outside mirror_mutex so JNI calls never nest inside mirror_mutex.
-        const void* host = s.global != 0 ? backend.get_direct_buffer_address(env, s.global) : nullptr;
-        const std::int64_t capacity =
-            host != nullptr ? backend.get_direct_buffer_capacity(env, s.global) : 0;
-        if (backend.exception_check(env)) {
-            backend.exception_clear(env);
-            continue;
-        }
-        if (host != s.host || capacity < 0 || static_cast<std::uint64_t>(capacity) < s.size) {
-            log("direct buffer mirror dropped: the Java buffer changed or went away");
-            std::lock_guard<std::mutex> lock(mirror_mutex);
-            auto it = mirrors.find(s.host);
-            if (it != mirrors.end() && it->second.guest == s.guest && it->second.global == s.global) {
-                mirrored_bytes -= it->second.size;
-                stale_guests.push_back(it->second.guest);
-                if (it->second.global != 0) stale_globals.push_back(it->second.global);
+    auto release_use = [&](const std::shared_ptr<BufferMirror>& m, const void* retire_host) {
+        std::lock_guard<std::mutex> lock(mirror_mutex);
+        if (retire_host != nullptr) {
+            auto it = mirrors.find(retire_host);
+            if (it != mirrors.end() && it->second == m) {
+                mirrored_bytes -= m->size;
+                m->retired.store(true, std::memory_order_release);
                 mirrors.erase(it);
                 if (mirrors.empty()) has_mirrors.store(false, std::memory_order_release);
             }
+        }
+        --m->in_use;
+        if (m->in_use == 0 && m->retired.load(std::memory_order_acquire)) {
+            if (m->guest != 0) {
+                mirror_quarantine.push_back(QuarantinedGuest{m->guest, m->size});
+                mirror_quarantine_bytes += m->size;
+                m->guest = 0;
+                while (mirror_quarantine.size() > kMirrorQuarantineMax ||
+                       (mirror_quarantine.size() > 1 &&
+                        mirror_quarantine_bytes > kMirrorQuarantineCapBytes)) {
+                    stale_guests.push_back(mirror_quarantine.front().guest);
+                    mirror_quarantine_bytes -= mirror_quarantine.front().size;
+                    mirror_quarantine.pop_front();
+                }
+            }
+            if (m->global != 0) {
+                stale_globals.push_back(m->global);
+                m->global = 0;
+            }
+        }
+    };
+    for (const Snapshot& s : snapshot) {
+        const std::shared_ptr<BufferMirror>& m = s.mirror;
+        if (m->retired.load(std::memory_order_acquire)) {
+            release_use(m, nullptr);
             continue;
         }
-        const std::uint8_t* src = runtime.memory().host_ptr(s.guest, s.size, kPageRead);
-        if (src != nullptr) std::memcpy(const_cast<void*>(host), src, s.size);
+        // Ask Java outside mirror_mutex so JNI calls never nest inside mirror_mutex.
+        // Because m->in_use > 0, neither m->global nor m->guest can be freed while we use them.
+        const void* host = m->global != 0 ? backend.get_direct_buffer_address(env, m->global) : nullptr;
+        const std::int64_t capacity =
+            host != nullptr ? backend.get_direct_buffer_capacity(env, m->global) : 0;
+        if (backend.exception_check(env)) {
+            backend.exception_clear(env);
+            release_use(m, nullptr);
+            continue;
+        }
+        if (host != s.host || capacity < 0 || static_cast<std::uint64_t>(capacity) < m->size) {
+            log("direct buffer mirror dropped: the Java buffer changed or went away");
+            release_use(m, s.host);
+            continue;
+        }
+        if (!m->writable) {
+            // The Java buffer is backed by memory the guest may read but not write. Copying the
+            // guest copy back would fault inside the read-only mapping, and the translated store
+            // is retried forever instead of surfacing an error, so the thread simply never
+            // returns. There is nothing to publish; drop the mirror from the flush set.
+            if (!readonly_buffer_noted.exchange(true)) {
+                log("direct buffer mirror is read-only (host=%p, %llu bytes); not copying back "
+                    "(logged once)", host, static_cast<unsigned long long>(m->size));
+            }
+            release_use(m, nullptr);
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> io_lock(m->io_mutex);
+            if (!m->retired.load(std::memory_order_acquire)) {
+                const std::uint8_t* src = runtime.memory().host_ptr(m->guest, m->size, kPageRead);
+                if (src != nullptr) std::memcpy(const_cast<void*>(host), src, m->size);
+            }
+        }
+        release_use(m, nullptr);
     }
     for (JniBackend::Ref g : stale_globals) backend.delete_global_ref(env, g);
-    for (std::uint32_t g : stale_guests) {
-        GuestCall free_args;
-        free_args.regs = {g, 0, 0, 0};
-        (void)runtime.call_on_current(runtime.service_api().free_fn, free_args);
+    if (!stale_guests.empty()) {
+        JniThread& state = thread();
+        for (std::uint32_t g : stale_guests) {
+            GuestCall free_args;
+            free_args.regs = {g, 0, 0, 0};
+            (void)invoke(state, runtime.service_api().free_fn, free_args);
+        }
     }
 }
 
@@ -305,14 +538,17 @@ bool HostJni::Impl::serve_data(JniCall& call) {
         const JniBackend::Ref buffer = ref(0);
         const auto* host = static_cast<const std::uint8_t*>(backend.get_direct_buffer_address(env, buffer));
         const std::uint8_t* base = runtime.memory().base();
-        const bool inside = host != nullptr && host >= base &&
-                            static_cast<std::uint64_t>(host - base) < kGuestSpaceSize;
+        const auto host_addr = reinterpret_cast<std::uintptr_t>(host);
+        const auto base_addr = reinterpret_cast<std::uintptr_t>(base);
+        const bool inside = host != nullptr && host_addr >= base_addr &&
+                            static_cast<std::uint64_t>(host_addr - base_addr) < kGuestSpaceSize;
         std::uint32_t answer = 0;
         const char* failure = "";
         bool mirrored = false;
+        std::int64_t capacity = 0;
         if (inside) {
             // A buffer the guest itself made with NewDirectByteBuffer: hand over its own address.
-            answer = static_cast<std::uint32_t>(host - base);
+            answer = static_cast<std::uint32_t>(host_addr - base_addr);
         } else if (host != nullptr) {
             // A direct buffer Java allocated lives outside the guest's 4 GiB space, so its host
             // address cannot be handed over. Mirror it into guest memory instead; the guest reads
@@ -321,8 +557,8 @@ bool HostJni::Impl::serve_data(JniCall& call) {
             // still shows how far this call got.
             runtime_report().note_jni_detail("direct-buffer-last-request",
                                              "host=" + std::to_string(reinterpret_cast<std::uintptr_t>(host)), true);
-            answer = mirror_direct_buffer(env, buffer, host,
-                                          backend.get_direct_buffer_capacity(env, buffer), failure);
+            capacity = backend.get_direct_buffer_capacity(env, buffer);
+            answer = mirror_direct_buffer(env, buffer, host, capacity, failure);
             mirrored = answer != 0;
         }
         call.set(answer);
@@ -335,6 +571,28 @@ bool HostJni::Impl::serve_data(JniCall& call) {
                           call.arg(0), static_cast<const void*>(host), inside ? "inside" : "outside",
                           answer, mirrored ? "yes" : "no", mirrored || inside ? "" : failure);
             runtime_report().note_jni_detail("direct-buffer-" + std::to_string(seen), text, false);
+        }
+        // The mirror is a copy, so "the guest parsed garbage" and "the copy never matched the
+        // Java bytes" look identical from the guest side. Record the first few byte-for-byte.
+        if (seen <= 4 && mirrored) {
+            const std::size_t probe =
+                static_cast<std::size_t>(std::min<std::int64_t>(capacity, 64));
+            const std::uint8_t* mirror = runtime.memory().host_ptr(answer, probe, kPageRead);
+            const auto* java = static_cast<const std::uint8_t*>(host);
+            if (mirror != nullptr && java != nullptr && probe != 0) {
+                const std::size_t head = std::min<std::size_t>(probe, 32);
+                char content[320];
+                std::snprintf(content, sizeof content,
+                              "size=%lld host-fnv=%016llx guest-fnv=%016llx match=%s "
+                              "host-head=%s guest-head=%s",
+                              static_cast<long long>(capacity),
+                              static_cast<unsigned long long>(fnv1a64(java, probe)),
+                              static_cast<unsigned long long>(fnv1a64(mirror, probe)),
+                              fnv1a64(java, probe) == fnv1a64(mirror, probe) ? "yes" : "no",
+                              hex_head(java, head).c_str(), hex_head(mirror, head).c_str());
+                runtime_report().note_jni_detail("direct-buffer-content-" + std::to_string(seen),
+                                                 content, false);
+            }
         }
         if (seen <= 4 || (seen % 128) == 0 || (!inside && host != nullptr && !mirrored)) {
             runtime_report().note_jni_detail("direct-buffer-calls", std::to_string(seen), true);

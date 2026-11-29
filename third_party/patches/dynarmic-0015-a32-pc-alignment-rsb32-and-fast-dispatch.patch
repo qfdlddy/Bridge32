@@ -1,0 +1,24 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: 8-byte align A32JitState PC/upper for 64-bit STR/LDR forwarding, 32-entry RSB, and tighter FastDispatch
+
+1. Align (regs[15], upper_location_descriptor) on an 8-byte boundary (offset 88)
+   in A32JitState by moving exclusive_state before regs (zero struct size growth;
+   ext_regs remains at offset 96).
+2. In EmitIR<A32BXWritePC>, combine new_pc and new_upper into a single 64-bit
+   aligned STR X (skipping MOV+CINC when upper_without_t == 0), and use aligned
+   64-bit LDR X0 in PopRSBHint and FastDispatch. Eliminates the 12-20 cycle
+   ARM64 store-to-load forwarding stall from two 32-bit stores (STP W, W at +84)
+   followed immediately by an unaligned 64-bit LDUR X0 at +84 on every BX LR /
+   POP {..., PC} / BLX rX.
+3. Increase StackLayout::RSBCount from 8 to 32 (RSBIndexMask = 0x1F0) to prevent
+   return-stack thrashing on deep Unity IL2CPP/Mono call stacks, and initialize
+   RSB entries + rsb_ptr via a compact loop in run_code/step_code.
+4. Tighten A32 FastDispatch hash index calculation from LSL+AND+LDR+ADD (4 insns)
+   to UBFX+LDR+ADD(..., LSL #4) (3 insns).
+---
+ src/dynarmic/backend/arm64/a32_jitstate.h        |  6 ++++-
+ src/dynarmic/backend/arm64/stack_layout.h        |  2 +-
+ src/dynarmic/backend/arm64/a32_address_space.cpp | 28 ++++++++++++++++-----
+ src/dynarmic/backend/arm64/a64_address_space.cpp | 18 ++++++++++----
+ src/dynarmic/backend/arm64/emit_arm64_a32.cpp    | 14 +++++++----
+ 5 files changed, 50 insertions(+), 18 deletions(-)

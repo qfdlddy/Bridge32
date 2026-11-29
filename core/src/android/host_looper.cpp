@@ -100,12 +100,55 @@ struct HostLooper::Impl {
         std::uint64_t serial = 0;
     };
 
+    struct OwnedFd {
+        int fd = -1;
+        explicit OwnedFd(int f) : fd(f) {}
+        ~OwnedFd() {
+            if (fd >= 0) close(fd);
+        }
+        OwnedFd(const OwnedFd&) = delete;
+        OwnedFd& operator=(const OwnedFd&) = delete;
+    };
+
+    struct ScopedRealRef {
+        AndroidLooperBackend* backend = nullptr;
+        std::uint64_t real = 0;
+
+        ScopedRealRef() = default;
+        ScopedRealRef(AndroidLooperBackend* b, std::uint64_t r) : backend(b), real(r) {
+            if (backend != nullptr && real != 0) backend->acquire(real);
+        }
+        ~ScopedRealRef() {
+            if (backend != nullptr && real != 0) backend->release(real);
+        }
+        ScopedRealRef(const ScopedRealRef&) = delete;
+        ScopedRealRef& operator=(const ScopedRealRef&) = delete;
+        ScopedRealRef(ScopedRealRef&& other) noexcept
+            : backend(other.backend), real(other.real) {
+            other.backend = nullptr;
+            other.real = 0;
+        }
+        ScopedRealRef& operator=(ScopedRealRef&& other) noexcept {
+            if (this != &other) {
+                if (backend != nullptr && real != 0) backend->release(real);
+                backend = other.backend;
+                real = other.real;
+                other.backend = nullptr;
+                other.real = 0;
+            }
+            return *this;
+        }
+        explicit operator bool() const { return backend != nullptr && real != 0; }
+    };
+
     struct Looper {
         std::uint32_t handle = 0;
         int options = 0;
         std::uint32_t references = 1;
+        bool owner_alive = true;
+        std::uint32_t real_acquired_refs = 0;
         std::int32_t owner_tid = 0;
-        int wake_fd = -1;  // guest-path wake eventfd; -1 on an attached looper
+        std::shared_ptr<OwnedFd> wake_fd;  // guest-path wake eventfd; null on an attached looper
         // Attached: this looper lives on a host thread whose own Android looper does the polling.
         bool attached = false;
         // A guest-path looper that also acquired a real Android looper on its own host thread,
@@ -139,10 +182,35 @@ struct HostLooper::Impl {
           borrower_probe(std::move(borrower_probe_)) {}
 
     ~Impl() {
-        for (const auto& [handle, looper] : loopers) {
-            (void)handle;
-            if (looper->wake_fd >= 0) close(looper->wake_fd);
+        std::vector<ScopedRealRef> real_refs;
+        std::vector<std::pair<std::uint64_t, int>> to_remove;
+        std::vector<std::shared_ptr<OwnedFd>> wake_fds;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto& binding : binding_storage) {
+                if (binding) binding->active.store(false, std::memory_order_release);
+            }
+            bindings.clear();
+            for (const auto& [handle, looper] : loopers) {
+                (void)handle;
+                if (backend != nullptr && (looper->attached || looper->real_backed) && looper->real != 0 &&
+                    !looper->registrations.empty()) {
+                    real_refs.emplace_back(backend, looper->real);
+                    for (const auto& [fd, registration] : looper->registrations) {
+                        (void)registration;
+                        to_remove.emplace_back(looper->real, fd);
+                    }
+                }
+                if (looper->wake_fd) {
+                    wake_fds.push_back(std::move(looper->wake_fd));
+                }
+            }
         }
+        for (const auto& [real, fd] : to_remove) {
+            backend->remove_fd(real, fd);
+        }
+        wake_fds.clear();
+        real_refs.clear();
     }
 
     // Diagnostics only (Flutter callback-looper hunt): counters and per-thread "last" state
@@ -303,8 +371,17 @@ struct HostLooper::Impl {
     void retire_locked(std::uint32_t handle, int fd) {
         const auto it = bindings.find(std::make_pair(handle, fd));
         if (it == bindings.end()) return;
-        it->second->active.store(false, std::memory_order_relaxed);
+        it->second->active.store(false, std::memory_order_release);
         bindings.erase(it);
+    }
+
+    // Marks every binding owned by `handle` inactive and erases them from `bindings`. Call under `mutex`.
+    void retire_all_locked(std::uint32_t handle) {
+        for (auto it = bindings.lower_bound(std::make_pair(handle, std::numeric_limits<int>::min()));
+             it != bindings.end() && it->first.first == handle;) {
+            it->second->active.store(false, std::memory_order_release);
+            it = bindings.erase(it);
+        }
     }
 
     // Forgets an fd registered by that exact addFd call; a later re-registration is untouched.
@@ -327,7 +404,7 @@ struct HostLooper::Impl {
     // the guest path does from pollOnce. Returning 0 makes the real looper drop the fd.
     int dispatch_attached(Binding& binding, int fd, int events) {
         report_host_callbacks.fetch_add(1, std::memory_order_relaxed);
-        if (!binding.active.load(std::memory_order_relaxed) || binding.callback == 0) {
+        if (!binding.active.load(std::memory_order_acquire) || binding.callback == 0) {
             report_host_callbacks_line();
             return 0;
         }
@@ -362,9 +439,10 @@ struct HostLooper::Impl {
     }
 
     std::uint32_t prepare(GuestThread& thread, int options) {
+        const std::uint64_t thread_uid = thread.unique_id();
         {
             std::lock_guard<std::mutex> lock(mutex);
-            const auto existing = thread_loopers.find(&thread);
+            const auto existing = thread_loopers.find(thread_uid);
             if (existing != thread_loopers.end()) return existing->second;
         }
         if ((options & ~kAllowNonCallbacks) != 0) return 0;
@@ -374,22 +452,23 @@ struct HostLooper::Impl {
         std::uint64_t real = 0;
         if (backend != nullptr && is_borrower(thread)) real = backend->prepare(options);
 
-        int wake_fd = -1;
+        std::shared_ptr<OwnedFd> wake_fd;
         if (real == 0) {
-            wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-            if (wake_fd < 0) return 0;
+            const int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            if (fd < 0) return 0;
+            wake_fd = std::make_shared<OwnedFd>(fd);
         }
         std::lock_guard<std::mutex> lock(mutex);
         auto looper = std::make_unique<Looper>();
         looper->handle = next_handle;
         looper->options = options;
-        looper->wake_fd = wake_fd;
+        looper->wake_fd = std::move(wake_fd);
         looper->attached = real != 0;
         looper->real = real;
         looper->owner_tid = thread.tid;
         const std::uint32_t handle = looper->handle;
         next_handle += 4;
-        thread_loopers.emplace(&thread, handle);
+        thread_loopers.emplace(thread_uid, handle);
         loopers.emplace(handle, std::move(looper));
         report_loopers.fetch_add(1, std::memory_order_relaxed);
         report_loopers_line();
@@ -402,41 +481,103 @@ struct HostLooper::Impl {
 
     std::uint32_t for_thread(GuestThread& thread) {
         std::lock_guard<std::mutex> lock(mutex);
-        const auto it = thread_loopers.find(&thread);
+        const auto it = thread_loopers.find(thread.unique_id());
         return it == thread_loopers.end() ? 0 : it->second;
     }
 
     void acquire(std::uint32_t handle) {
-        std::uint64_t real = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            const auto it = loopers.find(handle);
-            if (it == loopers.end()) return;
-            if (it->second->references != std::numeric_limits<std::uint32_t>::max()) {
-                ++it->second->references;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = loopers.find(handle);
+        if (it == loopers.end()) return;
+        Looper& looper = *it->second;
+        if (looper.references != std::numeric_limits<std::uint32_t>::max()) {
+            ++looper.references;
+            if (looper.real != 0 && backend != nullptr) {
+                backend->acquire(looper.real);
+                ++looper.real_acquired_refs;
             }
-            real = it->second->real;
         }
-        if (real != 0) backend->acquire(real);
     }
 
     void release(std::uint32_t handle) {
-        std::uint64_t real = 0;
+        std::uint64_t release_real = 0;
+        ScopedRealRef remove_real_ref;
+        std::shared_ptr<OwnedFd> wake_fd_to_close;
+        std::vector<std::pair<std::uint64_t, int>> fds_to_remove;
         {
             std::lock_guard<std::mutex> lock(mutex);
             const auto it = loopers.find(handle);
             if (it == loopers.end()) return;
-            if (it->second->references <= 1) return;
-            --it->second->references;
-            real = it->second->real;
+            Looper& looper = *it->second;
+            const std::uint32_t min_refs = looper.owner_alive ? 1u : 0u;
+            if (looper.references <= min_refs) return;
+            --looper.references;
+            if (looper.real != 0 && looper.real_acquired_refs > 0) {
+                --looper.real_acquired_refs;
+                release_real = looper.real;
+            }
+            if (looper.references == 0) {
+                retire_all_locked(handle);
+                if (backend != nullptr && (looper.attached || looper.real_backed) && looper.real != 0 &&
+                    !looper.registrations.empty()) {
+                    if (release_real == 0) {
+                        remove_real_ref = ScopedRealRef(backend, looper.real);
+                    }
+                    for (const auto& [fd, registration] : looper.registrations) {
+                        (void)registration;
+                        fds_to_remove.emplace_back(looper.real, fd);
+                    }
+                }
+                wake_fd_to_close = std::move(looper.wake_fd);
+                loopers.erase(it);
+            }
         }
-        if (real != 0) backend->release(real);
+        for (const auto& [real, fd] : fds_to_remove) {
+            backend->remove_fd(real, fd);
+        }
+        wake_fd_to_close.reset();
+        if (release_real != 0 && backend != nullptr) backend->release(release_real);
+    }
+
+    void on_thread_exit(std::uint64_t thread_uid) {
+        ScopedRealRef remove_real_ref;
+        std::shared_ptr<OwnedFd> wake_fd_to_close;
+        std::vector<std::pair<std::uint64_t, int>> fds_to_remove;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto thread_it = thread_loopers.find(thread_uid);
+            if (thread_it == thread_loopers.end()) return;
+            const std::uint32_t handle = thread_it->second;
+            thread_loopers.erase(thread_it);
+            const auto looper_it = loopers.find(handle);
+            if (looper_it == loopers.end()) return;
+            Looper& looper = *looper_it->second;
+            looper.owner_alive = false;
+            if (looper.references > 0) --looper.references;
+            if (looper.references == 0) {
+                retire_all_locked(handle);
+                if (backend != nullptr && (looper.attached || looper.real_backed) && looper.real != 0 &&
+                    !looper.registrations.empty()) {
+                    remove_real_ref = ScopedRealRef(backend, looper.real);
+                    for (const auto& [fd, registration] : looper.registrations) {
+                        (void)registration;
+                        fds_to_remove.emplace_back(looper.real, fd);
+                    }
+                }
+                wake_fd_to_close = std::move(looper.wake_fd);
+                loopers.erase(looper_it);
+            }
+        }
+        for (const auto& [real, fd] : fds_to_remove) {
+            backend->remove_fd(real, fd);
+        }
+        wake_fd_to_close.reset();
     }
 
     int add_fd(std::uint32_t handle, int fd, int ident, int events,
                std::uint32_t callback, std::uint32_t data) {
-        int wake_fd = -1;
-        std::uint64_t real = 0;
+        std::shared_ptr<OwnedFd> wake_fd;
+        ScopedRealRef real_ref;
         bool is_real_backed = false;
         Binding* binding = nullptr;
         std::uint64_t serial = 0;
@@ -452,26 +593,38 @@ struct HostLooper::Impl {
                 (ident < 0 || (looper.options & kAllowNonCallbacks) == 0)) {
                 return -1;
             }
+            if (looper.attached && callback == 0) {
+                // Attached (host-owned) loopers never return pollOnce to the guest; reject
+                // non-callback registrations before modifying registrations[fd].
+                return -1;
+            }
             serial = next_serial++;
             looper.registrations[fd] = Registration{fd, ident, events, callback, data, serial};
             if (looper.attached || looper.real_backed) {
-                real = looper.real;
+                if (backend != nullptr && looper.real != 0) {
+                    real_ref = ScopedRealRef(backend, looper.real);
+                }
                 is_real_backed = looper.real_backed;
                 if (callback != 0) {
                     binding = bind_locked(handle, fd, callback, data, serial);
+                } else {
+                    // Replacing a callback registration with a non-callback one on a real-backed
+                    // looper must retire the old callback binding.
+                    retire_locked(handle, fd);
                 }
             } else {
                 wake_fd = looper.wake_fd;
             }
         }
-        if (real != 0) {
+        if (real_ref) {
             int added = -1;
             if (callback != 0) {
-                added = backend->add_fd(real, fd, ident, events, &Impl::attached_callback, binding);
+                added = backend->add_fd(real_ref.real, fd, ident, events, &Impl::attached_callback,
+                                        binding);
             } else if (is_real_backed) {
                 // Non-callback fd on a real-backed guest looper: register directly with ident & data
                 // so ALooper_pollOnce returns them instead of invoking a null guest callback.
-                added = backend->add_fd(real, fd, ident, events, nullptr,
+                added = backend->add_fd(real_ref.real, fd, ident, events, nullptr,
                                         reinterpret_cast<void*>(static_cast<std::uintptr_t>(data)));
             } else {
                 // Attached (host-owned) loopers never return pollOnce to the guest; reject
@@ -483,8 +636,8 @@ struct HostLooper::Impl {
                 drop_registration_locked(handle, fd, serial);
                 return -1;
             }
-        } else {
-            signal_eventfd(wake_fd);
+        } else if (wake_fd && wake_fd->fd >= 0) {
+            signal_eventfd(wake_fd->fd);
         }
         report_fds_added.fetch_add(1, std::memory_order_relaxed);
         report_fds_line();
@@ -523,7 +676,7 @@ struct HostLooper::Impl {
         std::vector<Registration> registrations;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            const auto thread_it = thread_loopers.find(&thread);
+            const auto thread_it = thread_loopers.find(thread.unique_id());
             const std::uint32_t own = thread_it != thread_loopers.end() ? thread_it->second : 0;
             // The guest may name a looper that belongs to another of its threads. Only that
             // thread can prepare a real looper for itself, so one it already has is usable and
@@ -557,39 +710,125 @@ struct HostLooper::Impl {
         }
         // Mark real_backed and snapshot registrations atomically under mutex so concurrent
         // add_fd/remove_fd calls route to the real looper and are never lost across promotion.
+        ScopedRealRef real_ref;
         registrations.clear();
         {
             std::lock_guard<std::mutex> lock(mutex);
             const auto looper_it = loopers.find(handle);
             if (looper_it == loopers.end()) return false;
             Looper& looper = *looper_it->second;
+            if (looper.attached || looper.real_backed) {
+                real_out = looper.real;
+                return real_out != 0;
+            }
             looper.real = real;
             looper.real_backed = true;
+            // Mirror any ALooper_acquire calls that occurred before promotion onto the real
+            // Android ALooper so future ALooper_release calls never underflow its refcount.
+            const std::uint32_t extra_refs = looper.references > 1 ? looper.references - 1 : 0;
+            for (std::uint32_t i = 0; i < extra_refs; ++i) {
+                backend->acquire(real);
+            }
+            looper.real_acquired_refs = extra_refs;
+            real_ref = ScopedRealRef(backend, real);
             for (const auto& [fd, registration] : looper.registrations) {
                 (void)fd;
                 registrations.push_back(registration);
             }
         }
-        for (const Registration& registration : registrations) {
-            if (registration.callback != 0) {
+        std::size_t moved = 0;
+        bool looper_gone = false;
+        for (const Registration& initial_registration : registrations) {
+            if (looper_gone) break;
+            Registration current = initial_registration;
+            bool retrying = false;
+            for (;;) {
                 Binding* binding = nullptr;
+                bool skip = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    binding = bind_locked(handle, registration.fd, registration.callback, registration.data,
-                                          registration.serial);
+                    const auto looper_it = loopers.find(handle);
+                    if (looper_it == loopers.end()) {
+                        looper_gone = true;
+                        break;
+                    }
+                    const auto reg_it = looper_it->second->registrations.find(current.fd);
+                    if (reg_it == looper_it->second->registrations.end() ||
+                        (!retrying && reg_it->second.serial != current.serial)) {
+                        skip = true;
+                        break;
+                    }
+                    current = reg_it->second;
+                    if (current.callback != 0) {
+                        binding = bind_locked(handle, current.fd, current.callback, current.data,
+                                              current.serial);
+                    } else {
+                        retire_locked(handle, current.fd);
+                    }
                 }
-                backend->add_fd(real, registration.fd, registration.ident, registration.events,
-                                &Impl::attached_callback, binding);
-            } else {
-                backend->add_fd(real, registration.fd, registration.ident, registration.events, nullptr,
-                                reinterpret_cast<void*>(static_cast<std::uintptr_t>(registration.data)));
+                if (skip) break;
+                int added = -1;
+                if (current.callback != 0) {
+                    added = backend->add_fd(real, current.fd, current.ident, current.events,
+                                            &Impl::attached_callback, binding);
+                } else {
+                    added = backend->add_fd(
+                        real, current.fd, current.ident, current.events, nullptr,
+                        reinterpret_cast<void*>(static_cast<std::uintptr_t>(current.data)));
+                }
+                bool rollback_remove = false;
+                bool retry = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    const auto looper_it = loopers.find(handle);
+                    if (looper_it == loopers.end()) {
+                        if (binding != nullptr) binding->active.store(false, std::memory_order_release);
+                        rollback_remove = (added == 1);
+                        looper_gone = true;
+                    } else {
+                        const auto reg_it = looper_it->second->registrations.find(current.fd);
+                        if (added != 1) {
+                            drop_registration_locked(handle, current.fd, current.serial);
+                        } else if (reg_it == looper_it->second->registrations.end()) {
+                            if (binding != nullptr) {
+                                binding->active.store(false, std::memory_order_release);
+                                const auto bind_it = bindings.find(std::make_pair(handle, current.fd));
+                                if (bind_it != bindings.end() && bind_it->second == binding) {
+                                    bindings.erase(bind_it);
+                                }
+                            }
+                            rollback_remove = true;
+                        } else if (reg_it->second.serial != current.serial) {
+                            // A newer registration arrived for this fd while backend->add_fd ran:
+                            // do not call remove_fd (which would wipe the newer registration);
+                            // deactivate our stale binding and re-apply the current registration.
+                            if (binding != nullptr) {
+                                binding->active.store(false, std::memory_order_release);
+                                const auto bind_it = bindings.find(std::make_pair(handle, current.fd));
+                                if (bind_it != bindings.end() && bind_it->second == binding) {
+                                    bindings.erase(bind_it);
+                                }
+                            }
+                            current = reg_it->second;
+                            retry = true;
+                        } else {
+                            ++moved;
+                        }
+                    }
+                }
+                if (rollback_remove) {
+                    backend->remove_fd(real, current.fd);
+                }
+                if (!retry) break;
+                retrying = true;
             }
         }
         real_out = real;
         // Anything already waiting in the old poll must come back and take the new path.
-        signal_eventfd(wake_fd_of(handle));
+        const std::shared_ptr<OwnedFd> wake_fd = wake_fd_of(handle);
+        if (wake_fd && wake_fd->fd >= 0) signal_eventfd(wake_fd->fd);
         log("guest looper 0x%08x now runs on a real Android looper (%zu registrations moved)", handle,
-            registrations.size());
+            moved);
         runtime_report().note_jni_detail("looper-real", "input queue attached", true);
         return true;
     }
@@ -600,15 +839,15 @@ struct HostLooper::Impl {
         return it != loopers.end() ? it->second->owner_tid : 0;
     }
 
-    int wake_fd_of(std::uint32_t handle) {
+    std::shared_ptr<OwnedFd> wake_fd_of(std::uint32_t handle) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = loopers.find(handle);
-        return it != loopers.end() ? it->second->wake_fd : -1;
+        return it != loopers.end() ? it->second->wake_fd : nullptr;
     }
 
     int remove_fd(std::uint32_t handle, int fd) {
-        int wake_fd = -1;
-        std::uint64_t real = 0;
+        std::shared_ptr<OwnedFd> wake_fd;
+        ScopedRealRef real_ref;
         {
             std::lock_guard<std::mutex> lock(mutex);
             const auto it = loopers.find(handle);
@@ -616,16 +855,18 @@ struct HostLooper::Impl {
             Looper& looper = *it->second;
             if (looper.registrations.erase(fd) == 0) return 0;
             if (looper.attached || looper.real_backed) {
-                real = looper.real;
+                if (backend != nullptr && looper.real != 0) {
+                    real_ref = ScopedRealRef(backend, looper.real);
+                }
                 retire_locked(handle, fd);
             } else {
                 wake_fd = looper.wake_fd;
             }
         }
-        if (real != 0) {
-            backend->remove_fd(real, fd);
-        } else {
-            signal_eventfd(wake_fd);
+        if (real_ref) {
+            backend->remove_fd(real_ref.real, fd);
+        } else if (wake_fd && wake_fd->fd >= 0) {
+            signal_eventfd(wake_fd->fd);
         }
         report_fds_removed.fetch_add(1, std::memory_order_relaxed);
         report_fds_line();
@@ -633,20 +874,23 @@ struct HostLooper::Impl {
     }
 
     void wake(std::uint32_t handle) {
-        int wake_fd = -1;
-        std::uint64_t real = 0;
+        std::shared_ptr<OwnedFd> wake_fd;
+        ScopedRealRef real_ref;
         {
             std::lock_guard<std::mutex> lock(mutex);
             const auto it = loopers.find(handle);
             if (it != loopers.end()) {
-                wake_fd = it->second->wake_fd;
-                real = it->second->real;
+                if (backend != nullptr && it->second->real != 0) {
+                    real_ref = ScopedRealRef(backend, it->second->real);
+                } else {
+                    wake_fd = it->second->wake_fd;
+                }
             }
         }
-        if (real != 0) {
-            backend->wake(real);
-        } else if (wake_fd >= 0) {
-            signal_eventfd(wake_fd);
+        if (real_ref) {
+            backend->wake(real_ref.real);
+        } else if (wake_fd && wake_fd->fd >= 0) {
+            signal_eventfd(wake_fd->fd);
         }
         report_wakes.fetch_add(1, std::memory_order_relaxed);
         report_wakes_line();
@@ -661,27 +905,11 @@ struct HostLooper::Impl {
 
     int poll_once(GuestThread& thread, int timeout, std::uint32_t out_fd,
                   std::uint32_t out_events, std::uint32_t out_data) {
-        std::uint32_t looper_handle = 0;
-        int wake_fd = -1;
-        bool attached = false;
-        bool real_backed = false;
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point deadline =
+            timeout > 0 ? Clock::now() + std::chrono::milliseconds(timeout) : Clock::time_point{};
+        int remaining = timeout;
         std::vector<Registration> registrations;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            const auto thread_it = thread_loopers.find(&thread);
-            if (thread_it == thread_loopers.end()) return kPollError;
-            const auto looper_it = loopers.find(thread_it->second);
-            if (looper_it == loopers.end()) return kPollError;
-            looper_handle = thread_it->second;
-            wake_fd = looper_it->second->wake_fd;
-            attached = looper_it->second->attached;
-            real_backed = looper_it->second->real_backed;
-            registrations.reserve(looper_it->second->registrations.size());
-            for (const auto& [fd, registration] : looper_it->second->registrations) {
-                (void)fd;
-                registrations.push_back(registration);
-            }
-        }
 
         // Diagnostics only: every exit path below runs through `finish`, which counts the
         // poll and records this thread's "last" state in the runtime report.
@@ -705,157 +933,203 @@ struct HostLooper::Impl {
             return result;
         };
 
-        if (real_backed) {
-            // This thread owns a real Android looper, and every registration was handed to it, so
-            // the real pollOnce is the poll: it blocks and dispatches, ours included.
-            //
-            // Its out parameters have to reach the guest. An input queue attaches by ident with
-            // no callback (the NDK's own glue does it that way, and so does Unity), and a guest
-            // that polls learns which source is ready only from them: the ident comes back as the
-            // result, its own data word through out_data. Dropping them left the guest polling
-            // forever while the framework waited five seconds for the touch it had delivered.
-            int ready_fd = -1;
-            int ready_events = 0;
-            void* ready_data = nullptr;
-            int result = backend->poll_once(timeout, &ready_fd, &ready_events, &ready_data);
-            if (result >= 0 && platform_input_filter &&
-                !platform_input_filter(backend->for_thread(), result,
-                                       static_cast<std::uint32_t>(
-                                           reinterpret_cast<std::uintptr_t>(ready_data)))) {
-                // The queue's descriptor stays readable until an event is taken. Return to the
-                // guest loop instead of presenting the same input readiness indefinitely.
-                return finish(kPollWake);
-            }
-            if (result < 0 && input_probe) {
-                // A wake-up with an input queue holding events is that queue reporting itself.
-                std::uint64_t real = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    const auto looper_it = loopers.find(looper_handle);
-                    if (looper_it != loopers.end()) real = looper_it->second->real;
-                }
-                if (const std::optional<InputReady> ready = input_probe(real)) {
-                    result = ready->ident;
-                    ready_fd = -1;
-                    ready_events = kEventInput;
-                    ready_data = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ready->data));
-                }
-            }
-            if (result >= 0) {
-                if (out_fd != 0) write_guest_word(out_fd, static_cast<std::uint32_t>(ready_fd));
-                if (out_events != 0) write_guest_word(out_events, static_cast<std::uint32_t>(ready_events));
-                if (out_data != 0) {
-                    write_guest_word(out_data,
-                                     static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(ready_data)));
-                }
-            }
-            return finish(result);
-        }
-
-        if (attached) {
-            // A guest running on a borrowed carrier is running on a Java thread, and the real
-            // looper of that thread is the application's own: an input queue attached to it is
-            // polled by Java's message loop, which knows nothing of the ident the guest waits
-            // for. Asking the queues directly is what turns that into the answer the guest
-            // expects. Unity's NativeActivity path lives entirely on this thread, so without it
-            // the touch sat in the queue until the framework gave up on the whole app.
-            if (input_probe) {
-                std::uint64_t real_handle = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    const auto looper_it = loopers.find(looper_handle);
-                    if (looper_it != loopers.end()) real_handle = looper_it->second->real;
-                }
-                if (const std::optional<InputReady> ready = input_probe(real_handle)) {
-                    if (out_fd != 0) write_guest_word(out_fd, static_cast<std::uint32_t>(-1));
-                    if (out_events != 0) write_guest_word(out_events, static_cast<std::uint32_t>(kEventInput));
-                    if (out_data != 0) write_guest_word(out_data, ready->data);
-                    return finish(ready->ident);
-                }
-            }
-            // Otherwise the guest is asking to run a loop the host thread's Java Looper.loop()
-            // already runs. Blocking here would stall that loop, so report a wake and let the
-            // guest return; its callbacks arrive through attached_callback instead.
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true)) {
-                log("ALooper_pollOnce on a looper owned by the host thread's Android looper: "
-                    "returning WAKE without polling");
-            }
-            return finish(kPollWake);
-        }
-
-        std::vector<pollfd> poll_fds;
-        poll_fds.reserve(registrations.size() + 1);
-        poll_fds.push_back(pollfd{wake_fd, POLLIN, 0});
-        for (const Registration& registration : registrations) {
-            poll_fds.push_back(pollfd{registration.fd, poll_events(registration.events), 0});
-        }
-
-        int ready;
-        do {
-            ready = poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), timeout);
-        } while (ready < 0 && errno == EINTR);
-        if (ready < 0) return finish(kPollError);
-        if (ready == 0) return finish(kPollTimeout);
-
-        const bool woke = poll_fds[0].revents != 0;
-        if (woke) drain_eventfd(wake_fd);
-        bool callback_invoked = false;
-        const Registration* non_callback = nullptr;
-        int non_callback_events = 0;
-        for (std::size_t i = 0; i < registrations.size(); ++i) {
-            const int events = looper_events(poll_fds[i + 1].revents);
-            if (events == 0) continue;
-            const Registration& registration = registrations[i];
+        for (;;) {
+            std::uint32_t looper_handle = 0;
+            std::shared_ptr<OwnedFd> wake_fd;
+            bool attached = false;
+            bool real_backed = false;
+            registrations.clear();
             {
-                // Verify the registration was not removed by an earlier callback in this poll.
                 std::lock_guard<std::mutex> lock(mutex);
-                const auto looper_it = loopers.find(looper_handle);
-                if (looper_it == loopers.end()) continue;
-                const auto current = looper_it->second->registrations.find(registration.fd);
-                if (current == looper_it->second->registrations.end() ||
-                    current->second.serial != registration.serial) {
-                    continue;
+                const auto thread_it = thread_loopers.find(thread.unique_id());
+                if (thread_it == thread_loopers.end()) return kPollError;
+                const auto looper_it = loopers.find(thread_it->second);
+                if (looper_it == loopers.end()) return kPollError;
+                looper_handle = thread_it->second;
+                wake_fd = looper_it->second->wake_fd;
+                attached = looper_it->second->attached;
+                real_backed = looper_it->second->real_backed;
+                registrations.reserve(looper_it->second->registrations.size());
+                for (const auto& [fd, registration] : looper_it->second->registrations) {
+                    (void)fd;
+                    registrations.push_back(registration);
                 }
             }
-            if (registration.callback != 0) {
-                GuestCall call;
-                call.regs = {static_cast<std::uint32_t>(registration.fd),
-                             static_cast<std::uint32_t>(events), registration.data, 0};
-                const auto result = runtime.call_on_current(registration.callback, call);
-                if (!result) return finish(kPollError);
-                callback_invoked = true;
-                report_callbacks.fetch_add(1, std::memory_order_relaxed);
-                if (result->r0 == 0) {
-                    report_callbacks_unregistered.fetch_add(1, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(mutex);
-                    const auto looper_it = loopers.find(looper_handle);
-                    if (looper_it != loopers.end()) {
-                        auto current = looper_it->second->registrations.find(registration.fd);
-                        if (current != looper_it->second->registrations.end() &&
-                            current->second.serial == registration.serial) {
-                            looper_it->second->registrations.erase(current);
-                        }
+
+            if (real_backed) {
+                // This thread owns a real Android looper, and every registration was handed to it, so
+                // the real pollOnce is the poll: it blocks and dispatches, ours included.
+                //
+                // Its out parameters have to reach the guest. An input queue attaches by ident with
+                // no callback (the NDK's own glue does it that way, and so does Unity), and a guest
+                // that polls learns which source is ready only from them: the ident comes back as the
+                // result, its own data word through out_data. Dropping them left the guest polling
+                // forever while the framework waited five seconds for the touch it had delivered.
+                int ready_fd = -1;
+                int ready_events = 0;
+                void* ready_data = nullptr;
+                int result = backend->poll_once(remaining, &ready_fd, &ready_events, &ready_data);
+                if (result >= 0 && platform_input_filter &&
+                    !platform_input_filter(backend->for_thread(), result,
+                                           static_cast<std::uint32_t>(
+                                               reinterpret_cast<std::uintptr_t>(ready_data)))) {
+                    // The queue's descriptor stays readable until an event is taken. Return to the
+                    // guest loop instead of presenting the same input readiness indefinitely.
+                    return finish(kPollWake);
+                }
+                if (result < 0 && input_probe) {
+                    // A wake-up with an input queue holding events is that queue reporting itself.
+                    std::uint64_t real = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        const auto looper_it = loopers.find(looper_handle);
+                        if (looper_it != loopers.end()) real = looper_it->second->real;
+                    }
+                    if (const std::optional<InputReady> ready = input_probe(real)) {
+                        result = ready->ident;
+                        ready_fd = -1;
+                        ready_events = kEventInput;
+                        ready_data = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ready->data));
                     }
                 }
-                report_callbacks_line();
-                continue;
+                if (result >= 0) {
+                    if (out_fd != 0) write_guest_word(out_fd, static_cast<std::uint32_t>(ready_fd));
+                    if (out_events != 0) write_guest_word(out_events, static_cast<std::uint32_t>(ready_events));
+                    if (out_data != 0) {
+                        write_guest_word(out_data,
+                                         static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(ready_data)));
+                    }
+                }
+                return finish(result);
             }
-            if (non_callback == nullptr) {
-                non_callback = &registration;
-                non_callback_events = events;
+
+            if (attached) {
+                // A guest running on a borrowed carrier is running on a Java thread, and the real
+                // looper of that thread is the application's own: an input queue attached to it is
+                // polled by Java's message loop, which knows nothing of the ident the guest waits
+                // for. Asking the queues directly is what turns that into the answer the guest
+                // expects. Unity's NativeActivity path lives entirely on this thread, so without it
+                // the touch sat in the queue until the framework gave up on the whole app.
+                if (input_probe) {
+                    std::uint64_t real_handle = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        const auto looper_it = loopers.find(looper_handle);
+                        if (looper_it != loopers.end()) real_handle = looper_it->second->real;
+                    }
+                    if (const std::optional<InputReady> ready = input_probe(real_handle)) {
+                        if (out_fd != 0) write_guest_word(out_fd, static_cast<std::uint32_t>(-1));
+                        if (out_events != 0) write_guest_word(out_events, static_cast<std::uint32_t>(kEventInput));
+                        if (out_data != 0) write_guest_word(out_data, ready->data);
+                        return finish(ready->ident);
+                    }
+                }
+                // Otherwise the guest is asking to run a loop the host thread's Java Looper.loop()
+                // already runs. Blocking here would stall that loop, so report a wake and let the
+                // guest return; its callbacks arrive through attached_callback instead.
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    log("ALooper_pollOnce on a looper owned by the host thread's Android looper: "
+                        "returning WAKE without polling");
+                }
+                return finish(kPollWake);
+            }
+
+            if (!wake_fd || wake_fd->fd < 0) return finish(kPollError);
+
+            std::vector<pollfd> poll_fds;
+            poll_fds.reserve(registrations.size() + 1);
+            poll_fds.push_back(pollfd{wake_fd->fd, POLLIN, 0});
+            for (const Registration& registration : registrations) {
+                poll_fds.push_back(pollfd{registration.fd, poll_events(registration.events), 0});
+            }
+
+            int ready;
+            for (;;) {
+                ready = poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), remaining);
+                if (ready < 0 && errno == EINTR) {
+                    if (timeout > 0) {
+                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - Clock::now());
+                        if (left.count() <= 0) return finish(kPollTimeout);
+                        remaining = static_cast<int>(left.count());
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (ready < 0) return finish(kPollError);
+            if (ready == 0) return finish(kPollTimeout);
+
+            const bool woke = poll_fds[0].revents != 0;
+            if (woke) drain_eventfd(wake_fd->fd);
+            bool callback_invoked = false;
+            const Registration* non_callback = nullptr;
+            int non_callback_events = 0;
+            for (std::size_t i = 0; i < registrations.size(); ++i) {
+                const int events = looper_events(poll_fds[i + 1].revents);
+                if (events == 0) continue;
+                const Registration& registration = registrations[i];
+                {
+                    // Verify the registration was not removed by an earlier callback in this poll
+                    // or concurrently via removeFd.
+                    std::lock_guard<std::mutex> lock(mutex);
+                    const auto looper_it = loopers.find(looper_handle);
+                    if (looper_it == loopers.end()) continue;
+                    const auto current = looper_it->second->registrations.find(registration.fd);
+                    if (current == looper_it->second->registrations.end() ||
+                        current->second.serial != registration.serial) {
+                        continue;
+                    }
+                }
+                if (registration.callback != 0) {
+                    GuestCall call;
+                    call.regs = {static_cast<std::uint32_t>(registration.fd),
+                                 static_cast<std::uint32_t>(events), registration.data, 0};
+                    const auto result = runtime.call_on_current(registration.callback, call);
+                    if (!result) return finish(kPollError);
+                    callback_invoked = true;
+                    report_callbacks.fetch_add(1, std::memory_order_relaxed);
+                    if (result->r0 == 0) {
+                        report_callbacks_unregistered.fetch_add(1, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lock(mutex);
+                        const auto looper_it = loopers.find(looper_handle);
+                        if (looper_it != loopers.end()) {
+                            auto current = looper_it->second->registrations.find(registration.fd);
+                            if (current != looper_it->second->registrations.end() &&
+                                current->second.serial == registration.serial) {
+                                looper_it->second->registrations.erase(current);
+                            }
+                        }
+                    }
+                    report_callbacks_line();
+                    continue;
+                }
+                if (non_callback == nullptr) {
+                    non_callback = &registration;
+                    non_callback_events = events;
+                }
+            }
+            if (callback_invoked) return finish(kPollCallback);
+            if (non_callback != nullptr) {
+                if (!write_guest(out_fd, static_cast<std::uint32_t>(non_callback->fd)) ||
+                    !write_guest(out_events, static_cast<std::uint32_t>(non_callback_events)) ||
+                    !write_guest(out_data, non_callback->data)) {
+                    return finish(kPollError);
+                }
+                return finish(non_callback->ident);
+            }
+            if (woke) return finish(kPollWake);
+            // Every ready fd was concurrently removed before dispatch; retry with remaining timeout
+            // instead of returning a spurious ALOOPER_POLL_ERROR.
+            if (timeout == 0) return finish(kPollTimeout);
+            if (timeout > 0) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - Clock::now());
+                if (left.count() <= 0) return finish(kPollTimeout);
+                remaining = static_cast<int>(left.count());
             }
         }
-        if (callback_invoked) return finish(kPollCallback);
-        if (non_callback != nullptr) {
-            if (!write_guest(out_fd, static_cast<std::uint32_t>(non_callback->fd)) ||
-                !write_guest(out_events, static_cast<std::uint32_t>(non_callback_events)) ||
-                !write_guest(out_data, non_callback->data)) {
-                return finish(kPollError);
-            }
-            return finish(non_callback->ident);
-        }
-        return finish(woke ? kPollWake : kPollError);
     }
 
     LibraryRuntime& runtime;
@@ -863,7 +1137,7 @@ struct HostLooper::Impl {
     GuestInvoker invoker;
     BorrowerProbe borrower_probe;
     std::mutex mutex;
-    std::unordered_map<const GuestThread*, std::uint32_t> thread_loopers;
+    std::unordered_map<std::uint64_t, std::uint32_t> thread_loopers;
     std::unordered_map<std::uint32_t, std::unique_ptr<Looper>> loopers;
     std::map<std::pair<std::uint32_t, int>, Binding*> bindings;
     std::vector<std::unique_ptr<Binding>> binding_storage;  // never shrinks; see Binding
@@ -873,7 +1147,14 @@ struct HostLooper::Impl {
 
 HostLooper::HostLooper(LibraryRuntime& runtime, AndroidLooperBackend* backend, GuestInvoker invoker,
                        BorrowerProbe borrower_probe)
-    : impl_(std::make_unique<Impl>(runtime, backend, std::move(invoker), std::move(borrower_probe))) {}
+    : impl_(std::make_shared<Impl>(runtime, backend, std::move(invoker), std::move(borrower_probe))) {
+    std::weak_ptr<Impl> weak_impl = impl_;
+    runtime.add_thread_exit_hook([weak_impl](std::uint64_t thread_uid) {
+        if (auto impl = weak_impl.lock()) {
+            impl->on_thread_exit(thread_uid);
+        }
+    });
+}
 HostLooper::~HostLooper() = default;
 
 std::int32_t HostLooper::owner_of(std::uint32_t looper_handle) {

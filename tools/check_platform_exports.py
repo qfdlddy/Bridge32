@@ -71,10 +71,14 @@ def read_names(path):
 
 
 def exported_names(nm, path):
-    out = subprocess.run([nm, "-D", "--defined-only", "--format=posix", path],
-                         capture_output=True, text=True).stdout
+    proc = subprocess.run([nm, "-D", "--defined-only", "--format=posix", path],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        sys.exit("check_platform_exports: %s failed on %s (exit %d)%s" % (
+            nm, path, proc.returncode, (": " + detail) if detail else ""))
     names = set()
-    for line in out.splitlines():
+    for line in proc.stdout.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
@@ -86,8 +90,21 @@ def exported_names(nm, path):
 
 def main(argv):
     libs_dir = os.path.join(ROOT, "build", "guest", "lib")
-    if "--libs" in argv:
-        libs_dir = argv[argv.index("--libs") + 1]
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--libs":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                sys.exit("usage: check_platform_exports.py [--libs <dir>]")
+            libs_dir = argv[i + 1]
+            i += 2
+        elif arg.startswith("--libs="):
+            libs_dir = arg.split("=", 1)[1]
+            if not libs_dir:
+                sys.exit("usage: check_platform_exports.py [--libs <dir>]")
+            i += 1
+        else:
+            sys.exit("usage: check_platform_exports.py [--libs <dir>]")
 
     present = [lib for lib in LIBS if os.path.isfile(os.path.join(libs_dir, lib + ".so"))]
     if not present:

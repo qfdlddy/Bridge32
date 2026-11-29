@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "zb/guest_thread.h"
+#include "zb/jni_backend.h"
 #include "zb/jni_handles.h"
 #include "zb/library_runtime.h"
 #include "zb/native_window_backend.h"
@@ -42,6 +44,7 @@ public:
 
 private:
     const void* require_window(std::uint32_t handle) const;
+    void drain_pending_global_releases(JniBackend::Env env);
 
     LibraryRuntime& runtime_;
     NativeWindowBackend& backend_;
@@ -52,6 +55,9 @@ private:
     // backend call. Keyed by window handle.
     mutable std::mutex surfaces_mutex_;
     std::unordered_map<std::uint32_t, std::uint64_t> surfaces_;
+    // Global Surface refs whose window handle was released on a pure native thread with no
+    // active JNIEnv; drained on the next call that runs with a valid host JNIEnv.
+    std::vector<std::uint64_t> pending_global_releases_;
     // How many references the guest holds on each window handle: one from fromSurface, one more
     // per acquire. The handle dies with the last release, not the first: a guest that acquires a
     // window and releases one of its references still owns it, and EGL must keep accepting it.

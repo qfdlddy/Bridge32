@@ -1,0 +1,158 @@
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index cd0535d..7fbf59e 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -197,7 +197,6 @@ struct Jit::Impl final {
+         if (shared_cache) {
+             shared_cache->impl->ClearCacheIfRequested();
+         }
+-        address_space->SyncFastDispatchTable(current_state);
+ 
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
+@@ -214,6 +213,7 @@ struct Jit::Impl final {
+                     shared_cache->impl->LeaveExecution();
+                 }
+             };
++            address_space->SyncFastDispatchTable(current_state);
+             hr = core.Run(*address_space, current_state, &halt_reason);
+         }
+ 
+@@ -231,7 +231,6 @@ struct Jit::Impl final {
+         if (shared_cache) {
+             shared_cache->impl->ClearCacheIfRequested();
+         }
+-        address_space->SyncFastDispatchTable(current_state);
+ 
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
+@@ -248,6 +247,7 @@ struct Jit::Impl final {
+                     shared_cache->impl->LeaveExecution();
+                 }
+             };
++            address_space->SyncFastDispatchTable(current_state);
+             hr = core.Step(*address_space, current_state, &halt_reason);
+         }
+ 
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index c9e29e7..de26f8e 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -668,28 +668,38 @@ void A32AddressSpace::EmitPrelude() {
+         code.BR(Xscratch2);
+ 
+         code.l(l_miss);
+-        code.SUB(SP, SP, 32);
+-        code.STP(X0, Xscratch1, SP, 0);
+-        code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
+-        code.STR(Xscratch1, SP, 16);
++        code.SUB(SP, SP, 16);
++        code.MRS(Xscratch0, oaknut::SystemReg::FPSR);
++        code.STR(Xscratch0, SP, 0);
++        code.MOV(X2, Xscratch1);
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
+         code.LDR(Xscratch0, l_addr);
+         code.BLR(Xscratch0);
+-        code.LDR(Xscratch1, SP, 16);
++        code.LDR(Xscratch1, SP, 0);
+         code.MSR(oaknut::SystemReg::FPSR, Xscratch1);
+-        code.LDP(X1, Xscratch1, SP, 0);
+-        code.ADD(SP, SP, 32);
++        code.ADD(SP, SP, 16);
+         code.CBZ(X0, return_from_run_code);
+-        code.STP(X1, X0, Xscratch1);
+         code.BR(X0);
+ 
+-        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+-            const CodePtr ptr = self.GetOrEmit(context.GetLocationDescriptor());
++        const auto fn = [](A32AddressSpace& self, A32JitState& context, FastDispatchEntry* slot) -> CodePtr {
++            self.SyncFastDispatchTable(context);
++            const u64 pre_epoch = self.CacheEpoch();
++            const IR::LocationDescriptor loc = context.GetLocationDescriptor();
++            const CodePtr ptr = self.GetOrEmit(loc);
+             if (!ptr) {
+                 return nullptr;
+             }
+-            self.SyncFastDispatchTable(context);
++            // Only populate the fast_dispatch_table slot if no cache invalidation occurred
++            // while resolving/emitting `ptr`; otherwise re-sync without caching a stale entry.
++            if (self.CacheEpoch() == pre_epoch) {
++                if (slot != nullptr) {
++                    slot->location_descriptor = loc.Value();
++                    slot->code_ptr = ptr;
++                }
++            } else {
++                self.SyncFastDispatchTable(context);
++            }
+             return ptr;
+         };
+ 
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 1140365..b326f70 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -219,7 +219,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+         const size_t limit = sig_handler->slot_high_water.load(std::memory_order_acquire);
+         for (size_t i = 0; i < limit; ++i) {
+             auto& slot = sig_handler->slots[i];
+-            if (slot.state.load(std::memory_order_acquire) == 2 &&
++            if (slot.state.load(std::memory_order_seq_cst) == 2 &&
+                 slot.info.code_begin <= CTX_RIP && slot.info.code_end > CTX_RIP) {
+                 FakeCall fc = slot.info.cb(CTX_RIP);
+                 sig_handler->active_sig_readers.fetch_sub(1, std::memory_order_seq_cst);
+@@ -286,7 +286,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+         const size_t limit = sig_handler->slot_high_water.load(std::memory_order_acquire);
+         for (size_t i = 0; i < limit; ++i) {
+             auto& slot = sig_handler->slots[i];
+-            if (slot.state.load(std::memory_order_acquire) == 2 &&
++            if (slot.state.load(std::memory_order_seq_cst) == 2 &&
+                 slot.info.code_begin <= CTX_PC && slot.info.code_end > CTX_PC) {
+                 FakeCall fc = slot.info.cb(CTX_PC);
+                 sig_handler->active_sig_readers.fetch_sub(1, std::memory_order_seq_cst);
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index f6c78bc..373b61d 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -153,7 +153,7 @@ protected:
+     std::array<PendingFastmemRecompile, kMaxPendingFastmemRecompiles> pending_fastmem_recompiles{};
+     std::atomic<bool> has_pending_fastmem_recompiles{false};
+ 
+-    ExceptionHandler exception_handler;
++    std::optional<ExceptionHandler> exception_handler;
+     FastmemManager fastmem_manager;
+ 
+     struct PreludeInfo {
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index cc1566d..ecd001b 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -33,7 +33,8 @@ AddressSpace::AddressSpace(size_t code_cache_size, bool shared_mode)
+         , shared_mode(shared_mode)
+         , mem(code_cache_size)
+         , code(mem.ptr(), mem.ptr())
+-        , fastmem_manager(exception_handler) {
++        , exception_handler(std::in_place)
++        , fastmem_manager(*exception_handler) {
+     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
+ 
+     const size_t table_bytes = kMaxFastmemEntries * sizeof(FastmemTableEntry);
+@@ -45,13 +46,16 @@ AddressSpace::AddressSpace(size_t code_cache_size, bool shared_mode)
+     fastmem_table = static_cast<FastmemTableEntry*>(mapped);
+ #endif
+ 
+-    exception_handler.Register(mem, code_cache_size);
+-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
++    exception_handler->Register(mem, code_cache_size);
++    exception_handler->SetFastmemCallback([this](u64 host_pc) {
+         return FastmemCallback(host_pc);
+     });
+ }
+ 
+ AddressSpace::~AddressSpace() {
++    // Unregister the SIGSEGV handler before unmapping fastmem_table so no concurrent signal
++    // can invoke FastmemCallback on freed table memory.
++    exception_handler.reset();
+     if (fastmem_table != nullptr) {
+ #if defined(_WIN32)
+         std::free(fastmem_table);

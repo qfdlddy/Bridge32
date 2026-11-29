@@ -11,7 +11,11 @@ run_case() {
     name=$1
     expected_exit=$2
     shift 2
-    "$HERE/zbrun" --sysroot "$HERE/sysroot" $ZB_EXTRA "$HERE/guest/$name" "$@" >"out/$name.stdout" 2>"out/$name.stderr"
+    if [ -n "${ZB_ENV:-}" ]; then
+        "$HERE/zbrun" --sysroot "$HERE/sysroot" --env "$ZB_ENV" "$HERE/guest/$name" "$@" >"out/$name.stdout" 2>"out/$name.stderr"
+    else
+        "$HERE/zbrun" --sysroot "$HERE/sysroot" "$HERE/guest/$name" "$@" >"out/$name.stdout" 2>"out/$name.stderr"
+    fi
     code=$?
     if [ "$code" != "$expected_exit" ]; then
         echo "FAIL $name: exit $code, expected $expected_exit (see out/$name.stderr)"
@@ -26,7 +30,7 @@ run_case() {
     echo "PASS $name"
 }
 
-ZB_EXTRA=""
+ZB_ENV=""
 run_case hello_static 7 world
 run_case hello_dynamic 3 "$HERE/out/io.tmp"
 run_case threads_dynamic 0
@@ -34,7 +38,7 @@ run_case kuser_dynamic 0
 run_case signals_dynamic 134
 run_case syscalls_dynamic 0 "$HERE/out/syscalls_tmp"
 run_case log_dynamic 0
-ZB_EXTRA="--env LD_LIBRARY_PATH=$HERE/guest/lib"
+ZB_ENV="LD_LIBRARY_PATH=$HERE/guest/lib"
 run_case cxx_dynamic 0
 run_case or_dlopen_dynamic 0 "$HERE/or"
 

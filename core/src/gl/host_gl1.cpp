@@ -24,55 +24,42 @@ namespace {
 
 constexpr GLenum kGlInvalidEnum = 0x0500;
 
-// Client-array state. The guest addresses are remembered only so glGetPointerv can return
-// what the guest passed: the driver holds the translated host pointer itself.
-enum class ClientArray : unsigned {
-    Vertex = 0,
-    Normal,
-    Color,
-    TexCoord,
-    PointSize,
-    Count,
-};
-
-constexpr unsigned kClientArrayCount = static_cast<unsigned>(ClientArray::Count);
-
-bool pointer_pname_of(GLenum pname, ClientArray& out) {
+bool pointer_pname_of(GLenum pname, Gl1ClientArrayKind& out) {
     switch (pname) {
     case 0x808E:  // GL_VERTEX_ARRAY_POINTER
-        out = ClientArray::Vertex;
+        out = Gl1ClientArrayKind::Vertex;
         return true;
     case 0x808F:  // GL_NORMAL_ARRAY_POINTER
-        out = ClientArray::Normal;
+        out = Gl1ClientArrayKind::Normal;
         return true;
     case 0x8090:  // GL_COLOR_ARRAY_POINTER
-        out = ClientArray::Color;
+        out = Gl1ClientArrayKind::Color;
         return true;
     case 0x8092:  // GL_TEXTURE_COORD_ARRAY_POINTER
-        out = ClientArray::TexCoord;
+        out = Gl1ClientArrayKind::TexCoord;
         return true;
     case 0x898C:  // GL_POINT_SIZE_ARRAY_POINTER_OES
-        out = ClientArray::PointSize;
+        out = Gl1ClientArrayKind::PointSize;
         return true;
     default:
         return false;
     }
 }
 
-struct ArrayShadow {
-    std::uint64_t generation = ~std::uint64_t{0};
-    std::uint32_t addresses[kClientArrayCount] = {};
-};
-
-// Array state is context state, so it follows the EGL generation the report already tracks.
-ArrayShadow& array_shadow() {
-    thread_local ArrayShadow shadow;
-    const std::uint64_t generation = runtime_report().egl_current_generation();
-    if (shadow.generation != generation) {
-        shadow.generation = generation;
-        for (std::uint32_t& address : shadow.addresses) address = 0;
+bool resolve_gl1_array_pointer(HostGl& host, HostGl::Call& call, unsigned pos,
+                               std::uint32_t& address_out, GLuint& vbo_out,
+                               const void*& pointer_out) {
+    address_out = call.arg(pos);
+    vbo_out = host.bound_array_buffer();
+    if (!call.valid()) return false;
+    if (vbo_out != 0) {
+        pointer_out = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address_out));
+        return true;
     }
-    return shadow;
+    pointer_out = call.pointer<const void>(pos, 1, kPageRead);
+    if (!call.valid()) return false;
+    if (pointer_out == nullptr && address_out != 0) return false;
+    return true;
 }
 
 // Result sizes for the pname-sized getters. A value the table does not name is a single element
@@ -82,8 +69,12 @@ std::uint64_t gl1_pname_count(HostGl& host, GLenum pname) {
     case 0x0BA6:  // GL_MODELVIEW_MATRIX
     case 0x0BA7:  // GL_PROJECTION_MATRIX
     case 0x0BA8:  // GL_TEXTURE_MATRIX
+    case 0x898D:  // GL_MODELVIEW_MATRIX_FLOAT_AS_INT_BITS_OES
+    case 0x898E:  // GL_PROJECTION_MATRIX_FLOAT_AS_INT_BITS_OES
+    case 0x898F:  // GL_TEXTURE_MATRIX_FLOAT_AS_INT_BITS_OES
         return 16;
     case 0x0B02:  // GL_CURRENT_NORMAL
+    case 0x8129:  // GL_POINT_DISTANCE_ATTENUATION
         return 3;
     case 0x0B00:  // GL_CURRENT_COLOR
     case 0x0B03:  // GL_CURRENT_TEXTURE_COORDS
@@ -144,7 +135,7 @@ std::uint64_t gl1_texenv_count(GLenum pname) {
 }
 
 std::uint64_t gl1_texparameter_count(GLenum pname) {
-    return pname == 0x1004 ? 4 : 1;  // GL_TEXTURE_BORDER_COLOR
+    return (pname == 0x1004 || pname == 0x8B9D) ? 4 : 1;  // GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_CROP_RECT_OES
 }
 
 std::uint64_t gl1_fog_count(GLenum pname) {
@@ -221,6 +212,7 @@ bool HostGl::dispatch_gl1(Call& call) {
     case ZB_GL1_HC_glClientActiveTexture: {
         const GLenum texture = call.scalar<GLenum>(0);
         if (!call.valid()) return true;
+        note_gl1_client_active_texture(texture);
         gl1_backend_->glClientActiveTexture(texture);
         return true;
     }
@@ -277,11 +269,11 @@ bool HostGl::dispatch_gl1(Call& call) {
         const GLint size = call.scalar<GLint>(0);
         const GLenum type = call.scalar<GLenum>(1);
         const GLsizei stride = call.scalar<GLsizei>(2);
-        const std::uint32_t address = call.arg(3);
-        const void* pointer = call.pointer<const void>(3, 1, kPageRead);
-        if (!call.valid()) return true;
-        if (pointer == nullptr && address != 0) return true;
-        array_shadow().addresses[static_cast<unsigned>(ClientArray::Color)] = address;
+        std::uint32_t address = 0;
+        GLuint vbo = 0;
+        const void* pointer = nullptr;
+        if (!resolve_gl1_array_pointer(*this, call, 3, address, vbo, pointer)) return true;
+        note_gl1_array_pointer(Gl1ClientArrayKind::Color, size, type, stride, address, vbo);
         gl1_backend_->glColorPointer(size, type, stride, pointer);
         return true;
     }
@@ -295,12 +287,14 @@ bool HostGl::dispatch_gl1(Call& call) {
     case ZB_GL1_HC_glDisableClientState: {
         const GLenum array = call.scalar<GLenum>(0);
         if (!call.valid()) return true;
+        note_gl1_client_state(array, false);
         gl1_backend_->glDisableClientState(array);
         return true;
     }
     case ZB_GL1_HC_glEnableClientState: {
         const GLenum array = call.scalar<GLenum>(0);
         if (!call.valid()) return true;
+        note_gl1_client_state(array, true);
         gl1_backend_->glEnableClientState(array);
         return true;
     }
@@ -451,7 +445,7 @@ bool HostGl::dispatch_gl1(Call& call) {
     }
     case ZB_GL1_HC_glGetPointerv: {
         const GLenum pname = call.scalar<GLenum>(0);
-        ClientArray which;
+        Gl1ClientArrayKind which;
         if (!pointer_pname_of(pname, which)) {
             call.fail(kGlInvalidEnum, "glGetPointerv pname is not a client-array pointer");
             return true;
@@ -463,7 +457,7 @@ bool HostGl::dispatch_gl1(Call& call) {
             return true;
         }
         // Answered here, never by the driver: the driver would store a 64-bit host pointer.
-        *output = array_shadow().addresses[static_cast<unsigned>(which)];
+        *output = gl1_array_pointer(which);
         return true;
     }
     case ZB_GL1_HC_glGetTexEnvfv:
@@ -736,11 +730,11 @@ bool HostGl::dispatch_gl1(Call& call) {
     case ZB_GL1_HC_glNormalPointer: {
         const GLenum type = call.scalar<GLenum>(0);
         const GLsizei stride = call.scalar<GLsizei>(1);
-        const std::uint32_t address = call.arg(2);
-        const void* pointer = call.pointer<const void>(2, 1, kPageRead);
-        if (!call.valid()) return true;
-        if (pointer == nullptr && address != 0) return true;
-        array_shadow().addresses[static_cast<unsigned>(ClientArray::Normal)] = address;
+        std::uint32_t address = 0;
+        GLuint vbo = 0;
+        const void* pointer = nullptr;
+        if (!resolve_gl1_array_pointer(*this, call, 2, address, vbo, pointer)) return true;
+        note_gl1_array_pointer(Gl1ClientArrayKind::Normal, 3, type, stride, address, vbo);
         gl1_backend_->glNormalPointer(type, stride, pointer);
         return true;
     }
@@ -813,11 +807,11 @@ bool HostGl::dispatch_gl1(Call& call) {
     case ZB_GL1_HC_glPointSizePointerOES: {
         const GLenum type = call.scalar<GLenum>(0);
         const GLsizei stride = call.scalar<GLsizei>(1);
-        const std::uint32_t address = call.arg(2);
-        const void* pointer = call.pointer<const void>(2, 1, kPageRead);
-        if (!call.valid()) return true;
-        if (pointer == nullptr && address != 0) return true;
-        array_shadow().addresses[static_cast<unsigned>(ClientArray::PointSize)] = address;
+        std::uint32_t address = 0;
+        GLuint vbo = 0;
+        const void* pointer = nullptr;
+        if (!resolve_gl1_array_pointer(*this, call, 2, address, vbo, pointer)) return true;
+        note_gl1_array_pointer(Gl1ClientArrayKind::PointSize, 1, type, stride, address, vbo);
         gl1_backend_->glPointSizePointerOES(type, stride, pointer);
         return true;
     }
@@ -895,11 +889,11 @@ bool HostGl::dispatch_gl1(Call& call) {
         const GLint size = call.scalar<GLint>(0);
         const GLenum type = call.scalar<GLenum>(1);
         const GLsizei stride = call.scalar<GLsizei>(2);
-        const std::uint32_t address = call.arg(3);
-        const void* pointer = call.pointer<const void>(3, 1, kPageRead);
-        if (!call.valid()) return true;
-        if (pointer == nullptr && address != 0) return true;
-        array_shadow().addresses[static_cast<unsigned>(ClientArray::TexCoord)] = address;
+        std::uint32_t address = 0;
+        GLuint vbo = 0;
+        const void* pointer = nullptr;
+        if (!resolve_gl1_array_pointer(*this, call, 3, address, vbo, pointer)) return true;
+        note_gl1_array_pointer(Gl1ClientArrayKind::TexCoord, size, type, stride, address, vbo);
         gl1_backend_->glTexCoordPointer(size, type, stride, pointer);
         return true;
     }
@@ -1003,11 +997,11 @@ bool HostGl::dispatch_gl1(Call& call) {
         const GLint size = call.scalar<GLint>(0);
         const GLenum type = call.scalar<GLenum>(1);
         const GLsizei stride = call.scalar<GLsizei>(2);
-        const std::uint32_t address = call.arg(3);
-        const void* pointer = call.pointer<const void>(3, 1, kPageRead);
-        if (!call.valid()) return true;
-        if (pointer == nullptr && address != 0) return true;
-        array_shadow().addresses[static_cast<unsigned>(ClientArray::Vertex)] = address;
+        std::uint32_t address = 0;
+        GLuint vbo = 0;
+        const void* pointer = nullptr;
+        if (!resolve_gl1_array_pointer(*this, call, 3, address, vbo, pointer)) return true;
+        note_gl1_array_pointer(Gl1ClientArrayKind::Vertex, size, type, stride, address, vbo);
         gl1_backend_->glVertexPointer(size, type, stride, pointer);
         return true;
     }

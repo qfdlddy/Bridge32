@@ -174,7 +174,11 @@ void JniLoader::bind_guest_loaded_libraries(JniBackend::Env env, JniLoadReport& 
         // RTLD_NOLOAD: this must find a library the guest already has, never load a new one.
         const std::uint32_t handle = host_jni_.load_library_on_current(
             env, path, ZB_GUEST_RTLD_NOLOAD | ZB_GUEST_RTLD_NOW, error);
-        if (handle == 0) continue;
+        if (handle == 0) {
+            std::lock_guard<std::mutex> lock(missing_mutex_);
+            swept_libraries_.erase(path);
+            continue;
+        }
 
         JniLoadReport swept;
         swept.guest_handle = handle;

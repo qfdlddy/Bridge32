@@ -1,0 +1,37 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: honour Unsafe_IgnoreStandardFPCRValue for ASIMD FP
+
+Dynarmic's x64 backend honours OptimizationFlag::Unsafe_IgnoreStandardFPCRValue,
+but the arm64 backend's EmitContext::FPCR(bool fpcr_controlled) ignored it.
+On A32 guests (where every NEON FP instruction passes fpcr_controlled = false
+while guest FPSCR defaults to 0x00000000 != ASIMDStandardValue 0x03000000),
+MaybeStandardFPSCRValue emitted TWO serializing `MSR FPCR` instructions around
+EVERY single NEON FP instruction (and FOUR around every unfused VMLA.F32).
+
+When Unsafe_IgnoreStandardFPCRValue is enabled and guest rounding mode is
+already ToNearest_TieEven, return the block's current FPCR so NEON FP executes
+at native single-instruction throughput without MSR FPCR pipeline flushes.
+---
+ src/dynarmic/backend/arm64/emit_context.h | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/dynarmic/backend/arm64/emit_context.h b/src/dynarmic/backend/arm64/emit_context.h
+index 0000000..0000000 100644
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -44,7 +44,14 @@ struct EmitContext {
+ 
+     FP::FPCR FPCR(bool fpcr_controlled = true) const {
+         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
+-        return fpcr_controlled ? fpcr : fpcr.ASIMDStandardValue();
++        if (fpcr_controlled) {
++            return fpcr;
++        }
++        if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreStandardFPCRValue) &&
++            fpcr.RMode() == FP::RoundingMode::ToNearest_TieEven) {
++            return fpcr;
++        }
++        return fpcr.ASIMDStandardValue();
+     }
+ };
+ 

@@ -76,7 +76,8 @@ int main() {
     CHECK(zb::kGlHostCallCount == 142);
     CHECK(zb::kGlHostCall3Count == 104);
     CHECK(zb::kGlHostCallExtCount == 12);
-    CHECK(zb::kGlHostCallTotalCount == 258);
+    CHECK(zb::kGlHostCall31Count == 3);
+    CHECK(zb::kGlHostCallTotalCount == 261);
     CHECK(zb::kGlPointerlessHostCallCount == 134);
     CHECK(zb::ZB_GL_HC_glActiveTexture == 0);
     CHECK(zb::ZB_GL_HC_glViewport == 141);
@@ -97,6 +98,16 @@ int main() {
     CHECK(std::strcmp(zb::gl_host_call_name(332), "glRenderbufferStorageMultisampleEXT") == 0);
     CHECK(std::strcmp(zb::gl_host_call_name(343), "glTexStorage3DEXT") == 0);
     CHECK(zb::gl_host_call(344) == nullptr);
+    // GLES 3.1 is appended after every other stub library, including the EGL unsupported-entry
+    // stub at 714, so it lives at 715-717 and nothing established moved.
+    CHECK(zb::kGlHostCall31First == 715);
+    CHECK(zb::kGlHostCall31Last == 717);
+    CHECK(zb::ZB_GL_HC_glGetProgramInterfaceiv == 715);
+    CHECK(zb::ZB_GL_HC_glGetProgramResourceiv == 717);
+    CHECK(zb::gl_host_call(714) == nullptr);
+    CHECK(std::strcmp(zb::gl_host_call_name(715), "glGetProgramInterfaceiv") == 0);
+    CHECK(std::strcmp(zb::gl_host_call_name(717), "glGetProgramResourceiv") == 0);
+    CHECK(zb::gl_host_call(718) == nullptr);
 
     zb::LibraryRuntime runtime;
     CHECK(runtime.memory().map_anon(kStack, 0x1000, PROT_READ | PROT_WRITE));
@@ -713,8 +724,8 @@ int main() {
                              "error=0x500") != std::string::npos);
     CHECK(backend.error() == 0x0500);
 
-    // Driver GL/GLSL versions above 3.0 must be clamped to 3.0 because this bridge serves
-    // GLES 2.0 + 3.0 entry points only; otherwise engines like Unity call ES 3.1+ functions.
+    // Driver GL/GLSL versions above the reported floor are clamped to it because this bridge
+    // serves GLES 2.0 + 3.0 entry points only; without a guest-created context the floor is 3.0.
     {
         MockGles version_backend;
         std::uint32_t version_allocation = kData + 0x500;
@@ -727,6 +738,10 @@ int main() {
                                 });
         version_backend.set_string(0x1F02, "OpenGL ES 3.2 V@123");
         version_backend.set_string(0x8B8C, "OpenGL ES GLSL ES 3.20");
+        version_backend.set_string(
+            0x1F03,
+            "GL_ANDROID_extension_pack_es31a GL_ARM_rgba8 GL_EXT_gpu_shader5 "
+            "GL_OES_compressed_ETC1_RGB8_texture GL_OES_tessellation_point_size");
         version_backend.set_integer(0x821B, 3);  // GL_MAJOR_VERSION
         version_backend.set_integer(0x821C, 2);  // GL_MINOR_VERSION
 
@@ -742,6 +757,12 @@ int main() {
         CHECK(std::strcmp(reinterpret_cast<const char*>(runtime.memory().base() + thread.regs()[0]),
                           "OpenGL ES GLSL ES 3.00") == 0);
 
+        pointer_words = {0x1F03};
+        set_words(runtime, thread, pointer_words);
+        CHECK(version_host.handle_host_call(zb::ZB_GL_HC_glGetString, thread));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(runtime.memory().base() + thread.regs()[0]),
+                          "GL_ARM_rgba8 GL_OES_compressed_ETC1_RGB8_texture") == 0);
+
         pointer_words = {0x821B, kData + 0xFA0};
         set_words(runtime, thread, pointer_words);
         CHECK(version_host.handle_host_call(zb::ZB_GL_HC_glGetIntegerv, thread));
@@ -754,6 +775,59 @@ int main() {
         CHECK(version_host.handle_host_call(zb::ZB_GL_HC_glGetIntegerv, thread));
         std::memcpy(&ver_word, runtime.memory().base() + kData + 0xFA0, sizeof(ver_word));
         CHECK(ver_word == 0);
+
+        // A guest that created an ES 3.1 context is told 3.1: Unity 5.3 compares 10 * major +
+        // minor against 30 and exits with "GPU not supported" when a 3.1 build is told 3.0.
+        zb::HostGl floor_host(runtime, version_backend,
+                              [&](std::size_t size) -> std::optional<std::uint32_t> {
+                                  const std::uint32_t result = version_allocation;
+                                  version_allocation += static_cast<std::uint32_t>((size + 7) & ~std::size_t{7});
+                                  if (version_allocation > kData + 0x7F0) return std::nullopt;
+                                  return result;
+                              });
+        floor_host.set_client_version_probe(
+            [] { return std::optional<std::pair<int, int>>(std::make_pair(3, 1)); });
+        pointer_words = {0x1F02};
+        set_words(runtime, thread, pointer_words);
+        CHECK(floor_host.handle_host_call(zb::ZB_GL_HC_glGetString, thread));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(runtime.memory().base() + thread.regs()[0]),
+                          "OpenGL ES 3.1 V@123") == 0);
+
+        pointer_words = {0x8B8C};
+        set_words(runtime, thread, pointer_words);
+        CHECK(floor_host.handle_host_call(zb::ZB_GL_HC_glGetString, thread));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(runtime.memory().base() + thread.regs()[0]),
+                          "OpenGL ES GLSL ES 3.10") == 0);
+
+        pointer_words = {0x821B, kData + 0xFA0};
+        set_words(runtime, thread, pointer_words);
+        CHECK(floor_host.handle_host_call(zb::ZB_GL_HC_glGetIntegerv, thread));
+        std::memcpy(&ver_word, runtime.memory().base() + kData + 0xFA0, sizeof(ver_word));
+        CHECK(ver_word == 3);
+
+        pointer_words = {0x821C, kData + 0xFA0};
+        set_words(runtime, thread, pointer_words);
+        CHECK(floor_host.handle_host_call(zb::ZB_GL_HC_glGetIntegerv, thread));
+        std::memcpy(&ver_word, runtime.memory().base() + kData + 0xFA0, sizeof(ver_word));
+        CHECK(ver_word == 1);
+
+        // A floor above the driver version never invents a newer version than the driver reports.
+        zb::HostGl newer_floor_host(runtime, version_backend,
+                                    [&](std::size_t size) -> std::optional<std::uint32_t> {
+                                        const std::uint32_t result = version_allocation;
+                                        version_allocation += static_cast<std::uint32_t>((size + 7) & ~std::size_t{7});
+                                        if (version_allocation > kData + 0x7F0) return std::nullopt;
+                                        return result;
+                                    });
+        newer_floor_host.set_client_version_probe(
+            [] { return std::optional<std::pair<int, int>>(std::make_pair(3, 2)); });
+        version_backend.set_string(0x1F02, "OpenGL ES 3.1 V@124");
+        pointer_words = {0x1F02};
+        set_words(runtime, thread, pointer_words);
+        CHECK(newer_floor_host.handle_host_call(zb::ZB_GL_HC_glGetString, thread));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(runtime.memory().base() + thread.regs()[0]),
+                          "OpenGL ES 3.1 V@124") == 0);
+        version_backend.set_string(0x1F02, "OpenGL ES 3.2 V@123");
     }
 
     // Two distinct buffers mapped through the same target (e.g. GL_COPY_WRITE_BUFFER) do not

@@ -35,6 +35,10 @@ public:
     using GuestAllocator = std::function<std::optional<std::uint32_t>(std::size_t size)>;
     // Frees guest memory the guest allocator gave out. Host memory is never passed here.
     using GuestDeallocator = std::function<void(std::uint32_t address)>;
+    // Releases host-side handles owned by an activity (its JNI global activity handle and
+    // AAssetManager handle) when destroy() runs.
+    using ResourceReleaser =
+        std::function<void(std::uint32_t activity_handle, std::uint32_t asset_manager)>;
 
     HostNativeActivity(LibraryRuntime& runtime, GuestCaller caller, GuestAllocator allocate,
                        GuestDeallocator deallocate)
@@ -42,6 +46,11 @@ public:
           deallocate_(std::move(deallocate)) {}
     HostNativeActivity(const HostNativeActivity&) = delete;
     HostNativeActivity& operator=(const HostNativeActivity&) = delete;
+
+    void set_resource_releaser(ResourceReleaser releaser) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        release_resources_ = std::move(releaser);
+    }
 
     // What the guest activity is built from. The caller resolves these; this unit does no JNI and
     // no loading of its own, which is what keeps it testable without a device.
@@ -94,6 +103,8 @@ private:
         std::uint32_t internal_path = 0;
         std::uint32_t external_path = 0;
         std::uint32_t obb_path = 0;
+        std::uint32_t activity_handle = 0;
+        std::uint32_t asset_manager = 0;
     };
 
     std::optional<std::uint32_t> copy_string(const std::string& text);
@@ -104,6 +115,7 @@ private:
     GuestAllocator allocate_;
     GuestDeallocator deallocate_;
     mutable std::mutex mutex_;
+    ResourceReleaser release_resources_;
     std::unordered_map<std::uint32_t, Activity> activities_;
 };
 

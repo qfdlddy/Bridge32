@@ -63,13 +63,14 @@ __zb_svc_glBindTexture:
     bx lr
 .size __zb_svc_glBindTexture, . - __zb_svc_glBindTexture
 
-.global glBlendColor
-.type glBlendColor, %function
+.global __zb_svc_glBlendColor
+.hidden __zb_svc_glBlendColor
+.type __zb_svc_glBlendColor, %function
 .p2align 2
-glBlendColor:
+__zb_svc_glBlendColor:
     svc #0x5a0007
     bx lr
-.size glBlendColor, . - glBlendColor
+.size __zb_svc_glBlendColor, . - __zb_svc_glBlendColor
 
 .global __zb_svc_glBlendEquation
 .hidden __zb_svc_glBlendEquation
@@ -736,13 +737,14 @@ glIsTexture:
     bx lr
 .size glIsTexture, . - glIsTexture
 
-.global glLineWidth
-.type glLineWidth, %function
+.global __zb_svc_glLineWidth
+.hidden __zb_svc_glLineWidth
+.type __zb_svc_glLineWidth, %function
 .p2align 2
-glLineWidth:
+__zb_svc_glLineWidth:
     svc #0x5a0058
     bx lr
-.size glLineWidth, . - glLineWidth
+.size __zb_svc_glLineWidth, . - __zb_svc_glLineWidth
 
 .global glLinkProgram
 .type glLinkProgram, %function
@@ -889,13 +891,14 @@ glTexImage2D:
     bx lr
 .size glTexImage2D, . - glTexImage2D
 
-.global glTexParameterf
-.type glTexParameterf, %function
+.global __zb_svc_glTexParameterf
+.hidden __zb_svc_glTexParameterf
+.type __zb_svc_glTexParameterf, %function
 .p2align 2
-glTexParameterf:
+__zb_svc_glTexParameterf:
     svc #0x5a006a
     bx lr
-.size glTexParameterf, . - glTexParameterf
+.size __zb_svc_glTexParameterf, . - __zb_svc_glTexParameterf
 
 .global glTexParameterfv
 .type glTexParameterfv, %function
@@ -930,13 +933,14 @@ glTexSubImage2D:
     bx lr
 .size glTexSubImage2D, . - glTexSubImage2D
 
-.global glUniform1f
-.type glUniform1f, %function
+.global __zb_svc_glUniform1f
+.hidden __zb_svc_glUniform1f
+.type __zb_svc_glUniform1f, %function
 .p2align 2
-glUniform1f:
+__zb_svc_glUniform1f:
     svc #0x5a006f
     bx lr
-.size glUniform1f, . - glUniform1f
+.size __zb_svc_glUniform1f, . - __zb_svc_glUniform1f
 
 .global __zb_svc_glUniform1fv
 .hidden __zb_svc_glUniform1fv
@@ -956,21 +960,23 @@ __zb_svc_glUniform1i:
     bx lr
 .size __zb_svc_glUniform1i, . - __zb_svc_glUniform1i
 
-.global glUniform1iv
-.type glUniform1iv, %function
+.global __zb_svc_glUniform1iv
+.hidden __zb_svc_glUniform1iv
+.type __zb_svc_glUniform1iv, %function
 .p2align 2
-glUniform1iv:
+__zb_svc_glUniform1iv:
     svc #0x5a0072
     bx lr
-.size glUniform1iv, . - glUniform1iv
+.size __zb_svc_glUniform1iv, . - __zb_svc_glUniform1iv
 
-.global glUniform2f
-.type glUniform2f, %function
+.global __zb_svc_glUniform2f
+.hidden __zb_svc_glUniform2f
+.type __zb_svc_glUniform2f, %function
 .p2align 2
-glUniform2f:
+__zb_svc_glUniform2f:
     svc #0x5a0073
     bx lr
-.size glUniform2f, . - glUniform2f
+.size __zb_svc_glUniform2f, . - __zb_svc_glUniform2f
 
 .global __zb_svc_glUniform2fv
 .hidden __zb_svc_glUniform2fv
@@ -998,13 +1004,14 @@ glUniform2iv:
     bx lr
 .size glUniform2iv, . - glUniform2iv
 
-.global glUniform3f
-.type glUniform3f, %function
+.global __zb_svc_glUniform3f
+.hidden __zb_svc_glUniform3f
+.type __zb_svc_glUniform3f, %function
 .p2align 2
-glUniform3f:
+__zb_svc_glUniform3f:
     svc #0x5a0077
     bx lr
-.size glUniform3f, . - glUniform3f
+.size __zb_svc_glUniform3f, . - __zb_svc_glUniform3f
 
 .global __zb_svc_glUniform3fv
 .hidden __zb_svc_glUniform3fv
@@ -1015,13 +1022,14 @@ __zb_svc_glUniform3fv:
     bx lr
 .size __zb_svc_glUniform3fv, . - __zb_svc_glUniform3fv
 
-.global glUniform3i
-.type glUniform3i, %function
+.global __zb_svc_glUniform3i
+.hidden __zb_svc_glUniform3i
+.type __zb_svc_glUniform3i, %function
 .p2align 2
-glUniform3i:
+__zb_svc_glUniform3i:
     svc #0x5a0079
     bx lr
-.size glUniform3i, . - glUniform3i
+.size __zb_svc_glUniform3i, . - __zb_svc_glUniform3i
 
 .global glUniform3iv
 .type glUniform3iv, %function
@@ -1031,13 +1039,14 @@ glUniform3iv:
     bx lr
 .size glUniform3iv, . - glUniform3iv
 
-.global glUniform4f
-.type glUniform4f, %function
+.global __zb_svc_glUniform4f
+.hidden __zb_svc_glUniform4f
+.type __zb_svc_glUniform4f, %function
 .p2align 2
-glUniform4f:
+__zb_svc_glUniform4f:
     svc #0x5a007b
     bx lr
-.size glUniform4f, . - glUniform4f
+.size __zb_svc_glUniform4f, . - __zb_svc_glUniform4f
 
 .global __zb_svc_glUniform4fv
 .hidden __zb_svc_glUniform4fv
@@ -1048,13 +1057,14 @@ __zb_svc_glUniform4fv:
     bx lr
 .size __zb_svc_glUniform4fv, . - __zb_svc_glUniform4fv
 
-.global glUniform4i
-.type glUniform4i, %function
+.global __zb_svc_glUniform4i
+.hidden __zb_svc_glUniform4i
+.type __zb_svc_glUniform4i, %function
 .p2align 2
-glUniform4i:
+__zb_svc_glUniform4i:
     svc #0x5a007d
     bx lr
-.size glUniform4i, . - glUniform4i
+.size __zb_svc_glUniform4i, . - __zb_svc_glUniform4i
 
 .global glUniform4iv
 .type glUniform4iv, %function
@@ -1064,13 +1074,14 @@ glUniform4iv:
     bx lr
 .size glUniform4iv, . - glUniform4iv
 
-.global glUniformMatrix2fv
-.type glUniformMatrix2fv, %function
+.global __zb_svc_glUniformMatrix2fv
+.hidden __zb_svc_glUniformMatrix2fv
+.type __zb_svc_glUniformMatrix2fv, %function
 .p2align 2
-glUniformMatrix2fv:
+__zb_svc_glUniformMatrix2fv:
     svc #0x5a007f
     bx lr
-.size glUniformMatrix2fv, . - glUniformMatrix2fv
+.size __zb_svc_glUniformMatrix2fv, . - __zb_svc_glUniformMatrix2fv
 
 .global __zb_svc_glUniformMatrix3fv
 .hidden __zb_svc_glUniformMatrix3fv
@@ -1379,13 +1390,14 @@ __zb_svc_glDeleteVertexArrays:
     bx lr
 .size __zb_svc_glDeleteVertexArrays, . - __zb_svc_glDeleteVertexArrays
 
-.global glDrawArraysInstanced
-.type glDrawArraysInstanced, %function
+.global __zb_svc_glDrawArraysInstanced
+.hidden __zb_svc_glDrawArraysInstanced
+.type __zb_svc_glDrawArraysInstanced, %function
 .p2align 2
-glDrawArraysInstanced:
+__zb_svc_glDrawArraysInstanced:
     svc #0x5a00fa
     bx lr
-.size glDrawArraysInstanced, . - glDrawArraysInstanced
+.size __zb_svc_glDrawArraysInstanced, . - __zb_svc_glDrawArraysInstanced
 
 .global glDrawBuffers
 .type glDrawBuffers, %function
@@ -1395,13 +1407,14 @@ glDrawBuffers:
     bx lr
 .size glDrawBuffers, . - glDrawBuffers
 
-.global glDrawElementsInstanced
-.type glDrawElementsInstanced, %function
+.global __zb_svc_glDrawElementsInstanced
+.hidden __zb_svc_glDrawElementsInstanced
+.type __zb_svc_glDrawElementsInstanced, %function
 .p2align 2
-glDrawElementsInstanced:
+__zb_svc_glDrawElementsInstanced:
     svc #0x5a00fc
     bx lr
-.size glDrawElementsInstanced, . - glDrawElementsInstanced
+.size __zb_svc_glDrawElementsInstanced, . - __zb_svc_glDrawElementsInstanced
 
 .global glDrawRangeElements
 .type glDrawRangeElements, %function
@@ -1980,13 +1993,14 @@ glUnmapBuffer:
     bx lr
 .size glUnmapBuffer, . - glUnmapBuffer
 
-.global glVertexAttribDivisor
-.type glVertexAttribDivisor, %function
+.global __zb_svc_glVertexAttribDivisor
+.hidden __zb_svc_glVertexAttribDivisor
+.type __zb_svc_glVertexAttribDivisor, %function
 .p2align 2
-glVertexAttribDivisor:
+__zb_svc_glVertexAttribDivisor:
     svc #0x5a0145
     bx lr
-.size glVertexAttribDivisor, . - glVertexAttribDivisor
+.size __zb_svc_glVertexAttribDivisor, . - __zb_svc_glVertexAttribDivisor
 
 .global glVertexAttribI4i
 .type glVertexAttribI4i, %function
@@ -3235,3 +3249,27 @@ glWeightPointerOES:
     svc #0x5a02c9
     bx lr
 .size glWeightPointerOES, . - glWeightPointerOES
+
+.global glGetProgramInterfaceiv
+.type glGetProgramInterfaceiv, %function
+.p2align 2
+glGetProgramInterfaceiv:
+    svc #0x5a02cb
+    bx lr
+.size glGetProgramInterfaceiv, . - glGetProgramInterfaceiv
+
+.global glGetProgramResourceName
+.type glGetProgramResourceName, %function
+.p2align 2
+glGetProgramResourceName:
+    svc #0x5a02cc
+    bx lr
+.size glGetProgramResourceName, . - glGetProgramResourceName
+
+.global glGetProgramResourceiv
+.type glGetProgramResourceiv, %function
+.p2align 2
+glGetProgramResourceiv:
+    svc #0x5a02cd
+    bx lr
+.size glGetProgramResourceiv, . - glGetProgramResourceiv

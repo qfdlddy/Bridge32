@@ -1,9 +1,13 @@
 #include "zb/host_gl.h"
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -14,7 +18,11 @@
 
 #include "gl/frame_probe.h"
 #include "gl/gl_diagnostics.h"
+#include "gl/gl_manual.h"
+#include "zb/gles1_hostcalls.h"
 #include "zb/gl_hostcalls.h"
+#include "zb/host_egl.h"
+#include "zb/library_protocol.h"
 #include "zb/log.h"
 #include "zb/runtime_report.h"
 
@@ -22,8 +30,16 @@ namespace zb {
 
 namespace {
 
+constexpr GLenum kGlPackRowLength = 0x0D02;
+constexpr GLenum kGlPackSkipRows = 0x0D03;
+constexpr GLenum kGlPackSkipPixels = 0x0D04;
 constexpr GLenum kGlPackAlignment = 0x0D05;
+constexpr GLenum kGlUnpackRowLength = 0x0CF2;
+constexpr GLenum kGlUnpackSkipRows = 0x0CF3;
+constexpr GLenum kGlUnpackSkipPixels = 0x0CF4;
 constexpr GLenum kGlUnpackAlignment = 0x0CF5;
+constexpr GLenum kGlUnpackSkipImages = 0x806D;
+constexpr GLenum kGlUnpackImageHeight = 0x806E;
 constexpr GLenum kGlActiveUniforms = 0x8B86;
 constexpr GLenum kGlActiveUniformMaxLength = 0x8B87;
 constexpr GLenum kGlNumCompressedTextureFormats = 0x86A2;
@@ -44,6 +60,37 @@ constexpr GLbitfield kGlMapInvalidateRange = 0x0004;
 constexpr GLbitfield kGlMapInvalidateBuffer = 0x0008;
 constexpr GLbitfield kGlMapFlushExplicit = 0x0010;
 
+struct BufferMappingKey {
+    std::uint64_t host_id = 0;
+    std::uint64_t share_group = 0;  // EGL share group for bound buffers, or egl_ctx when bound == 0.
+    std::uint32_t object = 0;       // GL buffer ID when is_buffer is true, else target enum.
+    bool is_buffer = false;
+    bool operator==(const BufferMappingKey&) const = default;
+};
+
+struct BufferMappingKeyHash {
+    std::size_t operator()(const BufferMappingKey& k) const noexcept {
+        std::uint64_t h = k.host_id * 11400714819323198485ULL;
+        h ^= k.share_group + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (static_cast<std::uint64_t>(k.object) << 1) | (k.is_buffer ? 1ULL : 0ULL);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct SharedBufferKey {
+    std::uint64_t share_group = 0;
+    GLuint buffer_id = 0;
+    bool operator==(const SharedBufferKey&) const = default;
+};
+
+struct SharedBufferKeyHash {
+    std::size_t operator()(const SharedBufferKey& k) const noexcept {
+        std::uint64_t h = k.share_group * 11400714819323198485ULL;
+        h ^= static_cast<std::uint64_t>(k.buffer_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return static_cast<std::size_t>(h);
+    }
+};
+
 struct BufferMapping {
     std::uint32_t guest = 0;
     std::uint8_t* data = nullptr;
@@ -53,25 +100,19 @@ struct BufferMapping {
     GLintptr offset = 0;
     bool shadow_only = false;
     GlMapDiagnostic diagnostic;
+    std::uint64_t host_id = 0;
+    GLuint buffer_id = 0;
+    std::uintptr_t egl_ctx = 0;
+    std::uint64_t share_group = 0;
+    std::weak_ptr<HostGl::MirrorPoolState> pool;
 };
 
-struct GlThreadState {
-    struct Attribute {
-        bool defined = false;
-        bool enabled = false;
-        GLint size = 4;
-        GLenum type = 0x1406;
-        GLboolean normalized = 0;
-        GLsizei stride = 0;
-        std::uint32_t guest_pointer = 0;
-        GLuint buffer = 0;
-        // GLES 3.0 glVertexAttribIPointer: the attribute must be re-issued through the integer
-        // entry point when its client array is materialized.
-        bool integer = false;
-    };
+struct GlThreadState;
+void migrate_local_mappings(GlThreadState& current);
 
+struct GlThreadState {
     struct LocalMapping {
-        std::uint64_t key = 0;
+        BufferMappingKey key{};
         BufferMapping mapping;
     };
 
@@ -86,6 +127,28 @@ struct GlThreadState {
     std::size_t local_mapping_count = 0;
     std::vector<ThreadMirrorBlock> local_mirror_pool;
     std::size_t local_mirror_pool_bytes = 0;
+
+    std::uint64_t ctx_egl_generation = UINT64_MAX;
+    std::uint64_t ctx_evict_epoch = UINT64_MAX;
+    std::uintptr_t cached_ctx_id = 0;
+    bool observed_ctx_valid = false;
+    std::uintptr_t observed_egl_ctx = 0;
+    std::uint64_t observed_egl_gen = UINT64_MAX;
+    std::uint64_t cached_share_group_epoch = 0;
+    std::uintptr_t cached_share_group_ctx = 0;
+    std::uint64_t cached_share_group = 0;
+    bool share_group_valid = false;
+    std::shared_ptr<GlContextState> active_ctx;
+
+    struct BufferSizeCacheEntry {
+        std::uint64_t epoch = 0;
+        std::uint64_t share_group = 0;
+        GLuint buffer_id = 0;
+        bool has_size = false;
+        std::uint64_t size = 0;
+    };
+    static constexpr std::size_t kBufferSizeCacheSlots = 16;
+    std::array<BufferSizeCacheEntry, kBufferSizeCacheSlots> buffer_size_cache{};
 
     void recycle_to_pool() {
         if (local_mirror_pool.empty()) return;
@@ -107,16 +170,11 @@ struct GlThreadState {
         local_mirror_pool_bytes = 0;
     }
 
-    ~GlThreadState() { recycle_to_pool(); }
-    GLint pack_alignment = 4;
-    GLint unpack_alignment = 4;
-    GLuint array_buffer = 0;
-    GLuint element_array_buffer = 0;
-    GLuint pixel_pack_buffer = 0;
-    GLuint pixel_unpack_buffer = 0;
-    std::array<GLuint, 8> bound_buffers{};
-    std::uint8_t known_bindings = 0;
-    static constexpr std::size_t kFastAttributeCount = 16;
+    ~GlThreadState() {
+        migrate_local_mappings(*this);
+        recycle_to_pool();
+    }
+
     static constexpr std::size_t kCachedTextureUnits = 32;
     static constexpr std::size_t kCachedTextureTargets = 4;
     static constexpr std::size_t kCachedScalarStates = 11;
@@ -149,7 +207,6 @@ struct GlThreadState {
         cap_value = 0;
         for (auto& entry : scalar_states) entry.known = false;
         bound_texture_known.fill(0);
-        known_bindings = 0;
     }
 
     void ensure_strings_epoch(std::uint64_t generation) {
@@ -161,81 +218,11 @@ struct GlThreadState {
         extensions_known = false;
     }
 
-    struct VaoAttributes {
-        std::array<Attribute, kFastAttributeCount> fast_attributes{};
-        std::unordered_map<GLuint, Attribute> overflow_attributes;
-        std::uint16_t fast_client_mask = 0;
-        std::uint32_t overflow_client_count = 0;
-    };
-
-    GLuint current_vao = 0;
-    std::unordered_map<GLuint, GLuint> vao_element_buffers;
-    std::unordered_map<GLuint, VaoAttributes> vao_attributes;
-    std::array<Attribute, kFastAttributeCount> fast_attributes{};
-    std::unordered_map<GLuint, Attribute> overflow_attributes;
-    std::uint16_t fast_client_mask = 0;
-    std::uint32_t overflow_client_count = 0;
-    std::unordered_map<GLuint, std::unordered_map<GLint, std::uint64_t>> uniforms;
     std::unordered_map<GLenum, std::uint32_t> strings;
     std::unordered_map<std::uint64_t, std::uint32_t> indexed_strings;
     // The driver's extensions minus the ones this bridge cannot serve, in driver order.
     std::vector<std::string> extensions;
     bool extensions_known = false;
-
-    void switch_vao_attributes(GLuint next_vao) {
-        if (next_vao == current_vao) return;
-        VaoAttributes& saved = vao_attributes[current_vao];
-        saved.fast_attributes = fast_attributes;
-        saved.overflow_attributes = std::move(overflow_attributes);
-        saved.fast_client_mask = fast_client_mask;
-        saved.overflow_client_count = overflow_client_count;
-        current_vao = next_vao;
-        const auto found = vao_attributes.find(next_vao);
-        if (found != vao_attributes.end()) {
-            fast_attributes = found->second.fast_attributes;
-            overflow_attributes = found->second.overflow_attributes;
-            fast_client_mask = found->second.fast_client_mask;
-            overflow_client_count = found->second.overflow_client_count;
-        } else {
-            fast_attributes = {};
-            overflow_attributes.clear();
-            fast_client_mask = 0;
-            overflow_client_count = 0;
-        }
-    }
-
-    static bool is_client_array(const Attribute& attr) {
-        return attr.enabled && attr.defined && attr.buffer == 0;
-    }
-
-    Attribute& attribute_mut(GLuint index) {
-        if (index < kFastAttributeCount) return fast_attributes[index];
-        return overflow_attributes[index];
-    }
-
-    const Attribute* find_attribute(GLuint index) const {
-        if (index < kFastAttributeCount) return &fast_attributes[index];
-        const auto found = overflow_attributes.find(index);
-        return found == overflow_attributes.end() ? nullptr : &found->second;
-    }
-
-    void refresh_client_flag(GLuint index, const Attribute& attr) {
-        const bool active = is_client_array(attr);
-        if (index < kFastAttributeCount) {
-            const std::uint16_t bit = static_cast<std::uint16_t>(1u << index);
-            if (active) {
-                fast_client_mask |= bit;
-            } else {
-                fast_client_mask &= static_cast<std::uint16_t>(~bit);
-            }
-            return;
-        }
-        std::uint32_t count = 0;
-        for (const auto& [_, entry] : overflow_attributes) {
-            if (is_client_array(entry)) ++count;
-        }
-        overflow_client_count = count;
-    }
 };
 
 constexpr GLenum kGlVersion = 0x1F02;
@@ -244,6 +231,28 @@ constexpr GLenum kGlMajorVersion = 0x821B;
 constexpr GLenum kGlMinorVersion = 0x821C;
 constexpr GLenum kGlNumExtensions = 0x821D;
 constexpr GLenum kGlShadingLanguageVersion = 0x8B8C;
+
+constexpr std::size_t kMaxTrackedContextsPerHost = 128;
+constexpr std::size_t kMaxShadowedEboBytes = 4u << 20;
+constexpr std::size_t kMaxTotalEboShadowBytes = 16u << 20;
+
+struct HostGlStore {
+    std::unordered_map<std::uintptr_t, std::shared_ptr<GlContextState>> contexts;
+    std::unordered_map<SharedBufferKey, std::vector<std::uint8_t>, SharedBufferKeyHash> ebo_shadows;
+    std::unordered_map<SharedBufferKey, std::uint64_t, SharedBufferKeyHash> buffer_sizes;
+    std::size_t ebo_shadow_bytes = 0;
+    std::atomic<std::uint32_t> ebo_shadow_count{0};
+};
+
+std::mutex g_context_store_mutex;
+std::unordered_map<std::uint64_t, HostGlStore> g_host_stores;
+std::atomic<std::uint64_t> g_context_evict_epoch{1};
+constexpr std::size_t kEboShadowBitsetWords = 64;  // 4096 bits indexed by (buffer_id & 4095)
+std::atomic<std::size_t> g_total_ebo_shadow_count{0};
+std::atomic<bool> g_client_arrays_ever_seen{false};
+std::array<std::atomic<std::uint64_t>, kEboShadowBitsetWords> g_ebo_shadow_bitset{};
+std::atomic<std::size_t> g_total_buffer_size_count{0};
+std::atomic<std::uint64_t> g_buffer_size_epoch{1};
 
 // Extensions whose entry points this bridge does not serve. A driver advertises what the hardware
 // can do, and an engine that reads an extension out of the string calls its functions without
@@ -260,16 +269,125 @@ bool extension_served(std::string_view name) {
     return !std::binary_search(std::begin(kUnsupportedExtensions), std::end(kUnsupportedExtensions), name);
 }
 
+// One bounded record of what the driver really advertises, written once per process the first time
+// the extension list is read. An engine picks the GLES level it may use from these strings, and a
+// name or a version this bridge does not serve sends it into entry points that have no guest
+// symbol. Unity 5.x, for example, treats three desktop-ARB names as proof of compute support and
+// then calls glGetProgramInterfaceiv. Recording the raw and the served form of each probe turns a
+// "still crashes" run into an answer: the pair says whether the bridge's filter removed the name
+// or whether the driver never had it and the guest decided something else.
+void note_driver_probe(HostGl& host, const std::vector<std::string>& raw,
+                       const std::vector<std::string>& served) {
+    static std::atomic<bool> noted{false};
+    bool expected = false;
+    if (!noted.compare_exchange_strong(expected, true)) return;
+
+    auto string = [&host](GLenum name) {
+        const GLubyte* value = host.backend().glGetString(name);
+        return value != nullptr ? std::string(reinterpret_cast<const char*>(value)) : std::string();
+    };
+    auto has = [](const std::vector<std::string>& list, const char* name) {
+        return std::find(list.begin(), list.end(), name) != list.end() ? "yes" : "no";
+    };
+
+    runtime_report().note_gl_detail("driver-version", string(kGlVersion), false);
+    runtime_report().note_gl_detail("driver-glsl", string(kGlShadingLanguageVersion), false);
+    runtime_report().note_gl_detail(
+        "driver-extensions",
+        "raw=" + std::to_string(raw.size()) + " served=" + std::to_string(served.size()), false);
+    static constexpr const char* kProbes[] = {
+        "GL_ARB_compute_shader",
+        "GL_ARB_shader_image_load_store",
+        "GL_ARB_shader_storage_buffer_object",
+        "GL_ANDROID_extension_pack_es31a",
+    };
+    for (const char* probe : kProbes) {
+        runtime_report().note_gl_detail(std::string("probe-") + probe,
+                                        std::string("raw=") + has(raw, probe) +
+                                            " served=" + has(served, probe),
+                                        false);
+    }
+}
+
 thread_local GlThreadState t_state;
 
 GlThreadState& state(const HostGl& host) {
     if (t_state.owner_id != host.id()) {
+        migrate_local_mappings(t_state);
         t_state.recycle_to_pool();
         t_state = {};
         t_state.owner_id = host.id();
         t_state.owner_pool = host.mirror_pool_state();
     }
     return t_state;
+}
+
+std::shared_ptr<GlContextState> acquire_context_state(const HostGl& host, std::uintptr_t ctx_id) {
+    if (ctx_id == 0 && host.has_egl_context_probe()) {
+        return std::make_shared<GlContextState>();
+    }
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    HostGlStore& store = g_host_stores[host.id()];
+    const auto found = store.contexts.find(ctx_id);
+    if (found != store.contexts.end()) return found->second;
+    if (store.contexts.size() >= kMaxTrackedContextsPerHost) {
+        auto victim = store.contexts.end();
+        for (auto it = store.contexts.begin(); it != store.contexts.end(); ++it) {
+            if (it->first != 0 && it->second.use_count() == 1) {
+                victim = it;
+                break;
+            }
+        }
+        if (victim == store.contexts.end()) {
+            for (auto it = store.contexts.begin(); it != store.contexts.end(); ++it) {
+                if (it->first != 0) {
+                    victim = it;
+                    break;
+                }
+            }
+        }
+        if (victim != store.contexts.end()) store.contexts.erase(victim);
+    }
+    auto created = std::make_shared<GlContextState>();
+    store.contexts.emplace(ctx_id, created);
+    if (ctx_id != 0) host.note_context_seen();
+    return created;
+}
+
+GlContextState& ctx_state(const HostGl& host) {
+    GlThreadState& tls = state(host);
+    const std::uint64_t gen = runtime_report().egl_current_generation();
+    const std::uint64_t evict = g_context_evict_epoch.load(std::memory_order_acquire);
+    if (__builtin_expect(tls.active_ctx != nullptr && tls.ctx_egl_generation == gen &&
+                             tls.ctx_evict_epoch == evict &&
+                             (!host.has_egl_context_probe() ||
+                              (tls.observed_ctx_valid && tls.observed_egl_gen == gen &&
+                               tls.cached_ctx_id == tls.observed_egl_ctx &&
+                               tls.cached_ctx_id != 0)),
+                         1)) {
+        return *tls.active_ctx;
+    }
+    std::uintptr_t ctx_id = 0;
+    if (host.has_egl_context_probe()) {
+        if (tls.observed_ctx_valid && tls.observed_egl_gen == gen) {
+            ctx_id = tls.observed_egl_ctx;
+        } else {
+            ctx_id = host.egl_context();
+        }
+    }
+    if (tls.active_ctx != nullptr && tls.cached_ctx_id == ctx_id &&
+        tls.ctx_evict_epoch == evict && !(ctx_id == 0 && host.has_egl_context_probe())) {
+        tls.ctx_egl_generation = gen;
+        return *tls.active_ctx;
+    }
+    tls.active_ctx = acquire_context_state(host, ctx_id);
+    tls.cached_ctx_id = ctx_id;
+    tls.ctx_egl_generation = gen;
+    tls.ctx_evict_epoch = evict;
+    if (host.multi_thread_gl_active() || host.multi_context_gl_active()) {
+        migrate_local_mappings(tls);
+    }
+    return *tls.active_ctx;
 }
 
 // The driver's extensions this bridge can serve, in the order the driver lists them. GLES 3.0
@@ -281,6 +399,7 @@ const std::vector<std::string>& served_extensions(HostGl& host) {
     if (current.extensions_known) return current.extensions;
 
     GLint count = 0;
+    std::vector<std::string> raw;
     host.backend().glGetIntegerv(kGlNumExtensions, &count);
     if (count > 0) {
         current.extensions_known = true;
@@ -288,8 +407,10 @@ const std::vector<std::string>& served_extensions(HostGl& host) {
             const GLubyte* entry = host.backend().glGetStringi(kGlExtensions, static_cast<GLuint>(i));
             if (entry == nullptr) continue;
             const std::string name(reinterpret_cast<const char*>(entry));
+            raw.push_back(name);
             if (extension_served(name)) current.extensions.push_back(name);
         }
+        note_driver_probe(host, raw, current.extensions);
         return current.extensions;
     }
     const GLubyte* all = host.backend().glGetString(kGlExtensions);
@@ -299,15 +420,24 @@ const std::vector<std::string>& served_extensions(HostGl& host) {
     while (!rest.empty()) {
         const std::size_t space = rest.find(' ');
         const std::string_view name = rest.substr(0, space);
-        if (!name.empty() && extension_served(name)) current.extensions.emplace_back(name);
+        if (!name.empty()) {
+            raw.emplace_back(name);
+            if (extension_served(name)) current.extensions.emplace_back(name);
+        }
         if (space == std::string_view::npos) break;
         rest.remove_prefix(space + 1);
     }
+    note_driver_probe(host, raw, current.extensions);
     return current.extensions;
 }
 
-// Copies a host string into guest memory and answers the call with its guest address.
+// Copies a host string into guest memory (reusing any prior guest allocation with identical
+// content) and answers the call with its guest address.
 std::uint32_t answer_with_string(HostGl& host, HostGl::Call& call, std::string_view text) {
+    if (const auto existing = host.find_guest_string(text)) {
+        call.set_result(*existing);
+        return *existing;
+    }
     const auto address = host.allocate_guest(text.size() + 1);
     std::uint8_t* destination =
         address ? host.runtime().memory().host_ptr(*address, text.size() + 1, kPageRead | kPageWrite) : nullptr;
@@ -317,8 +447,9 @@ std::uint32_t answer_with_string(HostGl& host, HostGl::Call& call, std::string_v
     }
     std::memcpy(destination, text.data(), text.size());
     destination[text.size()] = 0;
-    call.set_result(*address);
-    return *address;
+    const std::uint32_t interned = host.intern_guest_string(text, *address);
+    call.set_result(interned);
+    return interned;
 }
 
 
@@ -384,12 +515,64 @@ bool checked_multiply(std::uint64_t a, std::uint64_t b, std::uint64_t& result) {
     return true;
 }
 
-// Clamps an "<prefix><major>.<minor>[...]" GL/GLSL version string down to replacement (ES 3.0 /
-// GLSL ES 3.00) because this bridge only serves GLES 2.0 + 3.0 entry points; advertising 3.1+
-// causes engines like Unity to call unbridged core functions such as glGetProgramInterfaceiv
-// without null checking.
+bool checked_add(std::uint64_t a, std::uint64_t b, std::uint64_t& result) {
+    if (a > std::numeric_limits<std::uint64_t>::max() - b) return false;
+    result = a + b;
+    return true;
+}
+
+// Returns true for OpenGL ES 3.0+, false for ES 1.x/2.x, nullopt when GL_VERSION is unavailable.
+std::optional<bool> is_gles3_or_higher(HostGl& host) {
+    const GLubyte* raw = host.backend().glGetString(kGlVersion);
+    if (raw == nullptr || raw[0] == '\0') return std::nullopt;
+    std::string_view text(reinterpret_cast<const char*>(raw));
+    constexpr std::string_view kPrefix = "OpenGL ES ";
+    if (!text.starts_with(kPrefix)) return false;
+    std::string_view rest = text.substr(kPrefix.size());
+    std::size_t pos = 0;
+    unsigned major = 0;
+    while (pos < rest.size() && rest[pos] >= '0' && rest[pos] <= '9') {
+        major = major * 10u + static_cast<unsigned>(rest[pos] - '0');
+        ++pos;
+    }
+    if (pos == 0) return false;
+    return major >= 3u;
+}
+
+// The OpenGL ES version this bridge may honestly report. The driver's own version is clamped down
+// to it, because the bridge serves the GLES 2.0/3.0 entry points and advertising more makes
+// engines call unbridged core functions. The floor is the version the guest itself asked for
+// through eglCreateContext, so an engine that got an ES 3.1 context is not told 3.0: Unity 5.3
+// compares 10 * major + minor against 30 (libunity.so+0x41c818) and exits with
+// "PlayerInitEngineGraphics: GPU not supported" when a 3.1 build sees 3.0.
+struct ReportedVersion {
+    unsigned major = 3;
+    unsigned minor = 0;
+};
+
+ReportedVersion reported_version_floor(HostGl& host) {
+    ReportedVersion floor;
+    const std::optional<std::pair<int, int>> requested = host.client_gles_version();
+    if (!requested) return floor;
+    const auto [major, minor] = *requested;
+    if (major < 3 || minor < 0 || minor > 9) return floor;
+    floor.major = static_cast<unsigned>(major);
+    floor.minor = static_cast<unsigned>(minor);
+    return floor;
+}
+
+std::string reported_version_text(const ReportedVersion& floor, bool glsl) {
+    std::string text = std::to_string(floor.major);
+    text.push_back('.');
+    // GLSL ES writes its minor with two digits: 3.00, 3.10, 3.20.
+    if (glsl && floor.minor < 10) text.push_back('0');
+    text += std::to_string(floor.minor);
+    return text;
+}
+
+// Clamps an "<prefix><major>.<minor>[...]" GL/GLSL version string down to the reported floor.
 std::optional<std::string> clamp_version_prefix(std::string_view text, std::string_view prefix,
-                                                std::string_view replacement) {
+                                                const ReportedVersion& floor, bool glsl) {
     if (!text.starts_with(prefix)) return std::nullopt;
     std::string_view rest = text.substr(prefix.size());
     std::size_t pos = 0;
@@ -408,18 +591,46 @@ std::optional<std::string> clamp_version_prefix(std::string_view text, std::stri
     }
     if (pos == minor_start) return std::nullopt;
     if (pos < rest.size() && rest[pos] != ' ' && rest[pos] != '\t') return std::nullopt;
-    if (major < 3u || (major == 3u && minor == 0u)) return std::nullopt;
-    std::string out(replacement);
+    if (major < floor.major || (major == floor.major && minor <= floor.minor)) return std::nullopt;
+    std::string out(prefix);
+    out += reported_version_text(floor, glsl);
     out.append(rest.substr(pos));
     return out;
 }
 
-std::optional<std::string> clamp_gl_version_string(GLenum name, std::string_view text) {
-    if (name == kGlVersion) return clamp_version_prefix(text, "OpenGL ES ", "OpenGL ES 3.0");
+std::optional<std::string> clamp_gl_version_string(HostGl& host, GLenum name,
+                                                   std::string_view text) {
+    const ReportedVersion floor = reported_version_floor(host);
+    if (name == kGlVersion) return clamp_version_prefix(text, "OpenGL ES ", floor, false);
     if (name == kGlShadingLanguageVersion) {
-        return clamp_version_prefix(text, "OpenGL ES GLSL ES ", "OpenGL ES GLSL ES 3.00");
+        return clamp_version_prefix(text, "OpenGL ES GLSL ES ", floor, true);
     }
     return std::nullopt;
+}
+
+// Bounded, once per process: what the driver said, the floor the bridge used and what the guest
+// was told. A guest that still refuses its GPU can be read from this line alone.
+void note_reported_version(HostGl& host, std::string_view reported) {
+    static std::atomic<bool> noted{false};
+    bool expected = false;
+    if (!noted.compare_exchange_strong(expected, true)) return;
+    const GLubyte* raw = host.backend().glGetString(kGlVersion);
+    const std::string driver =
+        raw != nullptr ? std::string(reinterpret_cast<const char*>(raw)) : std::string();
+    const std::optional<std::pair<int, int>> probe = host.client_gles_version();
+    std::string probe_text = "none";
+    if (probe) {
+        probe_text = std::to_string(probe->first) + "." + std::to_string(probe->second);
+    }
+    char context_text[32];
+    std::snprintf(context_text, sizeof context_text, "0x%x",
+                  static_cast<unsigned>(host.egl_context()));
+    runtime_report().note_gl_detail(
+        "version-floor",
+        "driver=" + driver + " ctx=" + context_text + " probe=" + probe_text +
+            " floor=" + reported_version_text(reported_version_floor(host), false) +
+            " reported=" + std::string(reported),
+        false);
 }
 
 template <typename T>
@@ -429,67 +640,243 @@ bool serve_pname(HostGl& host, HostGl::Call& call, void (GlBackend::*function)(G
         // Must match what glGetStringi hands out, or the guest reads past the filtered list.
         T* data = call.pointer<T>(1, 1, kPageRead | kPageWrite);
         if (!call.valid()) return true;
+        if (data == nullptr) {
+            call.fail(kGlInvalidValue, "parameter output pointer is null");
+            return true;
+        }
         *data = static_cast<T>(served_extensions(host).size());
         return true;
     }
     const std::uint64_t count = gl_pname_count(host.backend(), pname);
     T* data = call.pointer<T>(1, count, kPageRead | kPageWrite);
     if (!call.valid()) return true;
-    (host.backend().*function)(pname, data);
-    if (pname == kGlMajorVersion && *data > static_cast<T>(3)) {
-        *data = static_cast<T>(3);
-    } else if (pname == kGlMinorVersion && *data > static_cast<T>(0)) {
-        GLint major = 0;
-        host.backend().glGetIntegerv(kGlMajorVersion, &major);
-        if (major >= 3) *data = static_cast<T>(0);
+    if (data == nullptr && count > 0) {
+        call.fail(kGlInvalidValue, "parameter output pointer is null");
+        return true;
     }
+    (host.backend().*function)(pname, data);
+    if (data != nullptr) {
+        const ReportedVersion floor = reported_version_floor(host);
+        if (pname == kGlMajorVersion && *data > static_cast<T>(floor.major)) {
+            const auto es3 = is_gles3_or_higher(host);
+            if (!es3 || *es3) *data = static_cast<T>(floor.major);
+        } else if (pname == kGlMinorVersion && *data > static_cast<T>(floor.minor)) {
+            const auto es3 = is_gles3_or_higher(host);
+            if (es3.has_value()) {
+                if (*es3) *data = static_cast<T>(floor.minor);
+            } else {
+                GLint major = 0;
+                host.backend().glGetIntegerv(kGlMajorVersion, &major);
+                if (major >= static_cast<GLint>(floor.major)) *data = static_cast<T>(floor.minor);
+            }
+        }
+    }
+    return true;
+}
+
+std::optional<std::uint64_t> gl_pixel_element_bytes(GLenum format, GLenum type) {
+    std::uint64_t components = 0;
+    switch (format) {
+    case 0x1901:  // GL_STENCIL_INDEX
+    case 0x1902:  // GL_DEPTH_COMPONENT
+    case 0x1903:  // GL_RED
+    case 0x1906:  // GL_ALPHA
+    case 0x1909:  // GL_LUMINANCE
+    case 0x84F9:  // GL_DEPTH_STENCIL
+    case 0x8D94:  // GL_RED_INTEGER
+        components = 1;
+        break;
+    case 0x190A:  // GL_LUMINANCE_ALPHA
+    case 0x8227:  // GL_RG
+    case 0x8228:  // GL_RG_INTEGER
+        components = 2;
+        break;
+    case 0x1907:  // GL_RGB
+    case 0x8D98:  // GL_RGB_INTEGER
+        components = 3;
+        break;
+    case 0x1908:  // GL_RGBA
+    case 0x80E1:  // GL_BGRA_EXT (EXT_texture_format_BGRA8888, used by old NME/lime builds)
+    case 0x8D99:  // GL_RGBA_INTEGER
+        components = 4;
+        break;
+    default:
+        return std::nullopt;
+    }
+
+    // A packed type fixes the whole pixel size and pairs with one or two formats only.
+    struct PackedType {
+        GLenum type;
+        std::uint64_t bytes;
+        GLenum format;
+        GLenum other_format;
+    };
+    static constexpr PackedType kPacked[] = {
+        {0x8363, 2, 0x1907, 0},       // GL_UNSIGNED_SHORT_5_6_5 with GL_RGB
+        {0x8033, 2, 0x1908, 0},       // GL_UNSIGNED_SHORT_4_4_4_4 with GL_RGBA
+        {0x8034, 2, 0x1908, 0},       // GL_UNSIGNED_SHORT_5_5_5_1 with GL_RGBA
+        {0x8368, 4, 0x1908, 0x8D99},  // GL_UNSIGNED_INT_2_10_10_10_REV, also RGBA_INTEGER
+        {0x8C3B, 4, 0x1907, 0},       // GL_UNSIGNED_INT_10F_11F_11F_REV with GL_RGB
+        {0x8C3E, 4, 0x1907, 0},       // GL_UNSIGNED_INT_5_9_9_9_REV with GL_RGB
+        {0x84FA, 4, 0x84F9, 0},       // GL_UNSIGNED_INT_24_8 with GL_DEPTH_STENCIL
+        {0x8DAD, 8, 0x84F9, 0},       // GL_FLOAT_32_UNSIGNED_INT_24_8_REV with GL_DEPTH_STENCIL
+    };
+    for (const PackedType& packed : kPacked) {
+        if (packed.type != type) continue;
+        if (packed.format != format && packed.other_format != format) return std::nullopt;
+        return packed.bytes;
+    }
+
+    std::uint64_t component_bytes = 0;
+    switch (type) {
+    case 0x1400:  // GL_BYTE
+    case 0x1401:  // GL_UNSIGNED_BYTE
+        component_bytes = 1;
+        break;
+    case 0x1402:  // GL_SHORT
+    case 0x1403:  // GL_UNSIGNED_SHORT
+    case 0x140B:  // GL_HALF_FLOAT
+    // OES_texture_half_float gave the same type a different number, and engines still use it:
+    // Unity 4.5 probes for half-float support by uploading an 8x8 texture with it.
+    case 0x8D61:  // GL_HALF_FLOAT_OES
+        component_bytes = 2;
+        break;
+    case 0x1404:  // GL_INT
+    case 0x1405:  // GL_UNSIGNED_INT
+    case 0x1406:  // GL_FLOAT
+        component_bytes = 4;
+        break;
+    default:
+        return std::nullopt;
+    }
+    return components * component_bytes;
+}
+
+bool gl_pixel_byte_range(GLenum format, GLenum type, GLsizei width, GLsizei height, GLsizei depth,
+                         bool is_3d, const GlPixelStore& store, std::uint64_t& start_offset,
+                         std::uint64_t& end_offset) {
+    if (width < 0 || height < 0 || depth < 0 ||
+        (store.alignment != 1 && store.alignment != 2 && store.alignment != 4 &&
+         store.alignment != 8) ||
+        store.row_length < 0 || store.skip_rows < 0 || store.skip_pixels < 0 ||
+        store.image_height < 0 || store.skip_images < 0) {
+        return false;
+    }
+    const auto bpp_opt = gl_pixel_element_bytes(format, type);
+    if (!bpp_opt) return false;
+    const std::uint64_t bpp = *bpp_opt;
+
+    if (width == 0 || height == 0 || depth == 0) {
+        start_offset = 0;
+        end_offset = 0;
+        return true;
+    }
+
+    const std::uint64_t pixels_per_row =
+        store.row_length > 0 ? static_cast<std::uint64_t>(store.row_length)
+                             : static_cast<std::uint64_t>(width);
+    std::uint64_t row_bytes = 0;
+    std::uint64_t stride_unaligned = 0;
+    if (!checked_multiply(static_cast<std::uint64_t>(width), bpp, row_bytes) ||
+        !checked_multiply(pixels_per_row, bpp, stride_unaligned)) {
+        return false;
+    }
+    const std::uint64_t align = static_cast<std::uint64_t>(store.alignment);
+    if (stride_unaligned > std::numeric_limits<std::uint64_t>::max() - (align - 1)) return false;
+    const std::uint64_t row_stride = (stride_unaligned + align - 1) & ~(align - 1);
+
+    std::uint64_t skip_px_bytes = 0;
+    std::uint64_t skip_row_bytes = 0;
+    std::uint64_t base_offset = 0;
+    if (!checked_multiply(static_cast<std::uint64_t>(store.skip_pixels), bpp, skip_px_bytes) ||
+        !checked_multiply(static_cast<std::uint64_t>(store.skip_rows), row_stride, skip_row_bytes) ||
+        !checked_add(skip_row_bytes, skip_px_bytes, base_offset)) {
+        return false;
+    }
+
+    std::uint64_t last_row_offset = 0;
+    if (!checked_multiply(static_cast<std::uint64_t>(height - 1), row_stride, last_row_offset)) {
+        return false;
+    }
+
+    std::uint64_t span = 0;
+    if (is_3d) {
+        const std::uint64_t rows_per_image =
+            store.image_height > 0 ? static_cast<std::uint64_t>(store.image_height)
+                                   : static_cast<std::uint64_t>(height);
+        std::uint64_t image_stride = 0;
+        std::uint64_t skip_img_bytes = 0;
+        std::uint64_t last_img_offset = 0;
+        std::uint64_t img_and_row = 0;
+        if (!checked_multiply(rows_per_image, row_stride, image_stride) ||
+            !checked_multiply(static_cast<std::uint64_t>(store.skip_images), image_stride,
+                              skip_img_bytes) ||
+            !checked_add(base_offset, skip_img_bytes, base_offset) ||
+            !checked_multiply(static_cast<std::uint64_t>(depth - 1), image_stride,
+                              last_img_offset) ||
+            !checked_add(last_img_offset, last_row_offset, img_and_row) ||
+            !checked_add(img_and_row, row_bytes, span)) {
+            return false;
+        }
+    } else {
+        if (!checked_add(last_row_offset, row_bytes, span)) return false;
+    }
+
+    if (!checked_add(base_offset, span, end_offset)) return false;
+    start_offset = base_offset;
     return true;
 }
 
 // The pixel argument of a texture or read-back call. With a GLES 3.0 pixel buffer object bound
 // the argument is a byte offset into that buffer and is passed through untouched; otherwise it is
-// a guest address whose whole image (depth images of height padded rows) must be accessible.
+// a guest address whose whole image (accounting for GLES 3.0 pack/unpack row_length, skip_*,
+// image_height, alignment) must be accessible.
 bool pixel_pointer(HostGl& host, HostGl::Call& call, bool pack, GLenum format, GLenum type,
-                   GLsizei width, GLsizei height, GLsizei depth, GLint alignment,
+                   GLsizei width, GLsizei height, GLsizei depth, bool is_3d,
                    unsigned position, std::uint8_t permission, void*& out) {
     if (host.pixel_buffer(pack) != 0) {
         out = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arg(position)));
         return call.valid();
     }
-    if (call.arg(position) == 0) {
+    const std::uint32_t address = call.arg(position);
+    if (!call.valid()) return false;
+    if (address == 0) {
         // Null pixels pointer (e.g. glTexImage2D allocating storage without initial upload)
         // never dereferences guest memory.
         out = nullptr;
-        return call.valid();
+        return true;
     }
-    if (depth < 0) {
-        call.fail(kGlInvalidValue, "image depth is negative");
-        return false;
-    }
-    std::uint64_t rows = 0;
-    if (!checked_multiply(static_cast<std::uint64_t>(height), static_cast<std::uint64_t>(depth),
-                          rows) ||
-        rows > static_cast<std::uint64_t>(std::numeric_limits<GLsizei>::max())) {
-        call.fail(kGlInvalidValue, "image dimensions overflowed");
-        return false;
-    }
-    // Images are contiguous, so depth images of height padded rows measure exactly as one
-    // height*depth tall image: only the very last row is unpadded.
-    const auto bytes = gl_pixel_bytes(format, type, width, static_cast<GLsizei>(rows), alignment);
-    if (!bytes) {
+    const GlContextState& ctx = ctx_state(host);
+    const GlPixelStore& store = pack ? ctx.pack_store : ctx.unpack_store;
+    std::uint64_t start_offset = 0;
+    std::uint64_t end_offset = 0;
+    if (!gl_pixel_byte_range(format, type, width, height, depth, is_3d, store, start_offset,
+                             end_offset)) {
         // Naming the pair is the whole point: a rejected upload is a texture that stays black,
         // and which format and type were refused decides what to add. Orange Roulette's black
         // screen was one such pair (GL_BGRA_EXT), found the same way.
-        char reason[128];
+        char reason[160];
         std::snprintf(reason, sizeof reason,
-                      "pixel format 0x%x type 0x%x %dx%d alignment %d is not accepted",
-                      static_cast<unsigned>(format), static_cast<unsigned>(type), width,
-                      static_cast<int>(rows), static_cast<int>(alignment));
+                      "pixel format 0x%x type 0x%x %dx%dx%d alignment %d rowlen %d is not accepted",
+                      static_cast<unsigned>(format), static_cast<unsigned>(type), width, height,
+                      depth, static_cast<int>(store.alignment), static_cast<int>(store.row_length));
         call.fail(kGlInvalidValue, reason);
         return false;
     }
-    out = call.pointer<void>(position, *bytes, permission);
-    return call.valid();
+    if (end_offset > start_offset) {
+        std::uint64_t range_start = 0;
+        std::uint64_t range_end = 0;
+        if (!checked_add(static_cast<std::uint64_t>(address), start_offset, range_start) ||
+            !checked_add(static_cast<std::uint64_t>(address), end_offset, range_end) ||
+            range_start >= kGuestSpaceSize || range_end > kGuestSpaceSize ||
+            host.runtime().memory().host_ptr(static_cast<std::uint32_t>(range_start),
+                                             range_end - range_start, permission) == nullptr) {
+            call.fail(kGlInvalidValue, "pixel buffer range is outside accessible guest memory");
+            return false;
+        }
+    }
+    out = host.runtime().memory().base() + address;
+    return true;
 }
 
 const GLchar* guest_string(HostGl& host, HostGl::Call& call, std::uint32_t address) {
@@ -551,48 +938,102 @@ std::uint64_t element_index_bytes(GLenum type) {
     }
 }
 
+bool validate_client_vertex_range(HostGl& host, HostGl::Call& call, GLint size, GLenum type,
+                                  GLsizei stride_param, std::uint32_t guest_pointer,
+                                  std::uint64_t first, std::uint64_t last) {
+    const std::uint64_t component = attribute_component_bytes(type);
+    if (size < 1 || size > 4 || component == 0 || stride_param < 0) {
+        call.fail(kGlInvalidOperation, "client vertex attribute layout is invalid");
+        return false;
+    }
+    const std::uint64_t element = static_cast<std::uint64_t>(size) * component;
+    const std::uint64_t stride = stride_param == 0
+                                     ? element
+                                     : static_cast<std::uint64_t>(stride_param);
+    std::uint64_t first_offset = 0;
+    std::uint64_t last_offset = 0;
+    if (!checked_multiply(first, stride, first_offset) ||
+        !checked_multiply(last, stride, last_offset) ||
+        last_offset > std::numeric_limits<std::uint64_t>::max() - element) {
+        call.fail(kGlInvalidOperation, "client vertex attribute range overflowed");
+        return false;
+    }
+    const std::uint64_t range_start = static_cast<std::uint64_t>(guest_pointer) + first_offset;
+    const std::uint64_t range_end =
+        static_cast<std::uint64_t>(guest_pointer) + last_offset + element;
+    if (range_start >= kGuestSpaceSize || range_end > kGuestSpaceSize ||
+        range_end < range_start ||
+        host.runtime().memory().host_ptr(static_cast<std::uint32_t>(range_start),
+                                         range_end - range_start, kPageRead) == nullptr) {
+        call.fail(kGlInvalidOperation, "client vertex attribute range is unreadable");
+        return false;
+    }
+    return true;
+}
+
+bool validate_gl1_client_arrays(HostGl& host, HostGl::Call& call, const GlContextState& current,
+                                std::uint64_t first, std::uint64_t last) {
+    if (current.gl1_client_mask == 0) return true;
+    const auto check = [&](const GlContextState::Gl1ClientArray& arr) -> bool {
+        if (!GlContextState::is_gl1_client_array(arr)) return true;
+        if (!arr.defined || arr.guest_pointer == 0) {
+            call.fail(kGlInvalidOperation, "enabled GLES 1.1 client array pointer is null");
+            return false;
+        }
+        return validate_client_vertex_range(host, call, arr.size, arr.type, arr.stride,
+                                            arr.guest_pointer, first, last);
+    };
+    if ((current.gl1_client_mask & (1u << 0)) != 0 && !check(current.gl1_vertex)) return false;
+    if ((current.gl1_client_mask & (1u << 1)) != 0 && !check(current.gl1_normal)) return false;
+    if ((current.gl1_client_mask & (1u << 2)) != 0 && !check(current.gl1_color)) return false;
+    if ((current.gl1_client_mask & (1u << 3)) != 0 && !check(current.gl1_point_size)) return false;
+    std::uint32_t tex_mask = current.gl1_client_mask >> 4;
+    while (tex_mask != 0) {
+        const auto unit = static_cast<std::size_t>(std::countr_zero(tex_mask));
+        tex_mask &= (tex_mask - 1u);
+        if (unit < GlContextState::kGl1TexCoordUnits && !check(current.gl1_texcoords[unit])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool materialize_client_arrays(HostGl& host, HostGl::Call& call, std::uint64_t first,
-                               std::uint64_t last) {
+                               std::uint64_t last, GLsizei instancecount = 1) {
     struct MaterializedAttribute {
         GLuint index;
-        const GlThreadState::Attribute* attribute;
+        const GlContextState::Attribute* attribute;
         const void* pointer;
     };
 
-    GlThreadState& current = state(host);
+    GlContextState& current = ctx_state(host);
+    // Validate GLES 1.1 fixed-function client arrays if any are enabled.
+    if (__builtin_expect(current.gl1_client_mask != 0, 0)) {
+        if (!g_client_arrays_ever_seen.load(std::memory_order_relaxed)) {
+            g_client_arrays_ever_seen.store(true, std::memory_order_release);
+        }
+        if (!validate_gl1_client_arrays(host, call, current, first, last)) return false;
+    }
     // Common GLES3 VBO path: zero client arrays enabled, skip scanning attributes completely.
     if (current.fast_client_mask == 0 && current.overflow_client_count == 0) return true;
+    if (!g_client_arrays_ever_seen.load(std::memory_order_relaxed)) {
+        g_client_arrays_ever_seen.store(true, std::memory_order_release);
+    }
 
-    std::array<MaterializedAttribute, GlThreadState::kFastAttributeCount> stack_items{};
+    std::array<MaterializedAttribute, GlContextState::kFastAttributeCount> stack_items{};
     std::size_t stack_count = 0;
     std::vector<MaterializedAttribute> heap_items;
-    const auto collect = [&](GLuint index, const GlThreadState::Attribute& attribute) -> bool {
-        const std::uint64_t component = attribute_component_bytes(attribute.type);
-        if (attribute.size < 1 || attribute.size > 4 || component == 0 || attribute.stride < 0) {
-            call.fail(kGlInvalidOperation, "client vertex attribute layout is invalid");
-            return false;
+    const auto collect = [&](GLuint index, const GlContextState::Attribute& attribute) -> bool {
+        std::uint64_t attr_first = first;
+        std::uint64_t attr_last = last;
+        if (attribute.divisor > 0) {
+            attr_first = 0;
+            attr_last = (static_cast<std::uint64_t>(instancecount) - 1u) /
+                        static_cast<std::uint64_t>(attribute.divisor);
         }
-        const std::uint64_t element = static_cast<std::uint64_t>(attribute.size) * component;
-        const std::uint64_t stride = attribute.stride == 0
-                                         ? element
-                                         : static_cast<std::uint64_t>(attribute.stride);
-        std::uint64_t first_offset = 0;
-        std::uint64_t last_offset = 0;
-        if (!checked_multiply(first, stride, first_offset) ||
-            !checked_multiply(last, stride, last_offset) ||
-            last_offset > std::numeric_limits<std::uint64_t>::max() - element) {
-            call.fail(kGlInvalidOperation, "client vertex attribute range overflowed");
-            return false;
-        }
-        const std::uint64_t range_start =
-            static_cast<std::uint64_t>(attribute.guest_pointer) + first_offset;
-        const std::uint64_t range_end =
-            static_cast<std::uint64_t>(attribute.guest_pointer) + last_offset + element;
-        if (range_start >= kGuestSpaceSize || range_end > kGuestSpaceSize ||
-            range_end < range_start ||
-            host.runtime().memory().host_ptr(static_cast<std::uint32_t>(range_start),
-                                             range_end - range_start, kPageRead) == nullptr) {
-            call.fail(kGlInvalidOperation, "client vertex attribute range is unreadable");
+        if (!validate_client_vertex_range(host, call, attribute.size, attribute.type,
+                                          attribute.stride, attribute.guest_pointer, attr_first,
+                                          attr_last)) {
             return false;
         }
         const void* pointer = host.runtime().memory().base() + attribute.guest_pointer;
@@ -616,7 +1057,7 @@ bool materialize_client_arrays(HostGl& host, HostGl::Call& call, std::uint64_t f
     }
     if (current.overflow_client_count != 0) {
         for (const auto& [index, attribute] : current.overflow_attributes) {
-            if (!GlThreadState::is_client_array(attribute)) continue;
+            if (!GlContextState::is_client_array(attribute)) continue;
             if (!collect(index, attribute)) return false;
         }
     }
@@ -666,8 +1107,12 @@ std::uint64_t gl_pname_count(GlBackend& backend, GLenum pname) {
     case 0x0BA6:  // GL_MODELVIEW_MATRIX
     case 0x0BA7:  // GL_PROJECTION_MATRIX
     case 0x0BA8:  // GL_TEXTURE_MATRIX
+    case 0x898D:  // GL_MODELVIEW_MATRIX_FLOAT_AS_INT_BITS_OES
+    case 0x898E:  // GL_PROJECTION_MATRIX_FLOAT_AS_INT_BITS_OES
+    case 0x898F:  // GL_TEXTURE_MATRIX_FLOAT_AS_INT_BITS_OES
         return 16;
     case 0x0B02:  // GL_CURRENT_NORMAL
+    case 0x8129:  // GL_POINT_DISTANCE_ATTENUATION
         return 3;
     case 0x0B00:  // GL_CURRENT_COLOR
     case 0x0B03:  // GL_CURRENT_TEXTURE_COORDS
@@ -701,99 +1146,100 @@ std::uint64_t gl_pname_count(GlBackend& backend, GLenum pname) {
 
 std::optional<std::uint64_t> gl_pixel_bytes(GLenum format, GLenum type, GLsizei width,
                                             GLsizei height, GLint alignment) {
-    if (width < 0 || height < 0 || (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8)) {
+    GlPixelStore store{};
+    store.alignment = alignment;
+    std::uint64_t start_offset = 0;
+    std::uint64_t end_offset = 0;
+    if (!gl_pixel_byte_range(format, type, width, height, 1, false, store, start_offset,
+                             end_offset)) {
         return std::nullopt;
     }
-    std::uint64_t components = 0;
-    switch (format) {
-    case 0x1901:  // GL_STENCIL_INDEX
-    case 0x1902:  // GL_DEPTH_COMPONENT
-    case 0x1903:  // GL_RED
-    case 0x1906:  // GL_ALPHA
-    case 0x1909:  // GL_LUMINANCE
-    case 0x84F9:  // GL_DEPTH_STENCIL
-    case 0x8D94:  // GL_RED_INTEGER
-        components = 1;
-        break;
-    case 0x190A:  // GL_LUMINANCE_ALPHA
-    case 0x8227:  // GL_RG
-    case 0x8228:  // GL_RG_INTEGER
-        components = 2;
-        break;
-    case 0x1907:  // GL_RGB
-    case 0x8D98:  // GL_RGB_INTEGER
-        components = 3;
-        break;
-    case 0x1908:  // GL_RGBA
-    case 0x80E1:  // GL_BGRA_EXT (EXT_texture_format_BGRA8888, used by old NME/lime builds)
-    case 0x8D99:  // GL_RGBA_INTEGER
-        components = 4;
-        break;
-    default:
-        return std::nullopt;
-    }
+    return end_offset;
+}
 
-    // A packed type fixes the whole pixel size and pairs with one or two formats only.
-    struct PackedType {
-        GLenum type;
-        std::uint64_t bytes;
-        GLenum format;
-        GLenum other_format;
-    };
-    static constexpr PackedType kPacked[] = {
-        {0x8363, 2, 0x1907, 0},       // GL_UNSIGNED_SHORT_5_6_5 with GL_RGB
-        {0x8033, 2, 0x1908, 0},       // GL_UNSIGNED_SHORT_4_4_4_4 with GL_RGBA
-        {0x8034, 2, 0x1908, 0},       // GL_UNSIGNED_SHORT_5_5_5_1 with GL_RGBA
-        {0x8368, 4, 0x1908, 0x8D99},  // GL_UNSIGNED_INT_2_10_10_10_REV, also RGBA_INTEGER
-        {0x8C3B, 4, 0x1907, 0},       // GL_UNSIGNED_INT_10F_11F_11F_REV with GL_RGB
-        {0x8C3E, 4, 0x1907, 0},       // GL_UNSIGNED_INT_5_9_9_9_REV with GL_RGB
-        {0x84FA, 4, 0x84F9, 0},       // GL_UNSIGNED_INT_24_8 with GL_DEPTH_STENCIL
-        {0x8DAD, 8, 0x84F9, 0},       // GL_FLOAT_32_UNSIGNED_INT_24_8_REV with GL_DEPTH_STENCIL
-    };
-    std::uint64_t bytes_per_pixel = 0;
-    for (const PackedType& packed : kPacked) {
-        if (packed.type != type) continue;
-        if (packed.format != format && packed.other_format != format) return std::nullopt;
-        bytes_per_pixel = packed.bytes;
+void HostGl::sync_external_egl_context() {
+    if (!egl_context_probe_) return;
+    const std::uintptr_t cur = egl_context_probe_();
+    GlThreadState& tls = state(*this);
+    const std::uint64_t gen = runtime_report().egl_current_generation();
+    if (!tls.observed_ctx_valid) {
+        tls.observed_ctx_valid = true;
+        tls.observed_egl_ctx = cur;
+        tls.observed_egl_gen = gen;
+        return;
     }
-    if (bytes_per_pixel == 0) {
-        std::uint64_t component_bytes = 0;
-        switch (type) {
-        case 0x1400:  // GL_BYTE
-        case 0x1401:  // GL_UNSIGNED_BYTE
-            component_bytes = 1;
-            break;
-        case 0x1402:  // GL_SHORT
-        case 0x1403:  // GL_UNSIGNED_SHORT
-        case 0x140B:  // GL_HALF_FLOAT
-        // OES_texture_half_float gave the same type a different number, and engines still use it:
-        // Unity 4.5 probes for half-float support by uploading an 8x8 texture with it.
-        case 0x8D61:  // GL_HALF_FLOAT_OES
-            component_bytes = 2;
-            break;
-        case 0x1404:  // GL_INT
-        case 0x1405:  // GL_UNSIGNED_INT
-        case 0x1406:  // GL_FLOAT
-            component_bytes = 4;
-            break;
-        default:
-            return std::nullopt;
+    if (__builtin_expect(tls.observed_egl_ctx == cur, 1)) {
+        tls.observed_egl_gen = gen;
+        return;
+    }
+    tls.observed_egl_ctx = cur;
+    if (tls.ctx_egl_generation == gen || cur != egl_thread_bound_context()) {
+        runtime_report().note_egl_current(static_cast<std::uint64_t>(::syscall(SYS_gettid)));
+        runtime_.bump_gl_epoch();
+    }
+    tls.observed_egl_gen = runtime_report().egl_current_generation();
+    tls.filter_egl_generation = UINT64_MAX;
+    tls.ctx_egl_generation = UINT64_MAX;
+    tls.strings_egl_generation = UINT64_MAX;
+    tls.share_group_valid = false;
+    migrate_local_mappings(tls);
+}
+
+void HostGl::sync_external_egl_context_fast(std::uint64_t& egl_generation) {
+    if (!egl_context_probe_) return;
+    GlThreadState& tls = state(*this);
+    // When this thread's EGLContext was bound through HostEgl (not an external Java
+    // GLSurfaceView) and matches our last observed context at the same egl_current_generation,
+    // skip the per-call eglGetCurrentContext() probe on the fast path. Carrier::call entry
+    // (via flush_batch) and handle_host_call still probe unconditionally.
+    if (__builtin_expect(tls.observed_ctx_valid && tls.observed_egl_gen == egl_generation &&
+                             tls.observed_egl_ctx != 0 &&
+                             tls.observed_egl_ctx == egl_thread_bound_context(),
+                         1)) {
+        return;
+    }
+    sync_external_egl_context();
+    egl_generation = runtime_report().egl_current_generation();
+}
+
+void HostGl::current_context_and_share_group(std::uintptr_t& out_ctx,
+                                             std::uint64_t& out_group) const {
+    if (!egl_context_probe_) {
+        out_ctx = 0;
+        out_group = 0;
+        return;
+    }
+    GlThreadState& tls = state(*this);
+    const std::uint64_t gen = runtime_report().egl_current_generation();
+    std::uintptr_t ctx = 0;
+    if (__builtin_expect(tls.observed_ctx_valid && tls.observed_egl_gen == gen, 1)) {
+        ctx = tls.observed_egl_ctx;
+    } else {
+        ctx = egl_context_probe_();
+        if (gen != 0) {
+            tls.observed_ctx_valid = true;
+            tls.observed_egl_ctx = ctx;
+            tls.observed_egl_gen = gen;
         }
-        bytes_per_pixel = components * component_bytes;
     }
-
-    std::uint64_t row = 0;
-    if (!checked_multiply(static_cast<std::uint64_t>(width), bytes_per_pixel, row)) return std::nullopt;
-    if (height == 0 || row == 0) return 0;
-    const std::uint64_t align = static_cast<std::uint64_t>(alignment);
-    if (row > std::numeric_limits<std::uint64_t>::max() - (align - 1)) return std::nullopt;
-    const std::uint64_t stride = (row + align - 1) & ~(align - 1);
-    std::uint64_t preceding = 0;
-    if (!checked_multiply(static_cast<std::uint64_t>(height - 1), stride, preceding) ||
-        preceding > std::numeric_limits<std::uint64_t>::max() - row) {
-        return std::nullopt;
+    out_ctx = ctx;
+    if (ctx == 0) {
+        out_group = 0;
+        return;
     }
-    return preceding + row;
+    const std::uint64_t sg_epoch = egl_share_group_epoch();
+    if (__builtin_expect(tls.share_group_valid && tls.cached_share_group_ctx == ctx &&
+                             tls.cached_share_group_epoch == sg_epoch,
+                         1)) {
+        out_group = tls.cached_share_group;
+        return;
+    }
+    const std::uint64_t group = egl_share_group_for(ctx);
+    tls.cached_share_group_ctx = ctx;
+    tls.cached_share_group = group;
+    tls.cached_share_group_epoch = sg_epoch;
+    tls.share_group_valid = true;
+    out_group = group;
 }
 
 bool HostGl::thread_generation_matches(std::uint64_t egl_generation) const {
@@ -807,19 +1253,80 @@ bool HostGl::check_and_update_thread_generation(std::uint64_t egl_generation) {
         gl_threads_seen_.fetch_add(1, std::memory_order_relaxed);
     }
     current.sampled_egl_generation = egl_generation;
+    if (multi_thread_gl_active() || multi_context_gl_active()) {
+        migrate_local_mappings(current);
+    }
     return true;
 }
 
+GlContextState& gl_current_context_state(const HostGl& host) {
+    return ctx_state(host);
+}
+
+void gl_ctx_note_pixel_store(GlContextState& current, GLenum pname, GLint param) {
+    switch (pname) {
+    case kGlPackAlignment:
+        if (param == 1 || param == 2 || param == 4 || param == 8) {
+            current.pack_store.alignment = param;
+        }
+        break;
+    case kGlPackRowLength:
+        if (param >= 0) current.pack_store.row_length = param;
+        break;
+    case kGlPackSkipRows:
+        if (param >= 0) current.pack_store.skip_rows = param;
+        break;
+    case kGlPackSkipPixels:
+        if (param >= 0) current.pack_store.skip_pixels = param;
+        break;
+    case kGlUnpackAlignment:
+        if (param == 1 || param == 2 || param == 4 || param == 8) {
+            current.unpack_store.alignment = param;
+        }
+        break;
+    case kGlUnpackRowLength:
+        if (param >= 0) current.unpack_store.row_length = param;
+        break;
+    case kGlUnpackSkipRows:
+        if (param >= 0) current.unpack_store.skip_rows = param;
+        break;
+    case kGlUnpackSkipPixels:
+        if (param >= 0) current.unpack_store.skip_pixels = param;
+        break;
+    case kGlUnpackImageHeight:
+        if (param >= 0) current.unpack_store.image_height = param;
+        break;
+    case kGlUnpackSkipImages:
+        if (param >= 0) current.unpack_store.skip_images = param;
+        break;
+    default:
+        break;
+    }
+}
+
 void HostGl::note_pixel_store(GLenum pname, GLint param) {
-    if (param != 1 && param != 2 && param != 4 && param != 8) return;
-    GlThreadState& current = state(*this);
-    if (pname == kGlPackAlignment) current.pack_alignment = param;
-    if (pname == kGlUnpackAlignment) current.unpack_alignment = param;
+    gl_ctx_note_pixel_store(ctx_state(*this), pname, param);
 }
 
 namespace {
 
-void evict_buffer_mapping(HostGl& host, GLuint id);
+void evict_buffer_mapping(HostGl& host, std::uintptr_t egl_ctx, std::uint64_t share_group, GLuint id);
+void erase_host_mappings(std::uint64_t host_id);
+void erase_context_mappings(std::uintptr_t egl_ctx, std::uint64_t share_group, bool group_empty);
+BufferMappingKey make_buffer_mapping_key(std::uint64_t host_id, std::uintptr_t egl_ctx,
+                                         std::uint64_t share_group, GLuint bound, GLenum target);
+BufferMappingKey mapping_key_for_context(HostGl& host, std::uintptr_t ctx,
+                                         std::uint64_t share_group, GLenum target,
+                                         GLuint* bound_out = nullptr,
+                                         bool* binding_known_out = nullptr);
+bool take_mapping(HostGl& host, const BufferMappingKey& key, BufferMapping& mapping);
+
+std::uint64_t current_share_group(const HostGl& host) {
+    std::uintptr_t ctx = 0;
+    std::uint64_t group = 0;
+    host.current_context_and_share_group(ctx, group);
+    return group;
+}
 
 constexpr std::size_t kArrayBufferIndex = 0;
 constexpr std::size_t kElementArrayBufferIndex = 1;
@@ -840,30 +1347,314 @@ int buffer_target_index(GLenum target) {
     }
 }
 
-void sync_legacy_binding_fields(GlThreadState& current) {
+void sync_legacy_binding_fields(GlContextState& current) {
     current.array_buffer = current.bound_buffers[kArrayBufferIndex];
     current.element_array_buffer = current.bound_buffers[kElementArrayBufferIndex];
     current.pixel_pack_buffer = current.bound_buffers[kPixelPackBufferIndex];
     current.pixel_unpack_buffer = current.bound_buffers[kPixelUnpackBufferIndex];
 }
 
+void set_buffer_size_locked(HostGlStore& store, const SharedBufferKey& key, GLsizeiptr size) {
+    if (key.buffer_id == 0 || size < 0) return;
+    const auto [it, inserted] =
+        store.buffer_sizes.emplace(key, static_cast<std::uint64_t>(size));
+    if (inserted) {
+        g_total_buffer_size_count.fetch_add(1, std::memory_order_release);
+        g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+    } else if (it->second != static_cast<std::uint64_t>(size)) {
+        it->second = static_cast<std::uint64_t>(size);
+        g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+    }
+}
+
+std::optional<std::uint64_t> lookup_buffer_size(const HostGl& host, std::uint64_t share_group,
+                                                GLuint id) {
+    if (id == 0) return std::nullopt;
+    if (g_total_buffer_size_count.load(std::memory_order_acquire) == 0) return std::nullopt;
+    const std::uint64_t epoch = g_buffer_size_epoch.load(std::memory_order_acquire);
+    GlThreadState& tls = state(host);
+    auto& slot = tls.buffer_size_cache[static_cast<std::size_t>(id) &
+                                       (GlThreadState::kBufferSizeCacheSlots - 1u)];
+    if (__builtin_expect(slot.epoch == epoch && slot.share_group == share_group &&
+                             slot.buffer_id == id,
+                         1)) {
+        return slot.has_size ? std::optional<std::uint64_t>(slot.size) : std::nullopt;
+    }
+    std::optional<std::uint64_t> result;
+    {
+        std::lock_guard<std::mutex> lock(g_context_store_mutex);
+        const auto store_it = g_host_stores.find(host.id());
+        if (store_it != g_host_stores.end()) {
+            const auto it = store_it->second.buffer_sizes.find(SharedBufferKey{share_group, id});
+            if (it != store_it->second.buffer_sizes.end()) {
+                result = it->second;
+            }
+        }
+    }
+    slot.epoch = epoch;
+    slot.share_group = share_group;
+    slot.buffer_id = id;
+    slot.has_size = result.has_value();
+    slot.size = result.value_or(0);
+    return result;
+}
+
+bool maybe_has_ebo_shadow(GLuint id) {
+    if (id == 0) return false;
+    if (__builtin_expect(g_total_ebo_shadow_count.load(std::memory_order_acquire) == 0, 1)) {
+        return false;
+    }
+    const std::size_t bit = static_cast<std::size_t>(id) & (kEboShadowBitsetWords * 64u - 1u);
+    const std::uint64_t word = g_ebo_shadow_bitset[bit >> 6].load(std::memory_order_acquire);
+    return (word & (1ULL << (bit & 63u))) != 0;
+}
+
+void note_ebo_shadow_inserted_locked(HostGlStore& store, GLuint id) {
+    const std::size_t bit = static_cast<std::size_t>(id) & (kEboShadowBitsetWords * 64u - 1u);
+    g_ebo_shadow_bitset[bit >> 6].fetch_or(1ULL << (bit & 63u), std::memory_order_release);
+    store.ebo_shadow_count.fetch_add(1, std::memory_order_release);
+    g_total_ebo_shadow_count.fetch_add(1, std::memory_order_release);
+}
+
+void clear_ebo_shadow_bitset_all_locked() {
+    for (auto& word : g_ebo_shadow_bitset) {
+        word.store(0, std::memory_order_release);
+    }
+}
+
+void rebuild_ebo_shadow_bitset_locked() {
+    if (g_total_ebo_shadow_count.load(std::memory_order_relaxed) == 0) {
+        clear_ebo_shadow_bitset_all_locked();
+        return;
+    }
+    std::array<std::uint64_t, kEboShadowBitsetWords> bits{};
+    for (const auto& [_, s] : g_host_stores) {
+        for (const auto& [key, _bytes] : s.ebo_shadows) {
+            const std::size_t bit =
+                static_cast<std::size_t>(key.buffer_id) & (kEboShadowBitsetWords * 64u - 1u);
+            bits[bit >> 6] |= (1ULL << (bit & 63u));
+        }
+    }
+    for (std::size_t i = 0; i < kEboShadowBitsetWords; ++i) {
+        g_ebo_shadow_bitset[i].store(bits[i], std::memory_order_release);
+    }
+}
+
+void maybe_clear_ebo_shadow_bit_locked(GLuint id) {
+    const std::size_t total = g_total_ebo_shadow_count.load(std::memory_order_relaxed);
+    if (total == 0) {
+        clear_ebo_shadow_bitset_all_locked();
+        return;
+    }
+    if (total > 512) return;
+    const std::size_t target_bit =
+        static_cast<std::size_t>(id) & (kEboShadowBitsetWords * 64u - 1u);
+    for (const auto& [_, s] : g_host_stores) {
+        for (const auto& [key, _bytes] : s.ebo_shadows) {
+            const std::size_t bit =
+                static_cast<std::size_t>(key.buffer_id) & (kEboShadowBitsetWords * 64u - 1u);
+            if (bit == target_bit) return;
+        }
+    }
+    g_ebo_shadow_bitset[target_bit >> 6].fetch_and(~(1ULL << (target_bit & 63u)),
+                                                   std::memory_order_release);
+}
+
+void erase_ebo_shadow_locked(HostGlStore& store, const SharedBufferKey& key) {
+    const auto it = store.ebo_shadows.find(key);
+    if (it != store.ebo_shadows.end()) {
+        store.ebo_shadow_bytes -= it->second.size();
+        store.ebo_shadows.erase(it);
+        store.ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+        g_total_ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+        maybe_clear_ebo_shadow_bit_locked(key.buffer_id);
+    }
+}
+
+void set_ebo_shadow_locked(HostGlStore& store, const SharedBufferKey& key, GLsizeiptr size,
+                           const void* data, bool create_if_missing) {
+    const auto existing = store.ebo_shadows.find(key);
+    if (!create_if_missing && existing == store.ebo_shadows.end()) return;
+    if (size < 0 || static_cast<std::size_t>(size) > kMaxShadowedEboBytes) {
+        if (existing != store.ebo_shadows.end()) {
+            store.ebo_shadow_bytes -= existing->second.size();
+            store.ebo_shadows.erase(existing);
+            store.ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+            g_total_ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+            maybe_clear_ebo_shadow_bit_locked(key.buffer_id);
+        }
+        return;
+    }
+    const std::size_t new_size = static_cast<std::size_t>(size);
+    const bool already_present = (existing != store.ebo_shadows.end());
+    if (already_present) {
+        store.ebo_shadow_bytes -= existing->second.size();
+    }
+    bool evicted_any = false;
+    while (store.ebo_shadow_bytes + new_size > kMaxTotalEboShadowBytes &&
+           !store.ebo_shadows.empty()) {
+        auto victim = store.ebo_shadows.begin();
+        if (victim->first == key) {
+            ++victim;
+            if (victim == store.ebo_shadows.end()) break;
+        }
+        store.ebo_shadow_bytes -= victim->second.size();
+        store.ebo_shadows.erase(victim);
+        store.ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+        g_total_ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+        evicted_any = true;
+    }
+    if (store.ebo_shadow_bytes + new_size > kMaxTotalEboShadowBytes) {
+        if (already_present) {
+            store.ebo_shadows.erase(key);
+            store.ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+            g_total_ebo_shadow_count.fetch_sub(1, std::memory_order_release);
+            evicted_any = true;
+        }
+        if (evicted_any) rebuild_ebo_shadow_bitset_locked();
+        return;
+    }
+    std::vector<std::uint8_t>& buf = store.ebo_shadows[key];
+    buf.assign(new_size, 0);
+    if (data != nullptr && new_size > 0) {
+        std::memcpy(buf.data(), data, new_size);
+    }
+    store.ebo_shadow_bytes += new_size;
+    if (!already_present) {
+        note_ebo_shadow_inserted_locked(store, key.buffer_id);
+    }
+    if (evicted_any) {
+        rebuild_ebo_shadow_bitset_locked();
+    }
+}
+
+void set_ebo_shadow(std::uint64_t host_id, std::uint64_t share_group, GLuint id, GLsizeiptr size,
+                    const void* data, bool create_if_missing) {
+    if (id == 0) return;
+    if (!create_if_missing && !maybe_has_ebo_shadow(id)) return;
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    set_ebo_shadow_locked(g_host_stores[host_id], SharedBufferKey{share_group, id}, size, data,
+                          create_if_missing);
+}
+
+void update_ebo_shadow(std::uint64_t host_id, std::uint64_t share_group, GLuint id, GLintptr offset,
+                       GLsizeiptr size, const void* data) {
+    if (__builtin_expect(!g_client_arrays_ever_seen.load(std::memory_order_acquire), 1)) return;
+    if (id == 0 || offset < 0 || size <= 0 || data == nullptr) return;
+    if (!maybe_has_ebo_shadow(id)) return;
+    const SharedBufferKey key{share_group, id};
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    const auto store_it = g_host_stores.find(host_id);
+    if (store_it == g_host_stores.end()) return;
+    if (store_it->second.ebo_shadow_count.load(std::memory_order_relaxed) == 0) return;
+    const auto it = store_it->second.ebo_shadows.find(key);
+    if (it == store_it->second.ebo_shadows.end()) return;
+    const auto off = static_cast<std::size_t>(offset);
+    const auto len = static_cast<std::size_t>(size);
+    if (off <= it->second.size() && len <= it->second.size() - off) {
+        std::memcpy(it->second.data() + off, data, len);
+    } else {
+        erase_ebo_shadow_locked(store_it->second, key);
+    }
+}
+
+void erase_ebo_shadow(std::uint64_t host_id, std::uint64_t share_group, GLuint id) {
+    if (!maybe_has_ebo_shadow(id)) return;
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    const auto store_it = g_host_stores.find(host_id);
+    if (store_it == g_host_stores.end()) return;
+    if (store_it->second.ebo_shadow_count.load(std::memory_order_relaxed) == 0) return;
+    erase_ebo_shadow_locked(store_it->second, SharedBufferKey{share_group, id});
+}
+
 }  // namespace
 
-void HostGl::note_bind_buffer(GLenum target, GLuint buffer) {
-    GlThreadState& current = state(*this);
-    const int idx = buffer_target_index(target);
-    if (idx < 0) return;
-    current.bound_buffers[static_cast<std::size_t>(idx)] = buffer;
-    current.known_bindings |= static_cast<std::uint8_t>(1u << idx);
-    if (static_cast<std::size_t>(idx) == kElementArrayBufferIndex) {
-        current.vao_element_buffers[current.current_vao] = buffer;
+void gl_migrate_current_thread_mappings() {
+    migrate_local_mappings(t_state);
+}
+
+void gl_forget_egl_context(std::uintptr_t context) {
+    if (context == 0) return;
+    std::uint64_t share_group = 0;
+    bool group_empty = false;
+    egl_forget_context_share_group(context, share_group, group_empty);
+    {
+        std::lock_guard<std::mutex> lock(g_context_store_mutex);
+        std::size_t erased_shadows = 0;
+        std::size_t erased_sizes = 0;
+        for (auto& [_, store] : g_host_stores) {
+            store.contexts.erase(context);
+            if (group_empty) {
+                std::uint32_t store_erased = 0;
+                for (auto it = store.ebo_shadows.begin(); it != store.ebo_shadows.end();) {
+                    if (it->first.share_group == share_group) {
+                        store.ebo_shadow_bytes -= it->second.size();
+                        it = store.ebo_shadows.erase(it);
+                        ++store_erased;
+                    } else {
+                        ++it;
+                    }
+                }
+                if (store_erased > 0) {
+                    store.ebo_shadow_count.fetch_sub(store_erased, std::memory_order_release);
+                    erased_shadows += store_erased;
+                }
+                for (auto it = store.buffer_sizes.begin(); it != store.buffer_sizes.end();) {
+                    if (it->first.share_group == share_group) {
+                        it = store.buffer_sizes.erase(it);
+                        ++erased_sizes;
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        if (erased_shadows > 0) {
+            g_total_ebo_shadow_count.fetch_sub(erased_shadows, std::memory_order_release);
+            rebuild_ebo_shadow_bitset_locked();
+        }
+        if (erased_sizes > 0) {
+            g_total_buffer_size_count.fetch_sub(erased_sizes, std::memory_order_release);
+            g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+        }
     }
-    sync_legacy_binding_fields(current);
+    erase_context_mappings(context, share_group, group_empty);
+    g_context_evict_epoch.fetch_add(1, std::memory_order_release);
+}
+
+void gl_forget_host_contexts(std::uint64_t host_id) {
+    {
+        std::lock_guard<std::mutex> lock(g_context_store_mutex);
+        const auto it = g_host_stores.find(host_id);
+        if (it != g_host_stores.end()) {
+            const std::size_t erased_shadows = it->second.ebo_shadows.size();
+            const std::size_t erased_sizes = it->second.buffer_sizes.size();
+            g_host_stores.erase(it);
+            if (erased_shadows > 0) {
+                g_total_ebo_shadow_count.fetch_sub(erased_shadows, std::memory_order_release);
+                rebuild_ebo_shadow_bitset_locked();
+            }
+            if (erased_sizes > 0) {
+                g_total_buffer_size_count.fetch_sub(erased_sizes, std::memory_order_release);
+                g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+    erase_host_mappings(host_id);
+    g_context_evict_epoch.fetch_add(1, std::memory_order_release);
+}
+
+void HostGl::note_bind_buffer(GLenum target, GLuint buffer) {
+    gl_ctx_note_bind_buffer(ctx_state(*this), target, buffer);
 }
 
 void HostGl::note_delete_buffers(GLsizei n, const GLuint* buffers) {
     if (n <= 0 || buffers == nullptr) return;
-    GlThreadState& current = state(*this);
+    GlContextState& current = ctx_state(*this);
+    std::uintptr_t egl_ctx = 0;
+    std::uint64_t share_group = 0;
+    current_context_and_share_group(egl_ctx, share_group);
+    bool any_ebo_candidate = false;
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];
         if (id == 0) continue;
@@ -873,13 +1664,142 @@ void HostGl::note_delete_buffers(GLsizei n, const GLuint* buffers) {
                 current.known_bindings &= static_cast<std::uint8_t>(~(1u << slot));
             }
         }
+        if (current.vao0_ebo == id) current.vao0_ebo = 0;
         for (auto& [vao, ebo] : current.vao_element_buffers) {
             if (ebo == id) ebo = 0;
         }
-        evict_buffer_mapping(*this, id);
+        evict_buffer_mapping(*this, egl_ctx, share_group, id);
+        if (!any_ebo_candidate && maybe_has_ebo_shadow(id)) {
+            any_ebo_candidate = true;
+        }
+    }
+    const bool need_sizes = g_total_buffer_size_count.load(std::memory_order_acquire) > 0;
+    if (any_ebo_candidate || need_sizes) {
+        std::lock_guard<std::mutex> lock(g_context_store_mutex);
+        const auto store_it = g_host_stores.find(id_);
+        if (store_it != g_host_stores.end()) {
+            HostGlStore& store = store_it->second;
+            const bool store_has_ebos =
+                any_ebo_candidate && store.ebo_shadow_count.load(std::memory_order_relaxed) > 0;
+            std::size_t erased_sizes = 0;
+            for (GLsizei i = 0; i < n; ++i) {
+                const GLuint id = buffers[i];
+                if (id == 0) continue;
+                const SharedBufferKey key{share_group, id};
+                if (store_has_ebos) {
+                    erase_ebo_shadow_locked(store, key);
+                }
+                if (need_sizes && store.buffer_sizes.erase(key) > 0) {
+                    ++erased_sizes;
+                }
+            }
+            if (erased_sizes > 0) {
+                g_total_buffer_size_count.fetch_sub(erased_sizes, std::memory_order_release);
+                g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+            }
+        }
     }
     sync_legacy_binding_fields(current);
-    if (multi_thread_gl_active()) runtime_.bump_gl_delete_epoch();
+}
+
+void HostGl::note_buffer_data(GLenum target, GLsizeiptr size, const void* data) {
+    // Re-allocating a buffer's data store unmaps it per GLES 3.0 spec: evict any active
+    // bridge-side guest mirror before forwarding to the driver.
+    std::uintptr_t egl_ctx = 0;
+    std::uint64_t share_group = 0;
+    current_context_and_share_group(egl_ctx, share_group);
+    GLuint bound = 0;
+    bool binding_known = false;
+    const BufferMappingKey key =
+        mapping_key_for_context(*this, egl_ctx, share_group, target, &bound, &binding_known);
+    BufferMapping orphaned;
+    if (take_mapping(*this, key, orphaned)) {
+        release_mirror(orphaned.guest, orphaned.capacity);
+    }
+    if (binding_known && bound != 0) {
+        const SharedBufferKey buf_key{share_group, bound};
+        const bool is_ebo = (target == kGlElementArrayBuffer);
+        const bool shadow_enabled = g_client_arrays_ever_seen.load(std::memory_order_acquire);
+        const bool touch_ebo = shadow_enabled && (is_ebo || maybe_has_ebo_shadow(bound));
+        if (size >= 0 || touch_ebo) {
+            std::lock_guard<std::mutex> lock(g_context_store_mutex);
+            HostGlStore& store = g_host_stores[id_];
+            if (size >= 0) {
+                set_buffer_size_locked(store, buf_key, size);
+            }
+            if (touch_ebo) {
+                set_ebo_shadow_locked(store, buf_key, size, data, is_ebo);
+            }
+        }
+    }
+}
+
+void gl_ctx_note_buffer_sub_data(HostGl& host, const GlContextState& current, GLenum target,
+                                 GLintptr offset, GLsizeiptr size, const void* data) {
+    if (__builtin_expect(!g_client_arrays_ever_seen.load(std::memory_order_acquire) ||
+                             g_total_ebo_shadow_count.load(std::memory_order_acquire) == 0,
+                         1)) {
+        return;
+    }
+    if (offset < 0 || size <= 0 || data == nullptr) return;
+    const int idx = gl_buffer_target_index(target);
+    if (idx < 0 || (current.known_bindings & (1u << idx)) == 0) return;
+    const GLuint bound = current.bound_buffers[static_cast<std::size_t>(idx)];
+    if (maybe_has_ebo_shadow(bound)) {
+        update_ebo_shadow(host.id(), current_share_group(host), bound, offset, size, data);
+    }
+}
+
+void HostGl::note_buffer_sub_data(GLenum target, GLintptr offset, GLsizeiptr size,
+                                  const void* data) {
+    if (__builtin_expect(!g_client_arrays_ever_seen.load(std::memory_order_acquire) ||
+                             g_total_ebo_shadow_count.load(std::memory_order_acquire) == 0,
+                         1)) {
+        return;
+    }
+    gl_ctx_note_buffer_sub_data(*this, ctx_state(*this), target, offset, size, data);
+}
+
+void HostGl::note_copy_buffer_sub_data(GLenum read_target, GLenum write_target,
+                                       GLintptr read_offset, GLintptr write_offset,
+                                       GLsizeiptr size) {
+    if (__builtin_expect(!g_client_arrays_ever_seen.load(std::memory_order_acquire) ||
+                             g_total_ebo_shadow_count.load(std::memory_order_acquire) == 0,
+                         1)) {
+        return;
+    }
+    GLuint write_buf = 0;
+    if (!buffer_binding(write_target, write_buf) || !maybe_has_ebo_shadow(write_buf)) return;
+    GLuint read_buf = 0;
+    const bool have_read = buffer_binding(read_target, read_buf) && read_buf != 0;
+    const std::uint64_t share_group = current_share_group(*this);
+    const SharedBufferKey write_key{share_group, write_buf};
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    const auto store_it = g_host_stores.find(id_);
+    if (store_it == g_host_stores.end()) return;
+    if (store_it->second.ebo_shadow_count.load(std::memory_order_relaxed) == 0) return;
+    auto write_it = store_it->second.ebo_shadows.find(write_key);
+    if (write_it == store_it->second.ebo_shadows.end()) return;
+    if (!have_read || read_offset < 0 || write_offset < 0 || size < 0) {
+        erase_ebo_shadow_locked(store_it->second, write_key);
+        return;
+    }
+    const auto read_it = store_it->second.ebo_shadows.find(SharedBufferKey{share_group, read_buf});
+    if (read_it == store_it->second.ebo_shadows.end()) {
+        erase_ebo_shadow_locked(store_it->second, write_key);
+        return;
+    }
+    const auto roff = static_cast<std::size_t>(read_offset);
+    const auto woff = static_cast<std::size_t>(write_offset);
+    const auto len = static_cast<std::size_t>(size);
+    if (roff <= read_it->second.size() && len <= read_it->second.size() - roff &&
+        woff <= write_it->second.size() && len <= write_it->second.size() - woff) {
+        if (len > 0) {
+            std::memmove(write_it->second.data() + woff, read_it->second.data() + roff, len);
+        }
+    } else {
+        erase_ebo_shadow_locked(store_it->second, write_key);
+    }
 }
 
 void HostGl::invalidate_state_filter() {
@@ -888,37 +1808,31 @@ void HostGl::invalidate_state_filter() {
 }
 
 void HostGl::note_bind_vertex_array(GLuint array) {
-    GlThreadState& current = state(*this);
-    current.switch_vao_attributes(array);
-    const auto it = current.vao_element_buffers.find(array);
-    if (it != current.vao_element_buffers.end()) {
-        current.bound_buffers[kElementArrayBufferIndex] = it->second;
-    } else {
-        // A freshly bound unseen VAO starts with EBO 0, never the previous VAO's EBO.
-        current.bound_buffers[kElementArrayBufferIndex] = 0;
-    }
-    current.known_bindings |= static_cast<std::uint8_t>(1u << kElementArrayBufferIndex);
-    sync_legacy_binding_fields(current);
+    gl_ctx_note_bind_vertex_array(ctx_state(*this), array);
 }
 
 void HostGl::note_delete_vertex_arrays(GLsizei n, const GLuint* arrays) {
     if (n <= 0 || arrays == nullptr) return;
-    GlThreadState& current = state(*this);
+    GlThreadState& tls = state(*this);
+    GlContextState& current = ctx_state(*this);
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = arrays[i];
         if (id == 0) continue;
+        if (current.current_vao == id) {
+            // Switch back to VAO 0 without saving the deleted VAO back into vao_attributes.
+            current.switch_vao_attributes(0, false);
+            current.bound_buffers[kElementArrayBufferIndex] = current.vao0_ebo;
+            current.known_bindings |= static_cast<std::uint8_t>(1u << kElementArrayBufferIndex);
+            sync_legacy_binding_fields(current);
+            tls.current_vao_known = true;
+        }
         current.vao_element_buffers.erase(id);
         current.vao_attributes.erase(id);
-        if (current.current_vao == id) {
-            current.current_vao_known = true;
-            note_bind_vertex_array(0);
-        }
     }
-    if (multi_thread_gl_active()) runtime_.bump_gl_delete_epoch();
 }
 
 bool HostGl::buffer_binding(GLenum target, GLuint& buffer) const {
-    const GlThreadState& current = state(*this);
+    const GlContextState& current = ctx_state(*this);
     const int idx = buffer_target_index(target);
     if (idx < 0) return false;
     if ((current.known_bindings & (1u << idx)) == 0) return false;
@@ -926,25 +1840,124 @@ bool HostGl::buffer_binding(GLenum target, GLuint& buffer) const {
     return true;
 }
 
+GLuint HostGl::bound_array_buffer() const {
+    return ctx_state(*this).array_buffer;
+}
+
 GLuint HostGl::pixel_buffer(bool pack) const {
-    const GlThreadState& current = state(*this);
+    const GlContextState& current = ctx_state(*this);
     return pack ? current.pixel_pack_buffer : current.pixel_unpack_buffer;
 }
 
 void HostGl::note_vertex_attrib_enabled(GLuint index, bool enabled) {
-    GlThreadState& current = state(*this);
-    GlThreadState::Attribute& attribute = current.attribute_mut(index);
-    attribute.enabled = enabled;
-    current.refresh_client_flag(index, attribute);
+    gl_ctx_note_vertex_attrib_enabled(ctx_state(*this), index, enabled);
+}
+
+void HostGl::note_vertex_attrib_divisor(GLuint index, GLuint divisor) {
+    gl_ctx_note_vertex_attrib_divisor(ctx_state(*this), index, divisor);
+}
+
+void gl_ctx_note_gl1_client_active_texture(GlContextState& current, GLenum texture) {
+    if (texture < 0x84C0u || texture >= 0x84C0u + GlContextState::kGl1TexCoordUnits) return;
+    current.gl1_client_active_tex = texture - 0x84C0u;
+}
+
+void HostGl::note_gl1_client_active_texture(GLenum texture) {
+    gl_ctx_note_gl1_client_active_texture(ctx_state(*this), texture);
+}
+
+void gl_ctx_note_gl1_client_state(GlContextState& current, GLenum array, bool enabled) {
+    switch (array) {
+    case 0x8074:  // GL_VERTEX_ARRAY
+        current.gl1_vertex.enabled = enabled;
+        break;
+    case 0x8075:  // GL_NORMAL_ARRAY
+        current.gl1_normal.enabled = enabled;
+        break;
+    case 0x8076:  // GL_COLOR_ARRAY
+        current.gl1_color.enabled = enabled;
+        break;
+    case 0x8078:  // GL_TEXTURE_COORD_ARRAY
+        current.gl1_texcoords[current.gl1_client_active_tex].enabled = enabled;
+        break;
+    case 0x8B9C:  // GL_POINT_SIZE_ARRAY_OES
+        current.gl1_point_size.enabled = enabled;
+        break;
+    default:
+        return;
+    }
+    current.refresh_gl1_client_mask();
+}
+
+void HostGl::note_gl1_client_state(GLenum array, bool enabled) {
+    gl_ctx_note_gl1_client_state(ctx_state(*this), array, enabled);
+}
+
+void gl_ctx_note_gl1_array_pointer(GlContextState& current, Gl1ClientArrayKind kind, GLint size,
+                                   GLenum type, GLsizei stride, std::uint32_t guest_pointer,
+                                   GLuint buffer) {
+    GlContextState::Gl1ClientArray* target = nullptr;
+    switch (kind) {
+    case Gl1ClientArrayKind::Vertex: target = &current.gl1_vertex; break;
+    case Gl1ClientArrayKind::Normal: target = &current.gl1_normal; break;
+    case Gl1ClientArrayKind::Color: target = &current.gl1_color; break;
+    case Gl1ClientArrayKind::TexCoord:
+        target = &current.gl1_texcoords[current.gl1_client_active_tex];
+        break;
+    case Gl1ClientArrayKind::PointSize: target = &current.gl1_point_size; break;
+    }
+    if (target == nullptr) return;
+    target->defined = true;
+    target->size = size;
+    target->type = type;
+    target->stride = stride;
+    target->guest_pointer = guest_pointer;
+    target->buffer = buffer;
+    current.refresh_gl1_client_mask();
+}
+
+void HostGl::note_gl1_array_pointer(Gl1ClientArrayKind kind, GLint size, GLenum type,
+                                    GLsizei stride, std::uint32_t guest_pointer, GLuint buffer) {
+    gl_ctx_note_gl1_array_pointer(ctx_state(*this), kind, size, type, stride, guest_pointer,
+                                  buffer);
+}
+
+std::uint32_t HostGl::gl1_array_pointer(Gl1ClientArrayKind kind) const {
+    const GlContextState& current = ctx_state(*this);
+    switch (kind) {
+    case Gl1ClientArrayKind::Vertex: return current.gl1_vertex.guest_pointer;
+    case Gl1ClientArrayKind::Normal: return current.gl1_normal.guest_pointer;
+    case Gl1ClientArrayKind::Color: return current.gl1_color.guest_pointer;
+    case Gl1ClientArrayKind::TexCoord:
+        return current.gl1_texcoords[current.gl1_client_active_tex].guest_pointer;
+    case Gl1ClientArrayKind::PointSize: return current.gl1_point_size.guest_pointer;
+    }
+    return 0;
 }
 
 GLint HostGl::pixel_alignment(bool pack) const {
-    const GlThreadState& current = state(*this);
-    return pack ? current.pack_alignment : current.unpack_alignment;
+    const GlContextState& current = ctx_state(*this);
+    return pack ? current.pack_store.alignment : current.unpack_store.alignment;
 }
 
 void HostGl::invalidate_uniforms(GLuint program) {
-    state(*this).uniforms.erase(program);
+    ctx_state(*this).uniforms.erase(program);
+    // Notify guest libGLESv2_cache.c (prog_delete_epoch) so glLinkProgram / glProgramBinary /
+    // glDeleteProgram invalidate per-program vec4 uniform caches across all threads.
+    runtime_.bump_gl_delete_epoch();
+}
+
+std::optional<std::uint32_t> HostGl::find_guest_string(std::string_view text) const {
+    std::lock_guard<std::mutex> lock(string_pool_mutex_);
+    const auto found = guest_string_pool_.find(std::string(text));
+    if (found == guest_string_pool_.end()) return std::nullopt;
+    return found->second;
+}
+
+std::uint32_t HostGl::intern_guest_string(std::string_view text, std::uint32_t address) {
+    std::lock_guard<std::mutex> lock(string_pool_mutex_);
+    const auto [it, _] = guest_string_pool_.emplace(std::string(text), address);
+    return it->second;
 }
 
 namespace {
@@ -1060,15 +2073,17 @@ bool HostGl::try_skip_redundant_call(std::uint32_t index, GuestThread& thread, s
     case ZB_GL_HC_glBindVertexArrayOES: {
         GlThreadState& current = state(*this);
         ensure_filter_epoch(current, egl_generation);
-        if (current.current_vao_known && current.current_vao == thread.regs()[0]) return true;
+        const GlContextState& ctx = ctx_state(*this);
+        if (current.current_vao_known && ctx.current_vao == thread.regs()[0]) return true;
         break;
     }
     case ZB_GL_HC_glBindBuffer: {
         GlThreadState& current = state(*this);
         ensure_filter_epoch(current, egl_generation);
+        const GlContextState& ctx = ctx_state(*this);
         const int idx = buffer_target_index(thread.regs()[0]);
-        if (idx >= 0 && (current.known_bindings & (1u << idx)) != 0 &&
-            current.bound_buffers[static_cast<std::size_t>(idx)] == thread.regs()[1]) {
+        if (idx >= 0 && (ctx.known_bindings & (1u << idx)) != 0 &&
+            ctx.bound_buffers[static_cast<std::size_t>(idx)] == thread.regs()[1]) {
             return true;
         }
         break;
@@ -1116,6 +2131,15 @@ bool HostGl::try_skip_redundant_call(std::uint32_t index, GuestThread& thread, s
     return false;
 }
 
+void HostGl::note_after_gl1_dispatch(std::uint32_t index) {
+    GlThreadState& current = state(*this);
+    if (index == ZB_GL1_HC_glDepthRangex) {
+        current.scalar_states[9].known = false;
+    } else if (index == ZB_GL1_HC_glClearColorx) {
+        current.scalar_states[10].known = false;
+    }
+}
+
 void HostGl::note_after_dispatch(std::uint32_t index, Call& call, std::uint64_t egl_generation) {
     if (!call.valid()) return;
     switch (index) {
@@ -1143,7 +2167,6 @@ void HostGl::note_after_dispatch(std::uint32_t index, Call& call, std::uint64_t 
         if (current.current_program_known && current.current_program == call.scalar<GLuint>(0)) {
             current.current_program_known = false;
         }
-        if (multi_thread_gl_active()) runtime_.bump_gl_delete_epoch();
         break;
     }
     case ZB_GL_HC_glBindVertexArray:
@@ -1185,7 +2208,6 @@ void HostGl::note_after_dispatch(std::uint32_t index, Call& call, std::uint64_t 
                 current.bound_texture_known[unit] = mask;
             }
         }
-        if (multi_thread_gl_active()) runtime_.bump_gl_delete_epoch();
         break;
     }
     case ZB_GL_HC_glEnable:
@@ -1235,7 +2257,7 @@ constexpr std::size_t kMaxPooledMirrorBlock = 4u << 20;
 
 void compute_mirror_window(std::size_t size, std::size_t& request_size, std::size_t& max_acceptable) {
     request_size = size;
-    if (size <= (1u << 20)) {
+    if (size <= kMaxPooledMirrorBlock) {
         request_size = std::bit_ceil(std::max<std::size_t>(size, 256));
     }
     max_acceptable = std::max<std::size_t>(request_size * 2, 4096);
@@ -1269,7 +2291,7 @@ std::optional<std::uint32_t> HostGl::acquire_mirror(std::size_t size, std::size_
     if (size == 0 || size > UINT32_MAX) return std::nullopt;
     if (allocator_) return allocator_(size);
 
-    // Bucket allocations <= 1 MiB to power-of-two sizes so repeated map/unmap cycles
+    // Bucket allocations <= 4 MiB to power-of-two sizes so repeated map/unmap cycles
     // reuse pooled guest allocations without re-entering guest malloc/free.
     std::size_t request_size = 0;
     std::size_t max_acceptable = 0;
@@ -1342,22 +2364,36 @@ bool HostGl::can_fast_map_buffer_range(GuestThread& thread) const {
     std::size_t request_size = 0;
     std::size_t max_acceptable = 0;
     compute_mirror_window(size, request_size, max_acceptable);
-    const GlThreadState& current = state(*this);
-    return find_local_mirror_index(current, size, max_acceptable) < current.local_mirror_pool.size();
-}
-
-bool HostGl::can_fast_unmap_buffer(GuestThread& thread) const {
-    if (allocator_) return false;
-    const GLenum target = static_cast<GLenum>(thread.regs()[0]);
-    GLuint bound = 0;
-    if (!buffer_binding(target, bound)) return false;
-    const std::uint64_t key =
-        bound > 0 ? ((std::uint64_t{1} << 32) | static_cast<std::uint64_t>(bound))
-                  : static_cast<std::uint64_t>(target);
-    const GlThreadState& current = state(*this);
-    for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
-        if (current.local_mappings[i].key == key) {
-            return can_push_local_mirror(current, current.local_mappings[i].mapping.capacity);
+    GlThreadState& current = state(*this);
+    if (find_local_mirror_index(current, size, max_acceptable) < current.local_mirror_pool.size()) {
+        return true;
+    }
+    // Check the shared mirror pool (used across threads/contexts) and stage one matching block
+    // into the thread-local pool so acquire_mirror() is guaranteed to hit without guest malloc
+    // re-entry or TOCTOU races.
+    const auto& pool = mirror_pool_state_;
+    if (pool && pool->bytes_approx.load(std::memory_order_relaxed) >= size) {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        std::size_t best_idx = pool->blocks.size();
+        for (std::size_t i = 0; i < pool->blocks.size(); ++i) {
+            const MirrorBlock& b = pool->blocks[i];
+            if (b.capacity >= size && b.capacity <= max_acceptable &&
+                can_push_local_mirror(current, b.capacity)) {
+                if (best_idx == pool->blocks.size() || b.capacity < pool->blocks[best_idx].capacity) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx < pool->blocks.size()) {
+            const MirrorBlock chosen = pool->blocks[best_idx];
+            pool->blocks[best_idx] = pool->blocks.back();
+            pool->blocks.pop_back();
+            pool->bytes -= chosen.capacity;
+            pool->bytes_approx.store(pool->bytes, std::memory_order_relaxed);
+            current.local_mirror_pool.push_back(
+                GlThreadState::ThreadMirrorBlock{chosen.address, chosen.capacity});
+            current.local_mirror_pool_bytes += chosen.capacity;
+            return true;
         }
     }
     return false;
@@ -1371,7 +2407,7 @@ void HostGl::free_guest(std::uint32_t address) {
 }
 
 std::optional<std::uint64_t> HostGl::uniform_elements(GLuint program, GLint location) {
-    GlThreadState& current = state(*this);
+    GlContextState& current = ctx_state(*this);
     auto cached = current.uniforms.find(program);
     if (cached == current.uniforms.end()) {
         std::unordered_map<GLint, std::uint64_t> locations;
@@ -1435,7 +2471,7 @@ bool zbgl_manual_glTexImage2D(HostGl& host, HostGl::Call& call) {
     const GLenum type = call.scalar<GLenum>(7);
     void* pixels = nullptr;
     if (!pixel_pointer(host, call, false, format, type, width, height, 1,
-                       host.pixel_alignment(false), 8, kPageRead, pixels)) return true;
+                       false, 8, kPageRead, pixels)) return true;
     host.backend().glTexImage2D(target, level, internalformat, width, height, border,
                                 format, type, pixels);
     return true;
@@ -1452,7 +2488,7 @@ bool zbgl_manual_glTexSubImage2D(HostGl& host, HostGl::Call& call) {
     const GLenum type = call.scalar<GLenum>(7);
     void* pixels = nullptr;
     if (!pixel_pointer(host, call, false, format, type, width, height, 1,
-                       host.pixel_alignment(false), 8, kPageRead, pixels)) return true;
+                       false, 8, kPageRead, pixels)) return true;
     host.backend().glTexSubImage2D(target, level, xoffset, yoffset, width, height,
                                    format, type, pixels);
     return true;
@@ -1467,7 +2503,7 @@ bool zbgl_manual_glReadPixels(HostGl& host, HostGl::Call& call) {
     const GLenum type = call.scalar<GLenum>(5);
     void* pixels = nullptr;
     if (!pixel_pointer(host, call, true, format, type, width, height, 1,
-                       host.pixel_alignment(true), 6, kPageRead | kPageWrite, pixels)) return true;
+                       false, 6, kPageRead | kPageWrite, pixels)) return true;
     host.backend().glReadPixels(x, y, width, height, format, type, pixels);
     return true;
 }
@@ -1548,8 +2584,10 @@ bool zbgl_manual_glGetString(HostGl& host, HostGl::Call& call) {
         return true;
     }
     const std::string_view raw(reinterpret_cast<const char*>(source), length);
-    const std::optional<std::string> clamped = clamp_gl_version_string(name, raw);
-    if (const std::uint32_t address = answer_with_string(host, call, clamped ? *clamped : raw)) {
+    const std::optional<std::string> clamped = clamp_gl_version_string(host, name, raw);
+    const std::string_view reported = clamped ? std::string_view(*clamped) : raw;
+    if (name == kGlVersion) note_reported_version(host, reported);
+    if (const std::uint32_t address = answer_with_string(host, call, reported)) {
         current.strings[name] = address;
     }
     return true;
@@ -1567,6 +2605,10 @@ bool zbgl_manual_glShaderSource(HostGl& host, HostGl::Call& call) {
         call.pointer<const std::uint32_t>(2, items, kPageRead);
     const GLint* lengths = call.pointer<const GLint>(3, items, kPageRead);
     if (!call.valid()) return true;
+    if (items != 0 && guest_sources == nullptr) {
+        call.fail(kGlInvalidValue, "shader source array pointer is null");
+        return true;
+    }
 
     std::vector<const GLchar*> sources(static_cast<std::size_t>(items));
     for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -1593,8 +2635,8 @@ bool zbgl_manual_glShaderSource(HostGl& host, HostGl::Call& call) {
 
 bool zbgl_manual_glVertexAttribPointer(HostGl& host, HostGl::Call& call) {
     const GLuint index = call.scalar<GLuint>(0);
-    GlThreadState& current = state(host);
-    GlThreadState::Attribute& attribute = current.attribute_mut(index);
+    GlContextState& current = ctx_state(host);
+    GlContextState::Attribute& attribute = current.attribute_mut(index);
     attribute.defined = true;
     attribute.size = call.scalar<GLint>(1);
     attribute.type = call.scalar<GLenum>(2);
@@ -1616,22 +2658,8 @@ bool zbgl_manual_glVertexAttribPointer(HostGl& host, HostGl::Call& call) {
 void HostGl::apply_batched_vertex_attrib_pointer(GLuint index, GLint size, GLenum type,
                                                  GLboolean normalized, GLsizei stride,
                                                  std::uint32_t pointer) {
-    GlThreadState& current = state(*this);
-    GlThreadState::Attribute& attribute = current.attribute_mut(index);
-    attribute.defined = true;
-    attribute.size = size;
-    attribute.type = type;
-    attribute.normalized = normalized;
-    attribute.stride = stride;
-    attribute.guest_pointer = pointer;
-    attribute.integer = false;
-    attribute.buffer = current.array_buffer;
-    current.refresh_client_flag(index, attribute);
-    if (attribute.buffer != 0) {
-        backend_.glVertexAttribPointer(
-            index, size, type, normalized, stride,
-            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(pointer)));
-    }
+    gl_ctx_apply_batched_vertex_attrib_pointer(backend_, ctx_state(*this), index, size, type,
+                                               normalized, stride, pointer);
 }
 
 bool zbgl_manual_glDrawArrays(HostGl& host, HostGl::Call& call) {
@@ -1650,19 +2678,76 @@ bool zbgl_manual_glDrawArrays(HostGl& host, HostGl::Call& call) {
     return true;
 }
 
+namespace {
+
+std::uint64_t scan_max_element_index(const std::uint8_t* indices, GLsizei count,
+                                     std::uint64_t index_size) {
+    if (index_size == 1) {
+        std::uint8_t max8 = 0;
+        for (GLsizei i = 0; i < count; ++i) max8 = std::max(max8, indices[i]);
+        return max8;
+    }
+    if (index_size == 2) {
+        std::uint16_t max16 = 0;
+        for (GLsizei i = 0; i < count; ++i) {
+            std::uint16_t value16;
+            std::memcpy(&value16, indices + static_cast<std::size_t>(i) * 2, sizeof(value16));
+            max16 = std::max(max16, value16);
+        }
+        return max16;
+    }
+    std::uint32_t max32 = 0;
+    for (GLsizei i = 0; i < count; ++i) {
+        std::uint32_t value32;
+        std::memcpy(&value32, indices + static_cast<std::size_t>(i) * 4, sizeof(value32));
+        max32 = std::max(max32, value32);
+    }
+    return max32;
+}
+
+bool find_mapping(HostGl& host, const BufferMappingKey& key, BufferMapping& mapping);
+
+bool lookup_shadowed_ebo_max_index(std::uint64_t host_id, std::uint64_t share_group, GLuint ebo,
+                                   std::uint32_t byte_offset, GLsizei count,
+                                   std::uint64_t index_size, std::uint64_t& max_index_out) {
+    if (!maybe_has_ebo_shadow(ebo)) return false;
+    std::lock_guard<std::mutex> lock(g_context_store_mutex);
+    const auto store_it = g_host_stores.find(host_id);
+    if (store_it == g_host_stores.end()) return false;
+    if (store_it->second.ebo_shadow_count.load(std::memory_order_relaxed) == 0) return false;
+    const auto shadow_it = store_it->second.ebo_shadows.find(SharedBufferKey{share_group, ebo});
+    if (shadow_it == store_it->second.ebo_shadows.end()) return false;
+    std::uint64_t bytes = 0;
+    if (!checked_multiply(static_cast<std::uint64_t>(count), index_size, bytes)) return false;
+    if (static_cast<std::uint64_t>(byte_offset) > shadow_it->second.size() ||
+        bytes > shadow_it->second.size() - static_cast<std::uint64_t>(byte_offset)) {
+        return false;
+    }
+    max_index_out = scan_max_element_index(shadow_it->second.data() + byte_offset, count, index_size);
+    return true;
+}
+
+}  // namespace
+
 // Shared by glDrawElements, glDrawElementsInstanced and glDrawRangeElements: the indices
 // argument is a guest pointer when no element array buffer is bound and a buffer offset when one
 // is, and any enabled client array is materialized for the index range that will be read.
 // Returns false when the call was rejected.
 bool prepare_elements(HostGl& host, HostGl::Call& call, GLsizei count, GLenum type,
-                      std::uint32_t guest_indices, const void*& driver_indices) {
+                      std::uint32_t guest_indices, const void*& driver_indices,
+                      GLsizei instancecount = 1) {
     if (count < 0) {
         call.fail(kGlInvalidOperation, "element count is negative");
         return false;
     }
-    GlThreadState& current = state(host);
+    GlContextState& current = ctx_state(host);
     const bool has_client_arrays =
-        current.fast_client_mask != 0 || current.overflow_client_count != 0;
+        current.fast_client_mask != 0 || current.overflow_client_count != 0 ||
+        current.gl1_client_mask != 0;
+    if (__builtin_expect(has_client_arrays, 0) &&
+        !g_client_arrays_ever_seen.load(std::memory_order_relaxed)) {
+        g_client_arrays_ever_seen.store(true, std::memory_order_release);
+    }
     driver_indices = nullptr;
     std::uint64_t max_index = 0;
     if (current.element_array_buffer == 0) {
@@ -1680,34 +2765,79 @@ bool prepare_elements(HostGl& host, HostGl::Call& call, GLsizei count, GLenum ty
             return false;
         }
         driver_indices = indices;
-        if (!has_client_arrays) return true;
-        if (index_size == 1) {
-            std::uint8_t max8 = 0;
-            for (GLsizei i = 0; i < count; ++i) max8 = std::max(max8, indices[i]);
-            max_index = max8;
-        } else if (index_size == 2) {
-            std::uint16_t max16 = 0;
-            for (GLsizei i = 0; i < count; ++i) {
-                std::uint16_t value16;
-                std::memcpy(&value16, indices + static_cast<std::size_t>(i) * 2, sizeof(value16));
-                max16 = std::max(max16, value16);
-            }
-            max_index = max16;
-        } else {
-            std::uint32_t max32 = 0;
-            for (GLsizei i = 0; i < count; ++i) {
-                std::uint32_t value32;
-                std::memcpy(&value32, indices + static_cast<std::size_t>(i) * 4, sizeof(value32));
-                max32 = std::max(max32, value32);
-            }
-            max_index = max32;
-        }
+        if (!has_client_arrays || instancecount <= 0) return true;
+        if (count > 0) max_index = scan_max_element_index(indices, count, index_size);
     } else {
         driver_indices = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guest_indices));
-        if (!has_client_arrays) return true;
-        if (count > 0) max_index = static_cast<std::uint64_t>(count - 1);
+        if (!has_client_arrays || instancecount <= 0) return true;
+        if (count > 0) {
+            const std::uint64_t index_size = element_index_bytes(type);
+            if (index_size == 0) {
+                call.fail(kGlInvalidOperation, "element index type is invalid");
+                return false;
+            }
+            std::uintptr_t egl_ctx = 0;
+            std::uint64_t share_group = 0;
+            host.current_context_and_share_group(egl_ctx, share_group);
+            if (!lookup_shadowed_ebo_max_index(host.id(), share_group, current.element_array_buffer,
+                                               guest_indices, count, index_size, max_index)) {
+                std::uint64_t bytes = 0;
+                std::uint64_t range_end = 0;
+                if (!checked_multiply(static_cast<std::uint64_t>(count), index_size, bytes) ||
+                    !checked_add(static_cast<std::uint64_t>(guest_indices), bytes, range_end)) {
+                    call.fail(kGlInvalidValue, "element index range overflowed");
+                    return false;
+                }
+                const std::optional<std::uint64_t> tracked_size =
+                    lookup_buffer_size(host, share_group, current.element_array_buffer);
+                if (tracked_size && range_end > *tracked_size) {
+                    call.fail(kGlInvalidOperation, "element buffer range exceeds buffer size");
+                    return false;
+                }
+                // For an unshadowed EBO (e.g. uploaded on GL_ARRAY_BUFFER / GL_COPY_WRITE_BUFFER
+                // and later bound to GL_ELEMENT_ARRAY_BUFFER), read back the index range via
+                // glMapBufferRange(GL_MAP_READ_BIT) so client-side vertex arrays are validated
+                // against the true maximum index instead of risking an OOB read into PROT_NONE.
+                bool resolved_from_host = false;
+                BufferMapping active_map;
+                const BufferMappingKey ebo_key = make_buffer_mapping_key(
+                    host.id(), egl_ctx, share_group, current.element_array_buffer,
+                    kGlElementArrayBuffer);
+                if (!find_mapping(host, ebo_key, active_map) && bytes > 0 &&
+                    bytes <= kMaxShadowedEboBytes && is_gles3_or_higher(host).value_or(true)) {
+                    if (tracked_size && *tracked_size > 0 &&
+                        *tracked_size <= kMaxShadowedEboBytes) {
+                        if (const void* full = host.backend().glMapBufferRange(
+                                kGlElementArrayBuffer, 0, static_cast<GLsizeiptr>(*tracked_size),
+                                kGlMapRead)) {
+                            const auto* full_bytes = static_cast<const std::uint8_t*>(full);
+                            set_ebo_shadow(host.id(), share_group, current.element_array_buffer,
+                                           static_cast<GLsizeiptr>(*tracked_size), full_bytes,
+                                           true);
+                            max_index = scan_max_element_index(full_bytes + guest_indices, count,
+                                                               index_size);
+                            host.backend().glUnmapBuffer(kGlElementArrayBuffer);
+                            resolved_from_host = true;
+                        }
+                    } else if (const void* mapped = host.backend().glMapBufferRange(
+                                   kGlElementArrayBuffer, static_cast<GLintptr>(guest_indices),
+                                   static_cast<GLsizeiptr>(bytes), kGlMapRead)) {
+                        max_index = scan_max_element_index(static_cast<const std::uint8_t*>(mapped),
+                                                           count, index_size);
+                        host.backend().glUnmapBuffer(kGlElementArrayBuffer);
+                        resolved_from_host = true;
+                    }
+                }
+                if (!resolved_from_host) {
+                    max_index = static_cast<std::uint64_t>(count - 1);
+                }
+            }
+        }
     }
-    if (count > 0 && !materialize_client_arrays(host, call, 0, max_index)) return false;
+    if (count > 0 && instancecount > 0 &&
+        !materialize_client_arrays(host, call, 0, max_index, instancecount)) {
+        return false;
+    }
     return true;
 }
 
@@ -1723,13 +2853,13 @@ bool zbgl_manual_glDrawElements(HostGl& host, HostGl::Call& call) {
     return true;
 }
 
-void HostGl::apply_batched_draw_arrays(GuestThread& thread, GLenum mode, GLint first,
-                                       GLsizei count) {
-    const GlThreadState& current = state(*this);
+void gl_ctx_apply_batched_draw_arrays(HostGl& host, const GlContextState& current,
+                                      GuestThread& thread, GLenum mode, GLint first,
+                                      GLsizei count) {
     if (__builtin_expect(first >= 0 && count >= 0 && current.fast_client_mask == 0 &&
-                             current.overflow_client_count == 0,
+                             current.overflow_client_count == 0 && current.gl1_client_mask == 0,
                          1)) {
-        backend_.glDrawArrays(mode, first, count);
+        host.backend().glDrawArrays(mode, first, count);
         return;
     }
     auto& regs = thread.regs();
@@ -1738,22 +2868,27 @@ void HostGl::apply_batched_draw_arrays(GuestThread& thread, GLenum mode, GLint f
     regs[1] = static_cast<std::uint32_t>(first);
     regs[2] = static_cast<std::uint32_t>(count);
     regs[3] = 0;
-    Call call(*this, thread, ZB_GL_HC_glDrawArrays);
-    zbgl_manual_glDrawArrays(*this, call);
+    HostGl::Call call(host, thread, ZB_GL_HC_glDrawArrays);
+    zbgl_manual_glDrawArrays(host, call);
     regs[0] = saved[0];
     regs[1] = saved[1];
     regs[2] = saved[2];
     regs[3] = saved[3];
 }
 
-void HostGl::apply_batched_draw_elements(GuestThread& thread, GLenum mode, GLsizei count,
-                                         GLenum type, std::uint32_t guest_indices) {
-    const GlThreadState& current = state(*this);
+void HostGl::apply_batched_draw_arrays(GuestThread& thread, GLenum mode, GLint first,
+                                       GLsizei count) {
+    gl_ctx_apply_batched_draw_arrays(*this, ctx_state(*this), thread, mode, first, count);
+}
+
+void gl_ctx_apply_batched_draw_elements(HostGl& host, const GlContextState& current,
+                                        GuestThread& thread, GLenum mode, GLsizei count,
+                                        GLenum type, std::uint32_t guest_indices) {
     if (__builtin_expect(count >= 0 && current.element_array_buffer != 0 &&
                              current.fast_client_mask == 0 &&
-                             current.overflow_client_count == 0,
+                             current.overflow_client_count == 0 && current.gl1_client_mask == 0,
                          1)) {
-        backend_.glDrawElements(
+        host.backend().glDrawElements(
             mode, count, type,
             reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guest_indices)));
         return;
@@ -1764,12 +2899,18 @@ void HostGl::apply_batched_draw_elements(GuestThread& thread, GLenum mode, GLsiz
     regs[1] = static_cast<std::uint32_t>(count);
     regs[2] = static_cast<std::uint32_t>(type);
     regs[3] = guest_indices;
-    Call call(*this, thread, ZB_GL_HC_glDrawElements);
-    zbgl_manual_glDrawElements(*this, call);
+    HostGl::Call call(host, thread, ZB_GL_HC_glDrawElements);
+    zbgl_manual_glDrawElements(host, call);
     regs[0] = saved[0];
     regs[1] = saved[1];
     regs[2] = saved[2];
     regs[3] = saved[3];
+}
+
+void HostGl::apply_batched_draw_elements(GuestThread& thread, GLenum mode, GLsizei count,
+                                         GLenum type, std::uint32_t guest_indices) {
+    gl_ctx_apply_batched_draw_elements(*this, ctx_state(*this), thread, mode, count, type,
+                                       guest_indices);
 }
 
 bool zbgl_manual_glGetVertexAttribPointerv(HostGl& host, HostGl::Call& call) {
@@ -1781,7 +2922,7 @@ bool zbgl_manual_glGetVertexAttribPointerv(HostGl& host, HostGl::Call& call) {
         call.fail(kGlInvalidValue, "vertex attribute pointer output is null");
         return true;
     }
-    const GlThreadState::Attribute* found = state(host).find_attribute(index);
+    const GlContextState::Attribute* found = ctx_state(host).find_attribute(index);
     *pointer = found == nullptr ? 0 : found->guest_pointer;
     return true;
 }
@@ -1843,12 +2984,38 @@ std::uint64_t argument64(HostGl::Call& call, unsigned low) {
 
 // A guest mirror of a host-mapped buffer range: the driver's mapped memory lives outside the
 // guest address space, so glMapBufferRange hands the guest a copy of the range and
-// glUnmapBuffer writes it back. Keyed by the bound GL buffer object ID when non-zero (so two
-// buffers bound in turn to e.g. GL_COPY_WRITE_BUFFER or unmapped via another target do not
-// collide), falling back to the target enum only when no binding ID is reported.
-std::mutex mapping_mutex;
-std::unordered_map<std::uint64_t, BufferMapping> mappings;
+// glUnmapBuffer writes it back. Keyed by (host_id, share_group, buffer_id) when non-zero so
+// shared EGL contexts share buffer mappings while unshared contexts never collide, falling back
+// to (host_id, egl_ctx, target) only when no binding ID is reported.
+struct MappingTable {
+    std::mutex mutex;
+    std::unordered_map<BufferMappingKey, BufferMapping, BufferMappingKeyHash> entries;
+};
+
+MappingTable& mapping_table() {
+    // Intentionally leaked process-lifetime singleton so GlThreadState::~GlThreadState() can
+    // safely migrate local_mappings during thread/process teardown.
+    static auto* table = new MappingTable();
+    return *table;
+}
+
 std::atomic<std::size_t> global_mapping_count{0};
+
+void recycle_evicted_mirrors(const std::vector<BufferMapping>& evicted) {
+    for (const auto& m : evicted) {
+        if (m.guest == 0 || m.capacity == 0 || m.capacity > kMaxPooledMirrorBlock) continue;
+        if (const auto pool = m.pool.lock()) {
+            if (!pool->alive.load(std::memory_order_acquire)) continue;
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            if (pool->blocks.size() < HostGl::kMaxMirrorPoolEntries &&
+                pool->bytes + m.capacity <= HostGl::kMaxMirrorPoolBytes) {
+                pool->blocks.push_back(HostGl::MirrorBlock{m.guest, m.capacity});
+                pool->bytes += m.capacity;
+                pool->bytes_approx.store(pool->bytes, std::memory_order_relaxed);
+            }
+        }
+    }
+}
 
 GLenum buffer_binding_enum(GLenum target) {
     switch (target) {
@@ -1864,26 +3031,103 @@ GLenum buffer_binding_enum(GLenum target) {
     }
 }
 
-std::uint64_t mapping_key(HostGl& host, GLenum target) {
-    const std::uint64_t ctx_hash = (static_cast<std::uint64_t>(host.egl_context()) >> 4) & 0x7FFFFFFFULL;
+BufferMappingKey make_buffer_mapping_key(std::uint64_t host_id, std::uintptr_t egl_ctx,
+                                         std::uint64_t share_group, GLuint bound, GLenum target) {
+    if (bound > 0) return BufferMappingKey{host_id, share_group, bound, true};
+    return BufferMappingKey{host_id, static_cast<std::uint64_t>(egl_ctx), target, false};
+}
+
+BufferMappingKey mapping_key_for_context(HostGl& host, std::uintptr_t ctx,
+                                         std::uint64_t share_group, GLenum target,
+                                         GLuint* bound_out, bool* binding_known_out) {
     GLuint bound = 0;
     if (host.buffer_binding(target, bound)) {
-        if (bound > 0) return (1ULL << 63) | (ctx_hash << 32) | static_cast<std::uint64_t>(bound);
-        return (ctx_hash << 32) | static_cast<std::uint64_t>(target);
+        if (bound_out != nullptr) *bound_out = bound;
+        if (binding_known_out != nullptr) *binding_known_out = true;
+        return make_buffer_mapping_key(host.id(), ctx, share_group, bound, target);
     }
+    if (binding_known_out != nullptr) *binding_known_out = false;
     const GLenum binding = buffer_binding_enum(target);
     if (binding != 0) {
         GLint buffer = 0;
         frame_probe_add_driver_query();
         host.backend().glGetIntegerv(binding, &buffer);
         if (buffer > 0) {
-            return (1ULL << 63) | (ctx_hash << 32) | static_cast<std::uint64_t>(static_cast<GLuint>(buffer));
+            bound = static_cast<GLuint>(buffer);
+            if (bound_out != nullptr) *bound_out = bound;
+            return make_buffer_mapping_key(host.id(), ctx, share_group, bound, target);
         }
     }
-    return (ctx_hash << 32) | static_cast<std::uint64_t>(target);
+    if (bound_out != nullptr) *bound_out = 0;
+    return make_buffer_mapping_key(host.id(), ctx, share_group, 0, target);
 }
 
-bool find_mapping(HostGl& host, std::uint64_t key, BufferMapping& mapping) {
+BufferMappingKey mapping_key(HostGl& host, GLenum target, GLuint* bound_out = nullptr,
+                             std::uint64_t* share_group_out = nullptr,
+                             std::uintptr_t* egl_ctx_out = nullptr,
+                             bool* binding_known_out = nullptr) {
+    std::uintptr_t ctx = 0;
+    std::uint64_t share_group = 0;
+    host.current_context_and_share_group(ctx, share_group);
+    if (egl_ctx_out != nullptr) *egl_ctx_out = ctx;
+    if (share_group_out != nullptr) *share_group_out = share_group;
+    return mapping_key_for_context(host, ctx, share_group, target, bound_out, binding_known_out);
+}
+
+void migrate_local_mappings(GlThreadState& current) {
+    if (current.local_mapping_count == 0) return;
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
+        table.entries[current.local_mappings[i].key] = current.local_mappings[i].mapping;
+    }
+    current.local_mapping_count = 0;
+    global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
+}
+
+void erase_host_mappings(std::uint64_t host_id) {
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    for (auto it = table.entries.begin(); it != table.entries.end();) {
+        if (it->second.host_id == host_id) {
+            it = table.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
+}
+
+void erase_context_mappings(std::uintptr_t egl_ctx, std::uint64_t share_group, bool group_empty) {
+    std::vector<BufferMapping> evicted;
+    // Evict matching mappings from this thread's local table first.
+    for (std::size_t i = 0; i < t_state.local_mapping_count;) {
+        const BufferMapping& m = t_state.local_mappings[i].mapping;
+        if (m.egl_ctx == egl_ctx || (group_empty && m.share_group == share_group)) {
+            evicted.push_back(m);
+            t_state.local_mappings[i] = t_state.local_mappings[--t_state.local_mapping_count];
+        } else {
+            ++i;
+        }
+    }
+    if (global_mapping_count.load(std::memory_order_relaxed) != 0) {
+        MappingTable& table = mapping_table();
+        std::lock_guard<std::mutex> lock(table.mutex);
+        for (auto it = table.entries.begin(); it != table.entries.end();) {
+            const BufferMapping& m = it->second;
+            if (m.egl_ctx == egl_ctx || (group_empty && m.share_group == share_group)) {
+                evicted.push_back(m);
+                it = table.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
+    }
+    recycle_evicted_mirrors(evicted);
+}
+
+bool find_mapping(HostGl& host, const BufferMappingKey& key, BufferMapping& mapping) {
     GlThreadState& current = state(host);
     for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
         if (current.local_mappings[i].key == key) {
@@ -1891,42 +3135,52 @@ bool find_mapping(HostGl& host, std::uint64_t key, BufferMapping& mapping) {
             return true;
         }
     }
+    if (host.multi_thread_gl_active() || host.multi_context_gl_active()) {
+        migrate_local_mappings(current);
+    }
     if (global_mapping_count.load(std::memory_order_relaxed) == 0) return false;
-    std::lock_guard<std::mutex> lock(mapping_mutex);
-    const auto found = mappings.find(key);
-    if (found == mappings.end()) return false;
-    mapping = found->second;
-    return true;
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto found = table.entries.find(key);
+    if (found != table.entries.end()) {
+        mapping = found->second;
+        return true;
+    }
+    return false;
 }
 
-void insert_mapping(HostGl& host, std::uint64_t key, const BufferMapping& mapping) {
+void insert_mapping(HostGl& host, const BufferMappingKey& key, BufferMapping mapping,
+                    std::uintptr_t egl_ctx, std::uint64_t share_group) {
+    mapping.host_id = host.id();
+    mapping.egl_ctx = egl_ctx;
+    mapping.share_group = share_group;
+    mapping.pool = host.mirror_pool_state();
+    if (mapping.buffer_id == 0 && key.is_buffer) {
+        mapping.buffer_id = key.object;
+    }
     GlThreadState& current = state(host);
-    if (!host.multi_thread_gl_active()) {
+    if (!host.multi_thread_gl_active() && !host.multi_context_gl_active()) {
         for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
             if (current.local_mappings[i].key == key) {
-                current.local_mappings[i].mapping = mapping;
+                current.local_mappings[i].mapping = std::move(mapping);
                 return;
             }
         }
         if (current.local_mapping_count < current.local_mappings.size()) {
             current.local_mappings[current.local_mapping_count++] =
-                GlThreadState::LocalMapping{key, mapping};
+                GlThreadState::LocalMapping{key, std::move(mapping)};
             return;
         }
     } else {
-        for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
-            if (current.local_mappings[i].key == key) {
-                current.local_mappings[i] = current.local_mappings[--current.local_mapping_count];
-                break;
-            }
-        }
+        migrate_local_mappings(current);
     }
-    std::lock_guard<std::mutex> lock(mapping_mutex);
-    mappings[key] = mapping;
-    global_mapping_count.store(mappings.size(), std::memory_order_relaxed);
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    table.entries[key] = std::move(mapping);
+    global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
 }
 
-bool take_mapping(HostGl& host, std::uint64_t key, BufferMapping& mapping) {
+bool take_mapping(HostGl& host, const BufferMappingKey& key, BufferMapping& mapping) {
     GlThreadState& current = state(host);
     for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
         if (current.local_mappings[i].key == key) {
@@ -1935,20 +3189,27 @@ bool take_mapping(HostGl& host, std::uint64_t key, BufferMapping& mapping) {
             return true;
         }
     }
+    if (host.multi_thread_gl_active() || host.multi_context_gl_active()) {
+        migrate_local_mappings(current);
+    }
     if (global_mapping_count.load(std::memory_order_relaxed) == 0) return false;
-    std::lock_guard<std::mutex> lock(mapping_mutex);
-    const auto found = mappings.find(key);
-    if (found == mappings.end()) return false;
-    mapping = found->second;
-    mappings.erase(found);
-    global_mapping_count.store(mappings.size(), std::memory_order_relaxed);
-    return true;
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto found = table.entries.find(key);
+    if (found != table.entries.end()) {
+        mapping = found->second;
+        table.entries.erase(found);
+        global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
-void evict_buffer_mapping(HostGl& host, GLuint id) {
+void evict_buffer_mapping(HostGl& host, std::uintptr_t egl_ctx, std::uint64_t share_group,
+                          GLuint id) {
     if (id == 0) return;
-    const std::uint64_t ctx_hash = (static_cast<std::uint64_t>(host.egl_context()) >> 4) & 0x7FFFFFFFULL;
-    const std::uint64_t key = (1ULL << 63) | (ctx_hash << 32) | static_cast<std::uint64_t>(id);
+    const BufferMappingKey key =
+        make_buffer_mapping_key(host.id(), egl_ctx, share_group, id, 0);
     BufferMapping orphaned;
     if (take_mapping(host, key, orphaned)) {
         host.release_mirror(orphaned.guest, orphaned.capacity);
@@ -1976,15 +3237,17 @@ constexpr GLenum kGlBufferSize = 0x8764;
 constexpr GLenum kGlReadOnlyOes = 0x88B8;
 constexpr GLenum kGlWriteOnlyOes = 0x88B9;
 constexpr GLenum kGlReadWriteOes = 0x88BA;
+constexpr GLenum kGlBufferAccessOes = 0x88BB;
+constexpr GLenum kGlBufferMapped = 0x88BC;
+constexpr GLenum kGlBufferAccessFlags = 0x911F;
+constexpr GLenum kGlBufferMapLength = 0x9120;
+constexpr GLenum kGlBufferMapOffset = 0x9121;
 
 // glUnmapBuffer (GLES 3.0) and glUnmapBufferOES (GL_OES_mapbuffer) differ only in which driver
 // entry point ends the mapping: both write the guest mirror back first.
-bool unmap_mirrored(HostGl& host, HostGl::Call& call, bool oes) {
-    const GLenum target = call.scalar<GLenum>(0);
-    if (!call.valid()) return true;
-    const std::uint64_t key = mapping_key(host, target);
-    BufferMapping mapping;
-    const bool mirrored = take_mapping(host, key, mapping);
+bool finish_unmap_mirrored(HostGl& host, HostGl::Call& call, GLenum target, GLuint bound_id,
+                           std::uint64_t share_group, bool mirrored, const BufferMapping& mapping,
+                           bool oes) {
     if (mirrored && mapping.shadow_only) {
         const bool flush_explicit = (mapping.access & kGlMapFlushExplicit) != 0;
         GLboolean result = 1;
@@ -1992,12 +3255,17 @@ bool unmap_mirrored(HostGl& host, HostGl::Call& call, bool oes) {
             const std::uint8_t* mirror =
                 host.runtime().memory().host_ptr(mapping.guest, mapping.length, kPageRead);
             if (mirror == nullptr) {
+                erase_ebo_shadow(host.id(), share_group, bound_id);
                 host.reject(call, kGlInvalidOperation, "mapped buffer mirror is unreadable");
                 result = 0;
             } else {
                 frame_probe_add_map_copy(mapping.length);
                 host.backend().glBufferSubData(
                     target, mapping.offset, static_cast<GLsizeiptr>(mapping.length), mirror);
+                if (__builtin_expect(g_client_arrays_ever_seen.load(std::memory_order_acquire), 0)) {
+                    update_ebo_shadow(host.id(), share_group, bound_id, mapping.offset,
+                                      static_cast<GLsizeiptr>(mapping.length), mirror);
+                }
             }
         }
         host.release_mirror(mapping.guest, mapping.capacity);
@@ -2009,6 +3277,7 @@ bool unmap_mirrored(HostGl& host, HostGl::Call& call, bool oes) {
         const std::uint8_t* mirror =
             host.runtime().memory().host_ptr(mapping.guest, mapping.length, kPageRead);
         if (mirror == nullptr) {
+            erase_ebo_shadow(host.id(), share_group, bound_id);
             host.reject(call, kGlInvalidOperation, "mapped buffer mirror is unreadable");
         } else {
             // With GL_MAP_FLUSH_EXPLICIT_BIT, glFlushMappedBufferRange already copied every
@@ -2016,15 +3285,33 @@ bool unmap_mirrored(HostGl& host, HostGl::Call& call, bool oes) {
             if (!flush_explicit) {
                 std::memcpy(mapping.data, mirror, static_cast<std::size_t>(mapping.length));
                 frame_probe_add_map_copy(mapping.length);
+                if (__builtin_expect(g_client_arrays_ever_seen.load(std::memory_order_acquire), 0)) {
+                    update_ebo_shadow(host.id(), share_group, bound_id, mapping.offset,
+                                      static_cast<GLsizeiptr>(mapping.length), mirror);
+                }
             }
             gl_diagnose_map_unmap(mapping.diagnostic, mapping.length, mirror, mapping.data);
         }
     }
     const GLboolean result =
         oes ? host.backend().glUnmapBufferOES(target) : host.backend().glUnmapBuffer(target);
+    if (result == 0 && mirrored && (mapping.access & kGlMapWrite) != 0) {
+        erase_ebo_shadow(host.id(), share_group, bound_id);
+    }
     if (mirrored) host.release_mirror(mapping.guest, mapping.capacity);
     call.set_result(result);
     return true;
+}
+
+bool unmap_mirrored(HostGl& host, HostGl::Call& call, bool oes) {
+    const GLenum target = call.scalar<GLenum>(0);
+    if (!call.valid()) return true;
+    GLuint bound_id = 0;
+    std::uint64_t share_group = 0;
+    const BufferMappingKey key = mapping_key(host, target, &bound_id, &share_group);
+    BufferMapping mapping;
+    const bool mirrored = take_mapping(host, key, mapping);
+    return finish_unmap_mirrored(host, call, target, bound_id, share_group, mirrored, mapping, oes);
 }
 
 // glGetBufferPointerv / glGetBufferPointervOES. void** in the guest is one 32-bit slot, and what
@@ -2042,8 +3329,9 @@ bool report_buffer_pointer(HostGl& host, HostGl::Call& call) {
         host.reject(call, kGlInvalidEnum, "buffer pointer pname is not GL_BUFFER_MAP_POINTER");
         return true;
     }
+    const BufferMappingKey key = mapping_key(host, target);
     BufferMapping mapping;
-    *params = find_mapping(host, mapping_key(host, target), mapping) ? mapping.guest : 0;
+    *params = find_mapping(host, key, mapping) ? mapping.guest : 0;
     return true;
 }
 
@@ -2066,6 +3354,83 @@ bool guest_string_array(HostGl& host, HostGl::Call& call, unsigned position, std
 }
 
 }  // namespace
+
+bool HostGl::can_fast_unmap_buffer(GuestThread& thread) const {
+    if (allocator_) return false;
+    const GLenum target = static_cast<GLenum>(thread.regs()[0]);
+    GLuint bound = 0;
+    if (!buffer_binding(target, bound)) return false;
+    std::uintptr_t ctx = 0;
+    std::uint64_t share_group = 0;
+    current_context_and_share_group(ctx, share_group);
+    const BufferMappingKey key =
+        make_buffer_mapping_key(id_, ctx, share_group, bound, target);
+    const GlThreadState& current = state(*this);
+    for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
+        if (current.local_mappings[i].key == key) {
+            return can_push_local_mirror(current, current.local_mappings[i].mapping.capacity);
+        }
+    }
+    if (global_mapping_count.load(std::memory_order_relaxed) == 0) return false;
+    MappingTable& table = mapping_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto found = table.entries.find(key);
+    if (found == table.entries.end()) return false;
+    return can_push_local_mirror(current, found->second.capacity);
+}
+
+bool HostGl::try_fast_unmap_buffer(GuestThread& thread, std::uint32_t index, bool oes) {
+    if (allocator_) return false;
+    const GLenum target = static_cast<GLenum>(thread.regs()[0]);
+    GLuint bound = 0;
+    if (!buffer_binding(target, bound)) return false;
+    std::uintptr_t ctx = 0;
+    std::uint64_t share_group = 0;
+    current_context_and_share_group(ctx, share_group);
+    const BufferMappingKey key =
+        make_buffer_mapping_key(id_, ctx, share_group, bound, target);
+    GlThreadState& current = state(*this);
+    BufferMapping mapping;
+    bool taken = false;
+    for (std::size_t i = 0; i < current.local_mapping_count; ++i) {
+        if (current.local_mappings[i].key == key) {
+            if (!can_push_local_mirror(current, current.local_mappings[i].mapping.capacity)) {
+                return false;
+            }
+            mapping = current.local_mappings[i].mapping;
+            current.local_mappings[i] = current.local_mappings[--current.local_mapping_count];
+            taken = true;
+            break;
+        }
+    }
+    if (!taken) {
+        if (multi_thread_gl_active() || multi_context_gl_active()) {
+            migrate_local_mappings(current);
+        }
+        if (global_mapping_count.load(std::memory_order_relaxed) == 0) return false;
+        MappingTable& table = mapping_table();
+        std::lock_guard<std::mutex> lock(table.mutex);
+        const auto found = table.entries.find(key);
+        if (found == table.entries.end()) return false;
+        if (!can_push_local_mirror(current, found->second.capacity)) return false;
+        mapping = found->second;
+        table.entries.erase(found);
+        global_mapping_count.store(table.entries.size(), std::memory_order_relaxed);
+    }
+    if (mapping.shadow_only && (mapping.access & kGlMapFlushExplicit) != 0) {
+        // Ultra-lightweight release: glFlushMappedBufferRange already uploaded written subranges
+        // and we already verified can_push_local_mirror above, so skip Call setup and driver I/O.
+        current.local_mirror_pool.push_back(
+            GlThreadState::ThreadMirrorBlock{mapping.guest, mapping.capacity});
+        current.local_mirror_pool_bytes += mapping.capacity;
+        thread.regs()[0] = 1;
+        thread.regs()[1] = 0;
+        return true;
+    }
+    Call call(*this, thread, index);
+    return finish_unmap_mirrored(*this, call, target, bound, share_group, /*mirrored=*/true,
+                                 mapping, oes);
+}
 
 bool zbgl_manual_glGetStringi(HostGl& host, HostGl::Call& call) {
     const GLenum name = call.scalar<GLenum>(0);
@@ -2099,17 +3464,56 @@ bool zbgl_manual_glGetStringi(HostGl& host, HostGl::Call& call) {
         host.reject(call, kGlInvalidOperation, "driver string exceeds 64 MiB");
         return true;
     }
-    const auto address = host.allocate_guest(length + 1);
-    std::uint8_t* destination =
-        address ? host.runtime().memory().host_ptr(*address, length + 1, kPageRead | kPageWrite)
-                : nullptr;
-    if (destination == nullptr) {
-        host.reject(call, kGlOutOfMemory, "guest allocation for driver string failed");
-        return true;
+    if (const std::uint32_t address = answer_with_string(
+            host, call, std::string_view(reinterpret_cast<const char*>(source), length))) {
+        current.indexed_strings[key] = address;
     }
-    std::memcpy(destination, source, length + 1);
-    current.indexed_strings[key] = *address;
-    call.set_result(*address);
+    return true;
+}
+
+bool HostGl::try_intercept_buffer_parameter(Call& call) {
+    const std::uint32_t idx = call.index();
+    if (idx != ZB_GL_HC_glGetBufferParameteriv && idx != ZB_GL_HC_glGetBufferParameteri64v) {
+        return false;
+    }
+    const GLenum target = call.scalar<GLenum>(0);
+    const GLenum pname = call.scalar<GLenum>(1);
+    if (!call.valid()) return true;
+    if (pname != kGlBufferMapped && pname != kGlBufferMapOffset && pname != kGlBufferMapLength &&
+        pname != kGlBufferAccessFlags && pname != kGlBufferAccessOes) {
+        return false;
+    }
+    const BufferMappingKey key = mapping_key(*this, target);
+    BufferMapping mapping;
+    if (!find_mapping(*this, key, mapping) || !mapping.shadow_only) {
+        return false;
+    }
+    std::int64_t value = 0;
+    switch (pname) {
+    case kGlBufferMapped: value = 1; break;
+    case kGlBufferMapOffset: value = static_cast<std::int64_t>(mapping.offset); break;
+    case kGlBufferMapLength: value = static_cast<std::int64_t>(mapping.length); break;
+    case kGlBufferAccessFlags: value = static_cast<std::int64_t>(mapping.access); break;
+    case kGlBufferAccessOes: value = static_cast<std::int64_t>(kGlWriteOnlyOes); break;
+    default: return false;
+    }
+    if (idx == ZB_GL_HC_glGetBufferParameteriv) {
+        GLint* params = call.pointer<GLint>(2, 1u, kPageRead | kPageWrite);
+        if (!call.valid()) return true;
+        if (params == nullptr) {
+            call.fail(kGlInvalidValue, "buffer parameter output is null");
+            return true;
+        }
+        *params = static_cast<GLint>(value);
+    } else {
+        GLint64* params = call.pointer<GLint64>(2, 1u, kPageRead | kPageWrite);
+        if (!call.valid()) return true;
+        if (params == nullptr) {
+            call.fail(kGlInvalidValue, "buffer parameter output is null");
+            return true;
+        }
+        *params = static_cast<GLint64>(value);
+    }
     return true;
 }
 
@@ -2119,11 +3523,26 @@ bool zbgl_manual_glMapBufferRange(HostGl& host, HostGl::Call& call) {
     const GLsizeiptr length = call.scalar<GLsizeiptr>(2);
     const GLbitfield access = call.scalar<GLbitfield>(3);
     if (!call.valid()) return true;
-    if (offset < 0 || length <= 0) {
+    std::uint64_t range_end = 0;
+    if (offset < 0 || length <= 0 ||
+        !checked_add(static_cast<std::uint64_t>(offset), static_cast<std::uint64_t>(length),
+                     range_end)) {
         host.reject(call, kGlInvalidValue, "mapped range offset or length is invalid");
         return true;
     }
-    const std::uint64_t key = mapping_key(host, target);
+    GLuint bound_id = 0;
+    std::uint64_t share_group = 0;
+    std::uintptr_t egl_ctx = 0;
+    bool binding_known = false;
+    const BufferMappingKey key =
+        mapping_key(host, target, &bound_id, &share_group, &egl_ctx, &binding_known);
+    if (bound_id != 0) {
+        if (const auto tracked_size = lookup_buffer_size(host, share_group, bound_id);
+            tracked_size && range_end > *tracked_size) {
+            host.reject(call, kGlInvalidValue, "mapped range exceeds buffer size");
+            return true;
+        }
+    }
     BufferMapping existing;
     if (find_mapping(host, key, existing)) {
         gl_diagnose_map_collision(host, target, existing.diagnostic);
@@ -2134,10 +3553,9 @@ bool zbgl_manual_glMapBufferRange(HostGl& host, HostGl::Call& call) {
     const GLbitfield kFastShadowAllowedBits = kGlMapWrite | kGlMapInvalidateRange |
                                               kGlMapInvalidateBuffer | kGlMapFlushExplicit |
                                               kGlMapUnsynchronized;
-    GLuint bound_buffer = 0;
     const bool can_shadow =
         !gl_diagnostics_enabled() &&
-        host.buffer_binding(target, bound_buffer) && bound_buffer != 0 &&
+        binding_known && bound_id != 0 &&
         (access & kGlMapRead) == 0 && (access & kGlMapWrite) != 0 &&
         (access & (kGlMapInvalidateRange | kGlMapInvalidateBuffer)) != 0 &&
         (access & ~kFastShadowAllowedBits) == 0;
@@ -2155,7 +3573,8 @@ bool zbgl_manual_glMapBufferRange(HostGl& host, HostGl::Call& call) {
         }
         insert_mapping(host, key,
                        BufferMapping{*address, nullptr, static_cast<std::uint64_t>(length),
-                                     mirror_capacity, access, offset, true, {}});
+                                     mirror_capacity, access, offset, true, {}},
+                       egl_ctx, share_group);
         call.set_result(*address);
         return true;
     }
@@ -2186,7 +3605,8 @@ bool zbgl_manual_glMapBufferRange(HostGl& host, HostGl::Call& call) {
     insert_mapping(host, key,
                    BufferMapping{*address, static_cast<std::uint8_t*>(mapped),
                                  static_cast<std::uint64_t>(length), mirror_capacity, access,
-                                 offset, false, diagnostic});
+                                 offset, false, diagnostic},
+                   egl_ctx, share_group);
     call.set_result(*address);
     return true;
 }
@@ -2200,33 +3620,63 @@ bool zbgl_manual_glFlushMappedBufferRange(HostGl& host, HostGl::Call& call) {
     const GLintptr offset = call.scalar<GLintptr>(1);
     const GLsizeiptr length = call.scalar<GLsizeiptr>(2);
     if (!call.valid()) return true;
+    GLuint bound_id = 0;
+    std::uint64_t share_group = 0;
+    const BufferMappingKey key = mapping_key(host, target, &bound_id, &share_group);
     BufferMapping mapping;
-    if (find_mapping(host, mapping_key(host, target), mapping) && (mapping.access & kGlMapWrite) != 0) {
+    if (find_mapping(host, key, mapping)) {
+        if ((mapping.access & kGlMapFlushExplicit) == 0) {
+            host.reject(call, kGlInvalidOperation,
+                        "glFlushMappedBufferRange requires GL_MAP_FLUSH_EXPLICIT_BIT");
+            return true;
+        }
         // The flushed range is relative to the start of the mapped range.
+        std::uint64_t flush_end = 0;
         if (offset < 0 || length < 0 ||
-            static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(length) >
-                mapping.length) {
+            !checked_add(static_cast<std::uint64_t>(offset), static_cast<std::uint64_t>(length),
+                         flush_end) ||
+            flush_end > mapping.length) {
             host.reject(call, kGlInvalidValue, "flushed range is outside the mapped range");
             return true;
         }
-        const std::uint8_t* mirror = host.runtime().memory().host_ptr(
-            mapping.guest + static_cast<std::uint32_t>(offset),
-            static_cast<std::uint64_t>(length), kPageRead);
-        if (mirror == nullptr) {
-            host.reject(call, kGlInvalidOperation, "mapped buffer mirror is unreadable");
-            return true;
-        }
-        if (mapping.shadow_only) {
-            if (length > 0) {
-                frame_probe_add_map_copy(static_cast<std::uint64_t>(length));
-                host.backend().glBufferSubData(target, mapping.offset + offset, length, mirror);
+        if ((mapping.access & kGlMapWrite) != 0) {
+            const std::uint8_t* mirror =
+                length == 0
+                    ? nullptr
+                    : host.runtime().memory().host_ptr(
+                          mapping.guest + static_cast<std::uint32_t>(offset),
+                          static_cast<std::uint64_t>(length), kPageRead);
+            if (length > 0 && mirror == nullptr) {
+                erase_ebo_shadow(host.id(), share_group, bound_id);
+                host.reject(call, kGlInvalidOperation, "mapped buffer mirror is unreadable");
+                return true;
             }
+            if (mapping.shadow_only) {
+                if (length > 0) {
+                    frame_probe_add_map_copy(static_cast<std::uint64_t>(length));
+                    host.backend().glBufferSubData(target, mapping.offset + offset, length, mirror);
+                    if (__builtin_expect(g_client_arrays_ever_seen.load(std::memory_order_acquire),
+                                         0)) {
+                        update_ebo_shadow(host.id(), share_group, bound_id, mapping.offset + offset,
+                                          length, mirror);
+                    }
+                }
+                return true;
+            }
+            if (length > 0) {
+                std::memcpy(mapping.data + offset, mirror, static_cast<std::size_t>(length));
+                frame_probe_add_map_copy(static_cast<std::uint64_t>(length));
+                if (__builtin_expect(g_client_arrays_ever_seen.load(std::memory_order_acquire),
+                                     0)) {
+                    update_ebo_shadow(host.id(), share_group, bound_id, mapping.offset + offset,
+                                      length, mirror);
+                }
+                gl_diagnose_map_flush(mapping.diagnostic, offset, length, mirror,
+                                      mapping.data + offset);
+            }
+        } else if (mapping.shadow_only) {
             return true;
         }
-        std::memcpy(mapping.data + offset, mirror, static_cast<std::size_t>(length));
-        frame_probe_add_map_copy(static_cast<std::uint64_t>(length));
-        gl_diagnose_map_flush(mapping.diagnostic, offset, length, mirror,
-                              mapping.data + offset);
     }
     host.backend().glFlushMappedBufferRange(target, offset, length);
     return true;
@@ -2251,7 +3701,9 @@ bool zbgl_manual_glMapBufferOES(HostGl& host, HostGl::Call& call) {
         host.reject(call, kGlInvalidEnum, "glMapBufferOES access is not a GL_*_ONLY enum");
         return true;
     }
-    const std::uint64_t key = mapping_key(host, target);
+    std::uint64_t share_group = 0;
+    std::uintptr_t egl_ctx = 0;
+    const BufferMappingKey key = mapping_key(host, target, nullptr, &share_group, &egl_ctx);
     BufferMapping existing;
     if (find_mapping(host, key, existing)) {
         host.reject(call, kGlInvalidOperation, "buffer target is already mapped");
@@ -2286,7 +3738,8 @@ bool zbgl_manual_glMapBufferOES(HostGl& host, HostGl::Call& call) {
     insert_mapping(host, key,
                    BufferMapping{*address, static_cast<std::uint8_t*>(mapped),
                                  static_cast<std::uint64_t>(size), mirror_capacity, bits, 0,
-                                 false, diagnostic});
+                                 false, diagnostic},
+                   egl_ctx, share_group);
     call.set_result(*address);
     return true;
 }
@@ -2311,7 +3764,7 @@ bool zbgl_manual_glTexImage3D(HostGl& host, HostGl::Call& call) {
     const GLenum type = call.scalar<GLenum>(8);
     void* pixels = nullptr;
     if (!pixel_pointer(host, call, false, format, type, width, height, depth,
-                       host.pixel_alignment(false), 9, kPageRead, pixels)) return true;
+                       true, 9, kPageRead, pixels)) return true;
     host.backend().glTexImage3D(target, level, internalformat, width, height, depth, border,
                                 format, type, pixels);
     return true;
@@ -2330,7 +3783,7 @@ bool zbgl_manual_glTexSubImage3D(HostGl& host, HostGl::Call& call) {
     const GLenum type = call.scalar<GLenum>(9);
     void* pixels = nullptr;
     if (!pixel_pointer(host, call, false, format, type, width, height, depth,
-                       host.pixel_alignment(false), 10, kPageRead, pixels)) return true;
+                       true, 10, kPageRead, pixels)) return true;
     host.backend().glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth,
                                    format, type, pixels);
     return true;
@@ -2437,10 +3890,15 @@ bool zbgl_manual_glDrawArraysInstanced(HostGl& host, HostGl::Call& call) {
     const GLsizei count = call.scalar<GLsizei>(2);
     const GLsizei instancecount = call.scalar<GLsizei>(3);
     if (!call.valid()) return true;
-    if (count > 0) {
+    if (instancecount < 0) {
+        call.fail(kGlInvalidValue, "instance count is negative");
+        return true;
+    }
+    if (count > 0 && instancecount > 0) {
         if (first < 0 || !materialize_client_arrays(
                              host, call, static_cast<std::uint64_t>(first),
-                             static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(count) - 1)) {
+                             static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(count) - 1,
+                             instancecount)) {
             return true;
         }
     }
@@ -2455,10 +3913,113 @@ bool zbgl_manual_glDrawElementsInstanced(HostGl& host, HostGl::Call& call) {
     const std::uint32_t guest_indices = call.arg(3);
     const GLsizei instancecount = call.scalar<GLsizei>(4);
     if (!call.valid()) return true;
+    if (instancecount < 0) {
+        call.fail(kGlInvalidValue, "instance count is negative");
+        return true;
+    }
     const void* driver_indices = nullptr;
-    if (!prepare_elements(host, call, count, type, guest_indices, driver_indices)) return true;
+    if (!prepare_elements(host, call, count, type, guest_indices, driver_indices, instancecount)) {
+        return true;
+    }
     host.backend().glDrawElementsInstanced(mode, count, type, driver_indices, instancecount);
     return true;
+}
+
+void gl_ctx_apply_batched_draw_arrays_instanced(HostGl& host, const GlContextState& current,
+                                                GuestThread& thread, GLenum mode, GLint first,
+                                                GLsizei count, GLsizei instancecount) {
+    if (__builtin_expect(first >= 0 && count >= 0 && instancecount >= 0 &&
+                             current.fast_client_mask == 0 &&
+                             current.overflow_client_count == 0 && current.gl1_client_mask == 0,
+                         1)) {
+        host.backend().glDrawArraysInstanced(mode, first, count, instancecount);
+        return;
+    }
+    auto& regs = thread.regs();
+    const std::uint32_t saved[4] = {regs[0], regs[1], regs[2], regs[3]};
+    struct RegsGuard {
+        std::array<std::uint32_t, 16>& r;
+        const std::uint32_t (&s)[4];
+        ~RegsGuard() {
+            r[0] = s[0];
+            r[1] = s[1];
+            r[2] = s[2];
+            r[3] = s[3];
+        }
+    } guard{regs, saved};
+    regs[0] = static_cast<std::uint32_t>(mode);
+    regs[1] = static_cast<std::uint32_t>(first);
+    regs[2] = static_cast<std::uint32_t>(count);
+    regs[3] = static_cast<std::uint32_t>(instancecount);
+    HostGl::Call call(host, thread, ZB_GL_HC_glDrawArraysInstanced);
+    if (instancecount < 0) {
+        call.fail(kGlInvalidValue, "instance count is negative");
+        return;
+    }
+    if (count > 0 && instancecount > 0) {
+        if (first < 0 || !materialize_client_arrays(
+                             host, call, static_cast<std::uint64_t>(first),
+                             static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(count) - 1,
+                             instancecount)) {
+            return;
+        }
+    }
+    host.backend().glDrawArraysInstanced(mode, first, count, instancecount);
+}
+
+void HostGl::apply_batched_draw_arrays_instanced(GuestThread& thread, GLenum mode, GLint first,
+                                                 GLsizei count, GLsizei instancecount) {
+    gl_ctx_apply_batched_draw_arrays_instanced(*this, ctx_state(*this), thread, mode, first, count,
+                                               instancecount);
+}
+
+void gl_ctx_apply_batched_draw_elements_instanced(HostGl& host, const GlContextState& current,
+                                                  GuestThread& thread, GLenum mode, GLsizei count,
+                                                  GLenum type, std::uint32_t guest_indices,
+                                                  GLsizei instancecount) {
+    if (__builtin_expect(count >= 0 && instancecount >= 0 && current.element_array_buffer != 0 &&
+                             current.fast_client_mask == 0 &&
+                             current.overflow_client_count == 0 && current.gl1_client_mask == 0,
+                         1)) {
+        host.backend().glDrawElementsInstanced(
+            mode, count, type,
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guest_indices)),
+            instancecount);
+        return;
+    }
+    auto& regs = thread.regs();
+    const std::uint32_t saved[4] = {regs[0], regs[1], regs[2], regs[3]};
+    struct RegsGuard {
+        std::array<std::uint32_t, 16>& r;
+        const std::uint32_t (&s)[4];
+        ~RegsGuard() {
+            r[0] = s[0];
+            r[1] = s[1];
+            r[2] = s[2];
+            r[3] = s[3];
+        }
+    } guard{regs, saved};
+    regs[0] = static_cast<std::uint32_t>(mode);
+    regs[1] = static_cast<std::uint32_t>(count);
+    regs[2] = static_cast<std::uint32_t>(type);
+    regs[3] = guest_indices;
+    HostGl::Call call(host, thread, ZB_GL_HC_glDrawElementsInstanced);
+    if (instancecount < 0) {
+        call.fail(kGlInvalidValue, "instance count is negative");
+        return;
+    }
+    const void* driver_indices = nullptr;
+    if (!prepare_elements(host, call, count, type, guest_indices, driver_indices, instancecount)) {
+        return;
+    }
+    host.backend().glDrawElementsInstanced(mode, count, type, driver_indices, instancecount);
+}
+
+void HostGl::apply_batched_draw_elements_instanced(GuestThread& thread, GLenum mode, GLsizei count,
+                                                   GLenum type, std::uint32_t guest_indices,
+                                                   GLsizei instancecount) {
+    gl_ctx_apply_batched_draw_elements_instanced(*this, ctx_state(*this), thread, mode, count, type,
+                                                 guest_indices, instancecount);
 }
 
 bool zbgl_manual_glDrawRangeElements(HostGl& host, HostGl::Call& call) {
@@ -2477,8 +4038,8 @@ bool zbgl_manual_glDrawRangeElements(HostGl& host, HostGl::Call& call) {
 
 bool zbgl_manual_glVertexAttribIPointer(HostGl& host, HostGl::Call& call) {
     const GLuint index = call.scalar<GLuint>(0);
-    GlThreadState& current = state(host);
-    GlThreadState::Attribute& attribute = current.attribute_mut(index);
+    GlContextState& current = ctx_state(host);
+    GlContextState::Attribute& attribute = current.attribute_mut(index);
     attribute.defined = true;
     attribute.size = call.scalar<GLint>(1);
     attribute.type = call.scalar<GLenum>(2);

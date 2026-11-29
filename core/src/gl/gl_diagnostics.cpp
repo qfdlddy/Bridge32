@@ -109,21 +109,51 @@ GLint channels_for_format(GLenum format) {
 }
 
 constexpr GLenum kPackAlignment = 0x0D05;
+constexpr GLenum kPackRowLength = 0x0D02;
+constexpr GLenum kPackSkipRows = 0x0D03;
+constexpr GLenum kPackSkipPixels = 0x0D04;
+constexpr GLenum kDrawFramebufferBinding = 0x8CA6;
+constexpr GLenum kReadFramebufferBinding = 0x8CAA;
+constexpr GLenum kDrawFramebuffer = 0x8CA9;
+constexpr GLenum kReadFramebuffer = 0x8CA8;
+constexpr GLenum kGlVersionEnum = 0x1F02;
+
+bool context_is_gles3(GlBackend& gl) {
+    const GLubyte* raw = gl.glGetString(kGlVersionEnum);
+    if (raw == nullptr || raw[0] == '\0') return false;
+    return std::strncmp(reinterpret_cast<const char*>(raw), "OpenGL ES 3", 11) == 0;
+}
 
 // Diagnostics read directly into host memory, so temporarily unbind any guest GL_PIXEL_PACK_BUFFER
-// (otherwise the driver treats `pixels` as a PBO byte offset and crashes or corrupts GPU memory)
-// and force GL_PACK_ALIGNMENT = 1 so tight host buffers are never overrun.
+// (otherwise the driver treats `pixels` as a PBO byte offset and crashes or corrupts GPU memory),
+// zero ES 3.0 pack stride/skip state so tight host buffers are never overrun, and force
+// GL_PACK_ALIGNMENT = 1.
 void safe_read_pixels(GlBackend& gl, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
                       GLenum type, void* pixels) {
+    const bool es3 = context_is_gles3(gl);
     GLint prev_pbo = 0;
     GLint prev_align = 4;
-    gl.glGetIntegerv(kPixelPackBufferBinding, &prev_pbo);
+    GLint prev_row_length = 0;
+    GLint prev_skip_rows = 0;
+    GLint prev_skip_pixels = 0;
+    if (es3) {
+        gl.glGetIntegerv(kPixelPackBufferBinding, &prev_pbo);
+        gl.glGetIntegerv(kPackRowLength, &prev_row_length);
+        gl.glGetIntegerv(kPackSkipRows, &prev_skip_rows);
+        gl.glGetIntegerv(kPackSkipPixels, &prev_skip_pixels);
+    }
     gl.glGetIntegerv(kPackAlignment, &prev_align);
-    if (prev_pbo != 0) gl.glBindBuffer(kPixelPackBuffer, 0);
+    if (es3 && prev_pbo != 0) gl.glBindBuffer(kPixelPackBuffer, 0);
+    if (es3 && prev_row_length != 0) gl.glPixelStorei(kPackRowLength, 0);
+    if (es3 && prev_skip_rows != 0) gl.glPixelStorei(kPackSkipRows, 0);
+    if (es3 && prev_skip_pixels != 0) gl.glPixelStorei(kPackSkipPixels, 0);
     if (prev_align != 1) gl.glPixelStorei(kPackAlignment, 1);
     gl.glReadPixels(x, y, w, h, format, type, pixels);
     if (prev_align != 1) gl.glPixelStorei(kPackAlignment, prev_align);
-    if (prev_pbo != 0) gl.glBindBuffer(kPixelPackBuffer, static_cast<GLuint>(prev_pbo));
+    if (es3 && prev_skip_pixels != 0) gl.glPixelStorei(kPackSkipPixels, prev_skip_pixels);
+    if (es3 && prev_skip_rows != 0) gl.glPixelStorei(kPackSkipRows, prev_skip_rows);
+    if (es3 && prev_row_length != 0) gl.glPixelStorei(kPackRowLength, prev_row_length);
+    if (es3 && prev_pbo != 0) gl.glBindBuffer(kPixelPackBuffer, static_cast<GLuint>(prev_pbo));
 }
 
 struct Attrib {
@@ -379,8 +409,8 @@ struct State {
     // context crashed the driver at address 0. So the profile is decided once per GlBackend from
     // its GL_VERSION and cached here; anything that is not ES 2.0+ skips the diagnostics.
     GlBackend* profile_backend = nullptr;
-    bool profile_known = false;
-    bool profile_gles2plus = false;
+    std::unordered_map<std::uintptr_t, bool> profile_by_context;
+    bool profile_logged = false;
 
     // Whole-frame presented-content diagnostics: counts every eglSwapBuffers of the default
     // framebuffer so the 60th and 200th can be captured right before the swap.
@@ -771,7 +801,18 @@ void sample(HostGl& host, std::uint64_t draw, GLenum mode, GLsizei count) {
         gl.glGetVertexAttribiv(index, kVertexAttribArrayBufferBinding, &buffer);
         void* raw = nullptr;
         gl.glGetVertexAttribPointerv(index, kVertexAttribArrayPointer, &raw);
-        const std::uint32_t offset = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw));
+        const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(raw);
+        std::uint32_t offset = 0;
+        if (buffer != 0) {
+            offset = static_cast<std::uint32_t>(raw_addr);
+        } else {
+            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(host.runtime().memory().base());
+            if (raw_addr >= base && raw_addr - base < kGuestSpaceSize) {
+                offset = static_cast<std::uint32_t>(raw_addr - base);
+            } else {
+                offset = static_cast<std::uint32_t>(raw_addr);
+            }
+        }
         const GLint step = stride != 0 ? stride : size * (type == kFloat ? 4 : 1);
         vertices += format("%sa%u:size=%d type=0x%x stride=%d %s=%u", vertices.empty() ? "" : " | ",
                            index, size, type, stride, buffer != 0 ? "buffer" : "guest", offset);
@@ -836,18 +877,30 @@ namespace {
 // so a report without any gl-* visibility line says why: diagnostics were off, or the guest's
 // context is legacy. Callers hold State::mutex. A missing context (null version) is not cached
 // and not recorded, so the first diagnosed call on a live context decides.
-bool diagnostics_profile_ok(GlBackend& gl) {
+bool diagnostics_profile_ok(GlBackend& gl, std::uintptr_t egl_ctx = 0) {
     State& s = state();
-    if (s.profile_backend == &gl && s.profile_known) return s.profile_gles2plus;
+    if (s.profile_backend != &gl) {
+        s.profile_backend = &gl;
+        s.profile_by_context.clear();
+        s.profile_logged = false;
+    }
+    if (egl_ctx != 0) {
+        const auto it = s.profile_by_context.find(egl_ctx);
+        if (it != s.profile_by_context.end()) return it->second;
+    }
     const GLubyte* raw = gl.glGetString(kVersionString);
     if (raw == nullptr || raw[0] == '\0') return false;
     const std::string version(reinterpret_cast<const char*>(raw));
     const bool supported =
         version.rfind("OpenGL ES 2", 0) == 0 || version.rfind("OpenGL ES 3", 0) == 0;
-    s.profile_backend = &gl;
-    s.profile_known = true;
-    s.profile_gles2plus = supported;
-    detail("diagnostics", version + (supported ? " profile on" : " profile skip"), true);
+    if (egl_ctx != 0) {
+        if (s.profile_by_context.size() >= 64) s.profile_by_context.clear();
+        s.profile_by_context[egl_ctx] = supported;
+    }
+    if (!s.profile_logged) {
+        s.profile_logged = true;
+        detail("diagnostics", version + (supported ? " profile on" : " profile skip"), true);
+    }
     return supported;
 }
 
@@ -859,20 +912,26 @@ GlMapDiagnostic gl_diagnose_map(HostGl& host, GLenum target, GLintptr offset, GL
     if (!gl_diagnostics_enabled()) return {};
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (!diagnostics_profile_ok(host.backend())) return {};
+    const std::uintptr_t ctx = host.egl_context();
+    if (!diagnostics_profile_ok(host.backend(), ctx)) return {};
     GlMapDiagnostic diagnostic;
-    diagnostic.context = host.egl_context();
+    diagnostic.context = ctx;
     diagnostic.buffer = current_buffer(host, target);
+    diagnostic.readable = (access & 0x0001u) != 0;  // GL_MAP_READ_BIT
     diagnostic.id = ++s.map_calls;
     if (diagnostic.id > 12) return {};
     const std::string key = "map-" + std::to_string(diagnostic.id);
+    const std::string driver_hash =
+        diagnostic.readable
+            ? format("%016llx", (unsigned long long)fnv1a(driver, static_cast<std::uint64_t>(length)))
+            : std::string("write-only");
     detail(key.c_str(),
            format("context=0x%llx target=0x%x buffer=%u offset=%lld length=%lld access=0x%x "
-                  "guest=0x%x mirror-fnv=%016llx driver-fnv=%016llx",
+                  "guest=0x%x mirror-fnv=%016llx driver-fnv=%s",
                   (unsigned long long)diagnostic.context, target, diagnostic.buffer,
                   (long long)offset, (long long)length, access, guest,
                   (unsigned long long)fnv1a(mirror, static_cast<std::uint64_t>(length)),
-                  (unsigned long long)fnv1a(driver, static_cast<std::uint64_t>(length))));
+                  driver_hash.c_str()));
     return diagnostic;
 }
 
@@ -880,22 +939,30 @@ void gl_diagnose_map_flush(const GlMapDiagnostic& mapping, GLintptr offset, GLsi
                            const std::uint8_t* mirror, const std::uint8_t* driver) {
     if (mapping.id == 0) return;
     const std::string key = "map-flush-" + std::to_string(mapping.id);
+    const std::string driver_hash =
+        mapping.readable
+            ? format("%016llx", (unsigned long long)fnv1a(driver, static_cast<std::uint64_t>(length)))
+            : std::string("write-only");
     detail(key.c_str(),
-           format("map=%llu offset=%lld length=%lld mirror-fnv=%016llx driver-fnv=%016llx",
+           format("map=%llu offset=%lld length=%lld mirror-fnv=%016llx driver-fnv=%s",
                   (unsigned long long)mapping.id, (long long)offset, (long long)length,
                   (unsigned long long)fnv1a(mirror, static_cast<std::uint64_t>(length)),
-                  (unsigned long long)fnv1a(driver, static_cast<std::uint64_t>(length))));
+                  driver_hash.c_str()));
 }
 
 void gl_diagnose_map_unmap(const GlMapDiagnostic& mapping, std::uint64_t length,
                            const std::uint8_t* mirror, const std::uint8_t* driver) {
     if (mapping.id == 0) return;
     const std::string key = "map-unmap-" + std::to_string(mapping.id);
+    const std::string driver_hash =
+        mapping.readable
+            ? format("%016llx", (unsigned long long)fnv1a(driver, length))
+            : std::string("write-only");
     detail(key.c_str(),
-           format("map=%llu length=%llu mirror-fnv=%016llx driver-fnv=%016llx",
+           format("map=%llu length=%llu mirror-fnv=%016llx driver-fnv=%s",
                   (unsigned long long)mapping.id, (unsigned long long)length,
                   (unsigned long long)fnv1a(mirror, length),
-                  (unsigned long long)fnv1a(driver, length)));
+                  driver_hash.c_str()));
 }
 
 void gl_diagnose_map_collision(HostGl& host, GLenum target,
@@ -903,7 +970,7 @@ void gl_diagnose_map_collision(HostGl& host, GLenum target,
     if (!gl_diagnostics_enabled()) return;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (!diagnostics_profile_ok(host.backend())) return;
+    if (!diagnostics_profile_ok(host.backend(), host.egl_context())) return;
     const std::uintptr_t context = host.egl_context();
     const GLuint buffer = current_buffer(host, target);
     const std::uint64_t number = ++s.map_collisions;
@@ -931,7 +998,7 @@ void gl_diagnose(HostGl& host, HostGl::Call& call) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.backend_cache = &gl;
-    if (!diagnostics_profile_ok(gl)) return;
+    if (!diagnostics_profile_ok(gl, host.egl_context())) return;
     switch (call.index()) {
     case ZB_GL_HC_glCompileShader: {
         const GLuint shader = call.arg(0);
@@ -1898,7 +1965,7 @@ void gl_diagnose_before(HostGl& host, HostGl::Call& call) {
     std::lock_guard<std::mutex> lock(s.mutex);
     GlBackend& gl = host.backend();
     s.backend_cache = &gl;
-    if (!diagnostics_profile_ok(gl)) return;
+    if (!diagnostics_profile_ok(gl, host.egl_context())) return;
 
     // Whole-framebuffer before/after diff at scheduled draws, independent of which texture is
     // bound: answers whether an onscreen draw changes the presented image at all, and to what.
@@ -1914,6 +1981,7 @@ void gl_diagnose_before(HostGl& host, HostGl::Call& call) {
                 GLboolean mask[4] = {0, 0, 0, 0};
                 gl.glGetBooleanv(kColorWritemask, mask);
                 if (framebuffer == 0 && viewport[2] > 64 && viewport[3] > 64 &&
+                    viewport[2] <= 4096 && viewport[3] <= 4096 &&
                     (mask[0] || mask[1] || mask[2] || mask[3])) {
                     std::memcpy(s.onscreen_diff_viewport, viewport, sizeof viewport);
                     s.onscreen_diff_before.assign(
@@ -1962,7 +2030,7 @@ void gl_diagnose_before(HostGl& host, HostGl::Call& call) {
         if (framebuffer == 0) {
             GLint viewport[4] = {0, 0, 0, 0};
             gl.glGetIntegerv(kViewport, viewport);
-            if (viewport[2] > 64 && viewport[3] > 64) {
+            if (viewport[2] > 64 && viewport[3] > 64 && viewport[2] <= 4096 && viewport[3] <= 4096) {
                 GLboolean mask[4] = {0, 0, 0, 0};
                 gl.glGetBooleanv(kColorWritemask, mask);
                 if (mask[0] || mask[1] || mask[2] || mask[3]) {
@@ -1986,7 +2054,8 @@ void gl_diagnose_before(HostGl& host, HostGl::Call& call) {
     if (fb0) ++s.atlas_draws_fb0;
     GLint viewport[4] = {0, 0, 0, 0};
     gl.glGetIntegerv(kViewport, viewport);
-    const bool onscreen = fb0 && viewport[2] > 64 && viewport[3] > 64;
+    const bool onscreen = fb0 && viewport[2] > 64 && viewport[3] > 64 &&
+                          viewport[2] <= 4096 && viewport[3] <= 4096;
     if (onscreen) ++s.atlas_draws_onscreen;
 
     // Colour classification and selection, independent of "onscreen": needs to see every
@@ -2302,12 +2371,16 @@ void gl_diagnose_swap() {
                s.fb_trail.empty() ? std::string("none") : s.fb_trail);
         s.fb_trail.clear();
         GlBackend& gl = *s.backend_cache;
-        GLint saved = 0;
-        gl.glGetIntegerv(kFramebufferBinding, &saved);
+        const bool es3 = context_is_gles3(gl);
+        GLint saved_draw = 0;
+        GLint saved_read = 0;
+        gl.glGetIntegerv(es3 ? kDrawFramebufferBinding : kFramebufferBinding, &saved_draw);
+        if (es3) gl.glGetIntegerv(kReadFramebufferBinding, &saved_read);
         GLint viewport[4] = {0, 0, 0, 0};
         gl.glGetIntegerv(kViewport, viewport);
         std::string targets;
         for (GLuint id : s.fb_seen) {
+            if (id != 0 && !gl.glIsFramebuffer(id)) continue;
             gl.glBindFramebuffer(0x8D40, id);
             const GLenum status = gl.glCheckFramebufferStatus(0x8D40);
             std::string text = format("fb=%u status=0x%x viewport=%d,%d %dx%d", id, status, viewport[0],
@@ -2347,8 +2420,13 @@ void gl_diagnose_swap() {
             if (!targets.empty()) targets += " | ";
             targets += text;
         }
-        gl.glBindFramebuffer(0x8D40, static_cast<GLuint>(saved));
-        s.bound_framebuffer = static_cast<GLuint>(saved);
+        if (es3) {
+            gl.glBindFramebuffer(kDrawFramebuffer, static_cast<GLuint>(saved_draw));
+            gl.glBindFramebuffer(kReadFramebuffer, static_cast<GLuint>(saved_read));
+        } else {
+            gl.glBindFramebuffer(0x8D40, static_cast<GLuint>(saved_draw));
+        }
+        s.bound_framebuffer = static_cast<GLuint>(saved_draw);
         detail(("fb-targets-" + suffix).c_str(), targets.empty() ? std::string("none-bound") : targets);
     }
 

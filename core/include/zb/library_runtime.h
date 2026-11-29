@@ -86,6 +86,7 @@ public:
     // prepared on it cannot be driven by us. False for the service thread, a carrier and every
     // guest-created pthread.
     bool is_borrower(const GuestThread& thread) const;
+    void add_thread_exit_hook(Process::ThreadExitHook hook);
 
 private:
     struct Impl;

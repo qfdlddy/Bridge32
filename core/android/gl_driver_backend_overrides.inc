@@ -249,3 +249,8 @@
     void glVertexAttribI4uiv(GLuint index, const GLuint *v) override { ::glVertexAttribI4uiv(index, v); }
     void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer) override { ::glVertexAttribIPointer(index, size, type, stride, pointer); }
     void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) override { ::glWaitSync(reinterpret_cast<::GLsync>(sync), flags, timeout); }
+    // GLES 3.1 program-interface queries (tools/gen_stubs.py GLES31_NAMES). Real NDK symbols,
+    // so they forward directly like every other core entry point.
+    void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pname, GLint *params) override { ::glGetProgramInterfaceiv(program, programInterface, pname, params); }
+    void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei *length, GLchar *name) override { ::glGetProgramResourceName(program, programInterface, index, bufSize, length, name); }
+    void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint index, GLsizei propCount, const GLenum *props, GLsizei count, GLsizei *length, GLint *params) override { ::glGetProgramResourceiv(program, programInterface, index, propCount, props, count, length, params); }

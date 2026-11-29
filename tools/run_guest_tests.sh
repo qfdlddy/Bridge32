@@ -12,12 +12,16 @@ APK="$ROOT/orange-roulette-1-0-0.apk"
 OR_LIBS="$ROOT/build/or"
 failures=0
 
-# run_case <name> <expected exit> [args...]; CASE_ARGS holds extra zbrun options (e.g. --env).
+# run_case <name> <expected exit> [args...]; CASE_ENV holds an optional --env KEY=VAL value.
 run_case() {
     name=$1
     expected_exit=$2
     shift 2
-    out=$("$ZBRUN" --sysroot "$SYSROOT" $CASE_ARGS "$GUEST/$name" "$@" 2>"$GUEST/$name.stderr")
+    if [ -n "${CASE_ENV:-}" ]; then
+        out=$("$ZBRUN" --sysroot "$SYSROOT" --env "$CASE_ENV" "$GUEST/$name" "$@" 2>"$GUEST/$name.stderr")
+    else
+        out=$("$ZBRUN" --sysroot "$SYSROOT" "$GUEST/$name" "$@" 2>"$GUEST/$name.stderr")
+    fi
     code=$?
     if [ "$code" != "$expected_exit" ]; then
         echo "FAIL $name: exit $code, expected $expected_exit (stderr in build/guest/$name.stderr)"
@@ -32,7 +36,7 @@ run_case() {
     echo "PASS $name"
 }
 
-CASE_ARGS=""
+CASE_ENV=""
 run_case hello_static 7 world
 run_case tbh_static 0
 run_case asimd_narrow_static 0
@@ -48,17 +52,17 @@ run_case sigio_race_dynamic 0 "$GUEST/zb_sigio_race.tmp"
 run_case mremap_dynamic 0
 run_case syscalls_dynamic 0 "$GUEST/zb_syscalls_tmp"
 run_case log_dynamic 0
-CASE_ARGS="--env LD_LIBRARY_PATH=$GUEST/lib"
+CASE_ENV="LD_LIBRARY_PATH=$GUEST/lib"
 run_case cxx_dynamic 0
-CASE_ARGS=""
+CASE_ENV=""
 
 if [ -f "$APK" ]; then
     mkdir -p "$OR_LIBS"
     unzip -ojq "$APK" 'lib/armeabi/*' -d "$OR_LIBS"
     "$ZBFIX" "$OR_LIBS"/*.so >"$GUEST/or_fixups.log"
-    CASE_ARGS="--env LD_LIBRARY_PATH=$GUEST/lib"
+    CASE_ENV="LD_LIBRARY_PATH=$GUEST/lib"
     run_case or_dlopen_dynamic 0 "$OR_LIBS"
-    CASE_ARGS=""
+    CASE_ENV=""
 else
     echo "SKIP or_dlopen_dynamic: $APK not found"
 fi

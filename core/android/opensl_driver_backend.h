@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -21,7 +22,10 @@ namespace zb {
 // library in the arm64 process, so both can coexist.
 class AndroidOpenSlBackend final : public OpenSlBackend {
 public:
+    ~AndroidOpenSlBackend() override;
+
     bool available() override;
+    bool supports_async_decoupling() const override { return true; }
     std::uint32_t create_engine(void** object) override;
     std::uint32_t create_output_mix(void* engine_interface, void** object) override;
     std::uint32_t create_player(void* engine_interface, void* output_mix, const PcmFormat& format,
@@ -44,6 +48,7 @@ private:
     // SLAndroidSimpleBufferQueueItf's callback signature carries the queue as its first
     // argument; the seam's does not. One bridge per registration translates between them.
     struct CallbackBridge {
+        std::atomic<bool> active{true};
         BufferCallback callback = nullptr;
         void* context = nullptr;
     };

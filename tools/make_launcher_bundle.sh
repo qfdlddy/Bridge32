@@ -4,7 +4,10 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT="$ROOT/build/launcher"
+# One bundle per Gradle build type: build/launcher-debug keeps every diagnostic, and
+# build/launcher-release ships the ZB_DISABLE_TELEMETRY build. ZB_LAUNCHER_OUT names a
+# different destination, so both can exist side by side.
+OUT="${ZB_LAUNCHER_OUT:-$ROOT/build/launcher}"
 ASSETS="$OUT/assets"
 ZB="$ASSETS/zb"
 JNI="$OUT/jniLibs/arm64-v8a"
@@ -59,8 +62,12 @@ cp "$ANDROID/libzbridge.so" "$JNI/libzbridge.so"
 VERSION=$(cd "$ASSETS" && while IFS= read -r file; do sha256sum "$file"; done < zb-files.txt | sha256sum | cut -d' ' -f1)
 printf '%s\n' "$VERSION" > "$ASSETS/zb-version.txt"
 
-STANDALONE_LIB="$ROOT/build/android-arm64-standalone/core/libzbridge.so"
-if [ -f "$STANDALONE_LIB" ]; then
+STANDALONE_LIB="${ZB_STANDALONE_LIB:-$ROOT/build/android-arm64-standalone/core/libzbridge.so}"
+if [ "${ZB_EMBED_STANDALONE_CORE:-0}" = "1" ]; then
+    if [ ! -f "$STANDALONE_LIB" ]; then
+        echo "missing $STANDALONE_LIB (ZB_EMBED_STANDALONE_CORE=1 was set)" >&2
+        exit 1
+    fi
     mkdir -p "$ASSETS/zb-standalone"
     cp "$STANDALONE_LIB" "$ASSETS/zb-standalone/libzbridge.so"
 fi

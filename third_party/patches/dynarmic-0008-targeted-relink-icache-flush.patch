@@ -1,0 +1,16 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: targeted batched I-cache flush in RelinkForDescriptor
+
+AddressSpace::RelinkForDescriptor previously invalidated the entire code range
+of every caller basic block (issuing dc cvau + dsb ish + ic ivau + dsb ish + isb
+per caller) even though LinkBlockLinks only patches 1-2 instructions (4 or 8
+bytes) per relocation site.
+
+Add oaknut::CodeBlock::invalidate_ranges() (with thread-safe atomic cache line
+size tracking) and flush only the exact patched 4/8-byte relocation sites across
+all callers under a single pair of dsb ish / isb barriers. Also avoid inserting
+empty entries into block_references on lookup miss.
+---
+ externals/oaknut/include/oaknut/code_block.hpp | 56 +++++++++++++++++++-------
+ src/dynarmic/backend/arm64/address_space.cpp   | 22 +++++++++-
+ 2 files changed, 61 insertions(+), 17 deletions(-)

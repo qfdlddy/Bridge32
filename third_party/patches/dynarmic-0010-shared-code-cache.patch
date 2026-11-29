@@ -1,0 +1,44 @@
+From: ZettaBridge Shared Code Cache (Phase 2 & 3)
+Subject: [PATCH] backend/arm64: add thread-safe A32 SharedCodeCache with lock-free Fastmem and Safepoint ClearCache
+
+Enable multiple Dynarmic::A32::Jit instances to share a single ARM64 code cache
+(A32AddressSpace) safely across concurrent guest threads:
+
+1. Public API (interface/A32/a32.h, config.h):
+   - Add Dynarmic::A32::SharedCodeCache and optional UserConfig::shared_code_cache.
+2. Vtable-safe prelude trampolines (a32_address_space.cpp):
+   - Dispatch virtual UserCallbacks methods dynamically through Xstate->callbacks's
+     vtable on ARM64 Itanium ABI so SharedCodeCache can use a stateless
+     process-lifetime UserCallbacks for compile-time reads while each thread
+     dispatches runtime callbacks to its own GuestThread override.
+3. Thread-safe two-phase compilation & strict ARM64 publish ordering
+   (address_space.h, address_space.cpp):
+   - Guard AddressSpace metadata and bump allocation with std::shared_mutex.
+   - Perform GenerateIR lock-free (protected by invalidation_seq retry check),
+     then emit under short unique_lock with strict ordering:
+       Link(new_block) -> publish sorted fastmem_table -> mem.invalidate(new_block)
+       -> insert into maps -> RelinkForDescriptor (atomic 32-bit B/NOP & 64-bit RSB slot).
+4. Lock-free async-signal-safe Fastmem lookup & deferred recompile
+   (exception_handler_posix.cpp, address_space.h, address_space.cpp):
+   - Replace SigHandler mutex scan in SIGSEGV with fixed atomic slot table.
+   - Replace std::map/robin_map lookup in FastmemCallback with O(log N) binary
+     search over a demand-paged monotonic FastmemTableEntry array + atomic count.
+   - Defer DoNotFastmem recompilation from SIGSEGV to a lock-free queue drained
+     under cache_mutex on normal-context GetOrEmit.
+5. Safepoint Quiescent Barrier for ClearCache & cache-full handling
+   (a32_interface.cpp, a32_core.h, a32_address_space.cpp):
+   - Track active_jit_threads with Dekker seq_cst EnterExecution/LeaveExecution.
+   - On cache-full in shared mode, return nullptr from GetOrEmit so the caller
+     exits Run() via return_from_run_code and triggers Safepoint ClearCache()
+     once active_jit_threads reaches 0.
+---
+ src/dynarmic/backend/arm64/a32_address_space.cpp | 115 +++++++++++++++----
+ src/dynarmic/backend/arm64/a32_address_space.h   |   3 +-
+ src/dynarmic/backend/arm64/a32_core.h            |   6 +
+ src/dynarmic/backend/arm64/a32_interface.cpp     | 247 +++++++++++++++++++++++++++++++---
+ src/dynarmic/backend/arm64/address_space.cpp     | 206 ++++++++++++++++++++++++-----
+ src/dynarmic/backend/arm64/address_space.h       |  49 +++++++-
+ src/dynarmic/backend/exception_handler_posix.cpp |  91 ++++++++++---
+ src/dynarmic/interface/A32/a32.h                 |  29 ++++
+ src/dynarmic/interface/A32/config.h              |   6 +
+ 9 files changed, 665 insertions(+), 87 deletions(-)

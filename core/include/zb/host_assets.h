@@ -1,8 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "zb/asset_backend.h"
 #include "zb/guest_thread.h"
@@ -34,6 +37,9 @@ public:
     std::uint32_t handle_for_manager(std::uint64_t manager) {
         return manager == 0 ? 0 : managers_.add(manager);
     }
+    void remove_manager(std::uint32_t handle) {
+        if (handle != 0) (void)managers_.remove(handle);
+    }
 
     // The host AAssetManager behind a guest handle, or 0. HostConfiguration needs it for
     // AConfiguration_fromAssetManager, which takes the manager the guest already holds.
@@ -62,18 +68,21 @@ private:
     std::uint64_t short_reads_ = 0;
     // AAsset_getBuffer copies, since the NDK buffer lives outside the guest address space. An
     // asset is read-only, so one copy per asset handle is enough and is freed on AAsset_close.
-    std::uint32_t asset_buffer(std::uint32_t asset_handle, std::uint64_t asset);
+    std::uint32_t asset_buffer(std::uint32_t asset_handle);
 
     GlobalHandles managers_{HandleKind::Global};
     GlobalHandles assets_{HandleKind::Global};
     mutable std::mutex mutex_;
-    bool logged_overflow_ = false;
+    std::condition_variable buffer_cv_;
+    std::atomic<bool> logged_overflow_{false};
     static constexpr std::uint64_t kMaxBufferedBytes = 64ull << 20;
     struct BufferedAsset {
         std::uint32_t guest_addr = 0;
         std::uint64_t size = 0;
     };
     std::unordered_map<std::uint32_t, BufferedAsset> asset_buffers_;
+    std::unordered_map<std::uint32_t, std::size_t> in_flight_buffers_;
+    std::unordered_set<std::uint32_t> closing_assets_;
     std::uint64_t buffered_bytes_ = 0;
 };
 

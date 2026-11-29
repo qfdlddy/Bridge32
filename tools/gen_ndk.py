@@ -154,22 +154,30 @@ def declarations(header, names):
     return found
 
 
+# Handle parameters that the NDK documents as nullable: 0 passes nullptr through to the backend
+# instead of rejecting the call, while any non-zero unknown handle is still rejected.
+NULLABLE_HANDLES = {
+    ("AConfiguration_isBetterThan", "requested"),
+}
+
+
 def indices():
     """{name: host-call index}, from the single append-only stub space."""
     index = 0
     result = {}
     for _library, source in gen_stubs.LIBRARIES:
         for name in source():
-            if name in result:
+            target = gen_stubs.GLES1_OES_ALIASES.get(name, name)
+            if target in result:
                 continue
-            result[name] = index
+            result[target] = index
             index += 1
     return result
 
 
 def classify(result, parameters):
     """(host result type, result kind, [(host type, kind, name)]) or None when unsupported."""
-    if result not in RESULT_TYPES:
+    if result not in RESULT_TYPES or len(parameters) > 4:
         return None
     host_result, result_kind = RESULT_TYPES[result]
     arguments = []
@@ -181,6 +189,8 @@ def classify(result, parameters):
             arguments.append((SCALARS[parameter_type], "scalar", parameter_name))
         else:
             return None
+    if len(arguments) > 4:
+        return None
     return host_result, result_kind, arguments
 
 
@@ -270,9 +280,17 @@ def dispatch_include(family, entries):
         call_arguments = []
         for position, (host_type, kind, parameter_name) in enumerate(arguments):
             if kind != "scalar":
-                lines.append("    %s %s = %s(regs[%d]);" % (host_type, parameter_name, kind, position))
-                lines.append("    if (%s == nullptr) { const std::uint32_t bad = regs[%d]; regs[0] = regs[1] = 0; return reject(\"%s\", bad); }" %
-                             (parameter_name, position, name))
+                if (name, parameter_name) in NULLABLE_HANDLES:
+                    lines.append("    %s %s = nullptr;" % (host_type, parameter_name))
+                    lines.append("    if (regs[%d] != 0) {" % position)
+                    lines.append("        %s = %s(regs[%d]);" % (parameter_name, kind, position))
+                    lines.append("        if (%s == nullptr) { const std::uint32_t bad = regs[%d]; regs[0] = regs[1] = 0; return reject(\"%s\", bad); }" %
+                                 (parameter_name, position, name))
+                    lines.append("    }")
+                else:
+                    lines.append("    %s %s = %s(regs[%d]);" % (host_type, parameter_name, kind, position))
+                    lines.append("    if (%s == nullptr) { const std::uint32_t bad = regs[%d]; regs[0] = regs[1] = 0; return reject(\"%s\", bad); }" %
+                                 (parameter_name, position, name))
             else:
                 lines.append("    const %s %s = static_cast<%s>(regs[%d]);" %
                              (host_type, parameter_name, host_type, position))

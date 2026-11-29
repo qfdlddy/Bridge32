@@ -1,0 +1,1428 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 28db0fe..fc6302e 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -57,13 +57,34 @@ static std::array<s8, 16> ComputeA32PinnedGprs(const A32::UserConfig& conf) {
+     return pinned;
+ }
+ 
+-static RegisterList ComputePinnedCallerSavedMask(const std::array<s8, 16>& pinned) {
++static std::array<s8, 4> ComputeA32PinnedQregs(const A32::UserConfig& conf) {
++    std::array<s8, 4> pinned_q{-1, -1, -1, -1};
++    if (!conf.pin_hot_guest_regs || conf.very_verbose_debugging_output) {
++        return pinned_q;
++    }
++    // Pin guest Q0..Q3 (= D0..D7 = S0..S15) into host V24..V27 (leaving 24 allocatable temp FPRs
++    // and keeping V0..V3 free for untracked scratch/ABI uses). All C++ exits/trampolines save
++    // or spill V24..V27 back to A32JitState::ext_regs[0..15].
++    pinned_q[0] = 24;
++    pinned_q[1] = 25;
++    pinned_q[2] = 26;
++    pinned_q[3] = 27;
++    return pinned_q;
++}
++
++static RegisterList ComputePinnedCallerSavedMask(const std::array<s8, 16>& pinned,
++                                                 const std::array<s8, 4>& pinned_q) {
+     RegisterList mask = 0;
+     for (size_t i = 0; i < 15; ++i) {
+         if (pinned[i] >= 0 && pinned[i] < 19) {
+             mask |= RegisterList{1} << pinned[i];
+         }
+     }
++    for (const s8 hq : pinned_q) {
++        if (hq >= 0) {
++            mask |= RegisterList{1} << (hq + 32);
++        }
++    }
+     return mask;
+ }
+ 
+@@ -525,7 +546,8 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     oaknut::Label return_from_run_code, l_return_to_dispatcher;
+     const auto pinned_regs = ComputeA32PinnedGprs(conf);
+-    const RegisterList caller_saved_pinned = ComputePinnedCallerSavedMask(pinned_regs);
++    const auto pinned_qregs = ComputeA32PinnedQregs(conf);
++    const RegisterList caller_saved_pinned = ComputePinnedCallerSavedMask(pinned_regs, pinned_qregs);
+ 
+     prelude_info.run_code = code.xptr<PreludeInfo::RunCodeFuncType>();
+     {
+@@ -567,6 +589,7 @@ void A32AddressSpace::EmitPrelude() {
+ 
+         code.MOV(Xscratch2, X19);
+         EmitLoadPinnedA32Regs(code, pinned_regs);
++        EmitLoadPinnedA32QRegs(code, pinned_qregs);
+ 
+         code.LDAR(Wscratch0, Xhalt);
+         code.CBNZ(Wscratch0, return_from_run_code);
+@@ -613,6 +636,7 @@ void A32AddressSpace::EmitPrelude() {
+ 
+         code.MOV(Xscratch2, X19);
+         EmitLoadPinnedA32Regs(code, pinned_regs);
++        EmitLoadPinnedA32QRegs(code, pinned_qregs);
+ 
+         oaknut::Label step_hr_loop;
+         code.l(step_hr_loop);
+@@ -759,6 +783,7 @@ void A32AddressSpace::EmitPrelude() {
+         code.l(return_from_run_code);
+ 
+         EmitStorePinnedA32Regs(code, pinned_regs);
++        EmitStorePinnedA32QRegs(code, pinned_qregs);
+ 
+         code.LDR(Wscratch0, Xstate, offsetof(A32JitState, fpsr));
+         code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
+@@ -858,6 +883,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+ 
+         .coprocessors = conf.coprocessors,
+         .a32_pinned_gprs = ComputeA32PinnedGprs(conf),
++        .a32_pinned_qregs = ComputeA32PinnedQregs(conf),
+ 
+         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
+     };
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index be6cc13..d4b71af 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -45,9 +45,11 @@ void EmitIR<IR::Opcode::CallHostFunction>(oaknut::CodeGenerator& code, EmitConte
+     ctx.reg_alloc.SpillPinnedGprs(ctx.conf.a32_pinned_gprs);
+     ctx.reg_alloc.PrepareForCall(args[1], args[2], args[3]);
+     EmitStorePinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     code.MOV(Xscratch0, args[0].GetImmediateU64());
+     code.BLR(Xscratch0);
+     EmitLoadPinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ }
+ 
+ template<>
+@@ -213,7 +215,16 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+             gpr_order.push_back(reg);
+         }
+     }
+-    RegAlloc reg_alloc{code, fpsr_manager, std::move(gpr_order), FPR_ORDER};
++    std::vector<int> fpr_order;
++    fpr_order.reserve(FPR_ORDER.size());
++    for (const int reg : FPR_ORDER) {
++        const bool is_pinned = std::any_of(conf.a32_pinned_qregs.begin(), conf.a32_pinned_qregs.end(),
++                                           [reg](s8 p) { return p == reg; });
++        if (!is_pinned) {
++            fpr_order.push_back(reg);
++        }
++    }
++    RegAlloc reg_alloc{code, fpsr_manager, std::move(gpr_order), std::move(fpr_order)};
+     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}, {}, 0};
+     PrepareFastmemCoalescing(ctx);
+     PrepareA32RegStatePairing(ctx);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index 5627b5f..7dc1d72 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -185,9 +185,11 @@ struct EmitConfig {
+ 
+     // A32 specific
+     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
+-    // Host callee-saved GPR index for each A32::Reg (0..15), or -1 if kept in A32JitState::regs.
++    // Host GPR index for each A32::Reg (0..15), or -1 if kept in A32JitState::regs.
+     // R15 (PC) is never pinned.
+     std::array<s8, 16> a32_pinned_gprs{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
++    // Host SIMD register index for A32 Q0..Q3 (= D0..D7 = S0..S15), or -1 if kept in A32JitState::ext_regs.
++    std::array<s8, 4> a32_pinned_qregs{-1, -1, -1, -1};
+ 
+     // Debugging
+     bool very_verbose_debugging_output;
+@@ -199,6 +201,8 @@ void EmitLoadPinnedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>
+ void EmitStorePinnedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>& pinned);
+ void EmitLoadPinnedCallerSavedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>& pinned);
+ void EmitStorePinnedCallerSavedA32Regs(oaknut::CodeGenerator& code, const std::array<s8, 16>& pinned);
++void EmitLoadPinnedA32QRegs(oaknut::CodeGenerator& code, const std::array<s8, 4>& pinned_q);
++void EmitStorePinnedA32QRegs(oaknut::CodeGenerator& code, const std::array<s8, 4>& pinned_q);
+ void PrepareA32RegStatePairing(EmitContext& ctx);
+ void PrepareAluFusion(EmitContext& ctx);
+ void PrepareVectorFusion(EmitContext& ctx);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index e3d661f..559f10f 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -89,6 +89,38 @@ void EmitStorePinnedCallerSavedA32Regs(oaknut::CodeGenerator& code, const std::a
+     }
+ }
+ 
++void EmitLoadPinnedA32QRegs(oaknut::CodeGenerator& code, const std::array<s8, 4>& pinned_q) {
++    for (size_t i = 0; i < 4;) {
++        if (pinned_q[i] >= 0 && i + 1 < 4 && pinned_q[i + 1] >= 0) {
++            code.LDP(oaknut::QReg{pinned_q[i]}, oaknut::QReg{pinned_q[i + 1]}, Xstate,
++                     offsetof(A32JitState, ext_regs) + 16 * i);
++            i += 2;
++        } else if (pinned_q[i] >= 0) {
++            code.LDR(oaknut::QReg{pinned_q[i]}, Xstate,
++                     offsetof(A32JitState, ext_regs) + 16 * i);
++            i += 1;
++        } else {
++            i += 1;
++        }
++    }
++}
++
++void EmitStorePinnedA32QRegs(oaknut::CodeGenerator& code, const std::array<s8, 4>& pinned_q) {
++    for (size_t i = 0; i < 4;) {
++        if (pinned_q[i] >= 0 && i + 1 < 4 && pinned_q[i + 1] >= 0) {
++            code.STP(oaknut::QReg{pinned_q[i]}, oaknut::QReg{pinned_q[i + 1]}, Xstate,
++                     offsetof(A32JitState, ext_regs) + 16 * i);
++            i += 2;
++        } else if (pinned_q[i] >= 0) {
++            code.STR(oaknut::QReg{pinned_q[i]}, Xstate,
++                     offsetof(A32JitState, ext_regs) + 16 * i);
++            i += 1;
++        } else {
++            i += 1;
++        }
++    }
++}
++
+ void PrepareA32RegStatePairing(EmitContext& ctx) {
+     if (ctx.conf.very_verbose_debugging_output) {
+         return;
+@@ -414,6 +446,10 @@ void PrepareA32RegStatePairing(EmitContext& ctx) {
+         case IR::Opcode::A32SetExtendedRegister32: {
+             const size_t ra = static_cast<size_t>(a->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
+             const size_t rb = static_cast<size_t>(b->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
++            if ((ra < 16 && ctx.conf.a32_pinned_qregs[ra >> 2] >= 0) ||
++                (rb < 16 && ctx.conf.a32_pinned_qregs[rb >> 2] >= 0)) {
++                return false;
++            }
+             if (rb != ra + 1 && ra != rb + 1) {
+                 return false;
+             }
+@@ -432,6 +468,10 @@ void PrepareA32RegStatePairing(EmitContext& ctx) {
+         case IR::Opcode::A32SetExtendedRegister64: {
+             const size_t ra = static_cast<size_t>(a->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+             const size_t rb = static_cast<size_t>(b->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
++            if ((ra < 8 && ctx.conf.a32_pinned_qregs[ra >> 1] >= 0) ||
++                (rb < 8 && ctx.conf.a32_pinned_qregs[rb >> 1] >= 0)) {
++                return false;
++            }
+             if (rb != ra + 1 && ra != rb + 1) {
+                 return false;
+             }
+@@ -454,11 +494,19 @@ void PrepareA32RegStatePairing(EmitContext& ctx) {
+             if (A32::IsDoubleExtReg(ea) && A32::IsDoubleExtReg(eb)) {
+                 const size_t ra = static_cast<size_t>(ea) - static_cast<size_t>(A32::ExtReg::D0);
+                 const size_t rb = static_cast<size_t>(eb) - static_cast<size_t>(A32::ExtReg::D0);
++                if ((ra < 8 && ctx.conf.a32_pinned_qregs[ra >> 1] >= 0) ||
++                    (rb < 8 && ctx.conf.a32_pinned_qregs[rb >> 1] >= 0)) {
++                    return false;
++                }
+                 return rb == ra + 1 || ra == rb + 1;
+             }
+             if (A32::IsQuadExtReg(ea) && A32::IsQuadExtReg(eb)) {
+                 const size_t ra = static_cast<size_t>(ea) - static_cast<size_t>(A32::ExtReg::Q0);
+                 const size_t rb = static_cast<size_t>(eb) - static_cast<size_t>(A32::ExtReg::Q0);
++                if ((ra < 4 && ctx.conf.a32_pinned_qregs[ra] >= 0) ||
++                    (rb < 4 && ctx.conf.a32_pinned_qregs[rb] >= 0)) {
++                    return false;
++                }
+                 return rb == ra + 1 || ra == rb + 1;
+             }
+             return false;
+@@ -911,6 +959,26 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister32>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+     const bool load_gpr = ctx.gpr_only_ext_reads.count(inst) != 0;
+ 
++    if (index < 16) {
++        if (const int hq = ctx.conf.a32_pinned_qregs[index >> 2]; hq >= 0) {
++            const u8 lane = static_cast<u8>(index & 3);
++            if (load_gpr) {
++                auto Wresult = ctx.reg_alloc.WriteW(inst);
++                RegAlloc::Realize(Wresult);
++                code.UMOV(Wresult, oaknut::VRegSelector{hq}.S()[lane]);
++                return;
++            }
++            auto Sresult = ctx.reg_alloc.WriteS(inst);
++            RegAlloc::Realize(Sresult);
++            if (lane == 0) {
++                code.FMOV(Sresult, oaknut::SReg{hq});
++            } else {
++                code.DUP(Sresult, oaknut::VRegSelector{hq}.S()[lane]);
++            }
++            return;
++        }
++    }
++
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
+@@ -956,6 +1024,19 @@ void EmitIR<IR::Opcode::A32GetVector>(oaknut::CodeGenerator& code, EmitContext&
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++        if (index < 8) {
++            if (const int hq = ctx.conf.a32_pinned_qregs[index >> 1]; hq >= 0) {
++                const u8 lane = static_cast<u8>(index & 1);
++                auto Dresult = ctx.reg_alloc.WriteD(inst);
++                RegAlloc::Realize(Dresult);
++                if (lane == 0) {
++                    code.FMOV(Dresult, oaknut::DReg{hq});
++                } else {
++                    code.DUP(Dresult, oaknut::VRegSelector{hq}.D()[1]);
++                }
++                return;
++            }
++        }
+         if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+             IR::Inst* second = it->second;
+             const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+@@ -974,6 +1055,12 @@ void EmitIR<IR::Opcode::A32GetVector>(oaknut::CodeGenerator& code, EmitContext&
+         code.LDR(Dresult, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++        if (index < 4) {
++            if (const int hq = ctx.conf.a32_pinned_qregs[index]; hq >= 0) {
++                ctx.reg_alloc.DefineAsPinnedFpr(inst, hq);
++                return;
++            }
++        }
+         if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+             IR::Inst* second = it->second;
+             const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::Q0);
+@@ -1000,6 +1087,26 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister64>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+     const bool load_gpr = ctx.gpr_only_ext_reads.count(inst) != 0;
+ 
++    if (index < 8) {
++        if (const int hq = ctx.conf.a32_pinned_qregs[index >> 1]; hq >= 0) {
++            const u8 lane = static_cast<u8>(index & 1);
++            if (load_gpr) {
++                auto Xresult = ctx.reg_alloc.WriteX(inst);
++                RegAlloc::Realize(Xresult);
++                code.UMOV(Xresult, oaknut::VRegSelector{hq}.D()[lane]);
++                return;
++            }
++            auto Dresult = ctx.reg_alloc.WriteD(inst);
++            RegAlloc::Realize(Dresult);
++            if (lane == 0) {
++                code.FMOV(Dresult, oaknut::DReg{hq});
++            } else {
++                code.DUP(Dresult, oaknut::VRegSelector{hq}.D()[1]);
++            }
++            return;
++        }
++    }
++
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+@@ -1150,6 +1257,32 @@ void EmitIR<IR::Opcode::A32SetExtendedRegister32>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (index < 16) {
++        if (const int hq = ctx.conf.a32_pinned_qregs[index >> 2]; hq >= 0) {
++            const u8 lane = static_cast<u8>(index & 3);
++            ctx.reg_alloc.EvictPinnedFpr(hq);
++            if (args[1].IsImmediate()) {
++                const u32 imm = args[1].GetImmediateU32();
++                if (imm == 0) {
++                    code.INS(oaknut::VRegSelector{hq}.S()[lane], WZR);
++                } else {
++                    code.MOV(Wscratch0, imm);
++                    code.INS(oaknut::VRegSelector{hq}.S()[lane], Wscratch0);
++                }
++                return;
++            }
++            if (args[1].IsInGpr()) {
++                auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
++                RegAlloc::Realize(Wvalue);
++                code.INS(oaknut::VRegSelector{hq}.S()[lane], Wvalue);
++                return;
++            }
++            auto Svalue = ctx.reg_alloc.ReadS(args[1]);
++            RegAlloc::Realize(Svalue);
++            code.INS(oaknut::VRegSelector{hq}.S()[lane], oaknut::VRegSelector{Svalue->index()}.S()[0]);
++            return;
++        }
++    }
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
+@@ -1236,6 +1369,32 @@ void EmitIR<IR::Opcode::A32SetExtendedRegister64>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (index < 8) {
++        if (const int hq = ctx.conf.a32_pinned_qregs[index >> 1]; hq >= 0) {
++            const u8 lane = static_cast<u8>(index & 1);
++            ctx.reg_alloc.EvictPinnedFpr(hq);
++            if (args[1].IsImmediate()) {
++                const u64 imm = args[1].GetImmediateU64();
++                if (imm == 0) {
++                    code.INS(oaknut::VRegSelector{hq}.D()[lane], XZR);
++                } else {
++                    code.MOV(Xscratch0, imm);
++                    code.INS(oaknut::VRegSelector{hq}.D()[lane], Xscratch0);
++                }
++                return;
++            }
++            if (args[1].IsInGpr()) {
++                auto Xvalue = ctx.reg_alloc.ReadX(args[1]);
++                RegAlloc::Realize(Xvalue);
++                code.INS(oaknut::VRegSelector{hq}.D()[lane], Xvalue);
++                return;
++            }
++            auto Dvalue = ctx.reg_alloc.ReadD(args[1]);
++            RegAlloc::Realize(Dvalue);
++            code.INS(oaknut::VRegSelector{hq}.D()[lane], oaknut::VRegSelector{Dvalue->index()}.D()[0]);
++            return;
++        }
++    }
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+@@ -1324,6 +1483,14 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+     if (is_zero) {
+         if (A32::IsDoubleExtReg(reg)) {
+             const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++            if (index < 8) {
++                if (const int hq = ctx.conf.a32_pinned_qregs[index >> 1]; hq >= 0) {
++                    const u8 lane = static_cast<u8>(index & 1);
++                    ctx.reg_alloc.EvictPinnedFpr(hq);
++                    code.INS(oaknut::VRegSelector{hq}.D()[lane], XZR);
++                    return;
++                }
++            }
+             if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+                 const size_t index_b = static_cast<size_t>(it->second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+                 const size_t lo = index < index_b ? index : index_b;
+@@ -1333,6 +1500,13 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+             code.STR(XZR, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+         } else {
+             const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++            if (index < 4) {
++                if (const int hq = ctx.conf.a32_pinned_qregs[index]; hq >= 0) {
++                    ctx.reg_alloc.EvictPinnedFpr(hq);
++                    code.MOVI(oaknut::QReg{hq}.B16(), 0);
++                    return;
++                }
++            }
+             if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+                 const size_t index_b = static_cast<size_t>(it->second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::Q0);
+                 code.STP(XZR, XZR, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u64) * index);
+@@ -1348,6 +1522,16 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++        if (index < 8) {
++            if (const int hq = ctx.conf.a32_pinned_qregs[index >> 1]; hq >= 0) {
++                const u8 lane = static_cast<u8>(index & 1);
++                ctx.reg_alloc.EvictPinnedFpr(hq);
++                auto Dvalue = ctx.reg_alloc.ReadD(args[1]);
++                RegAlloc::Realize(Dvalue);
++                code.INS(oaknut::VRegSelector{hq}.D()[lane], oaknut::VRegSelector{Dvalue->index()}.D()[0]);
++                return;
++            }
++        }
+         if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+             IR::Inst* second = it->second;
+             const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+@@ -1367,6 +1551,18 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+         code.STR(Dvalue, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++        if (index < 4) {
++            if (const int hq = ctx.conf.a32_pinned_qregs[index]; hq >= 0) {
++                if (ctx.reg_alloc.IsInFpr(args[1], hq)) {
++                    return;
++                }
++                ctx.reg_alloc.EvictPinnedFpr(hq);
++                auto Qvalue = ctx.reg_alloc.ReadQ(args[1]);
++                RegAlloc::Realize(Qvalue);
++                code.MOV(oaknut::QReg{hq}.B16(), Qvalue->B16());
++                return;
++            }
++        }
+         if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+             IR::Inst* second = it->second;
+             const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::Q0);
+@@ -1737,6 +1933,7 @@ void EmitIR<IR::Opcode::A32CallSupervisor>(oaknut::CodeGenerator& code, EmitCont
+     ctx.reg_alloc.SpillPinnedGprs(ctx.conf.a32_pinned_gprs);
+     ctx.reg_alloc.PrepareForCall();
+     EmitStorePinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ 
+     if (ctx.conf.enable_cycle_counting) {
+         code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
+@@ -1754,6 +1951,7 @@ void EmitIR<IR::Opcode::A32CallSupervisor>(oaknut::CodeGenerator& code, EmitCont
+     }
+ 
+     EmitLoadPinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ }
+ 
+ template<>
+@@ -1762,6 +1960,7 @@ void EmitIR<IR::Opcode::A32ExceptionRaised>(oaknut::CodeGenerator& code, EmitCon
+     ctx.reg_alloc.SpillPinnedGprs(ctx.conf.a32_pinned_gprs);
+     ctx.reg_alloc.PrepareForCall();
+     EmitStorePinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ 
+     if (ctx.conf.enable_cycle_counting) {
+         code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
+@@ -1780,6 +1979,7 @@ void EmitIR<IR::Opcode::A32ExceptionRaised>(oaknut::CodeGenerator& code, EmitCon
+     }
+ 
+     EmitLoadPinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ }
+ 
+ template<>
+@@ -1801,8 +2001,10 @@ void EmitIR<IR::Opcode::A32InstructionSynchronizationBarrier>(oaknut::CodeGenera
+     ctx.reg_alloc.SpillPinnedGprs(ctx.conf.a32_pinned_gprs);
+     ctx.reg_alloc.PrepareForCall();
+     EmitStorePinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     EmitRelocation(code, ctx, LinkTarget::InstructionSynchronizationBarrierRaised);
+     EmitLoadPinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ }
+ 
+ template<>
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+index de75c6d..bc6af53 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -27,6 +27,7 @@ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A3
+     ctx.reg_alloc.SpillPinnedGprs(ctx.conf.a32_pinned_gprs);
+     ctx.reg_alloc.PrepareForCall({}, arg0, arg1);
+     EmitStorePinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ 
+     if (callback.user_arg) {
+         code.MOV(X0, reinterpret_cast<u64>(*callback.user_arg));
+@@ -36,6 +37,7 @@ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A3
+     code.BLR(Xscratch0);
+ 
+     EmitLoadPinnedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+ 
+     if (inst) {
+         ctx.reg_alloc.DefineAsRegister(inst, X0);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+index e371cb8..a39d6d7 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -528,7 +528,10 @@ static void EmitConditionalSelect(oaknut::CodeGenerator& code, EmitContext& ctx,
+     const IR::Cond cond = args[0].GetImmediateCond();
+     const auto host_cond = static_cast<oaknut::Cond>(cond);
+ 
+-    if (args[1].IsInFpr() && args[2].IsInFpr()) {
++    const bool fpr_then = args[1].IsInFpr();
++    const bool fpr_else = args[2].IsInFpr();
++    if ((fpr_then && fpr_else) ||
++        (allow_imm_opt && ((fpr_then && args[2].IsImmediate()) || (fpr_else && args[1].IsImmediate())))) {
+         auto Vresult = ctx.reg_alloc.WriteVec<bitsize>(inst);
+         auto Vthen = ctx.reg_alloc.ReadVec<bitsize>(args[1]);
+         auto Velse = ctx.reg_alloc.ReadVec<bitsize>(args[2]);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index ac7bdf2..201a3d7 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -164,8 +164,10 @@ void CallbackOnlyEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, I
+     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+ 
+     EmitStorePinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     EmitRelocation(code, ctx, ReadMemoryLinkTarget(bitsize));
+     EmitLoadPinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     if (ordered) {
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
+@@ -195,8 +197,10 @@ void CallbackOnlyEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContex
+     code.MOV(Wscratch0, 1);
+     code.STRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
+     EmitStorePinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     EmitRelocation(code, ctx, ExclusiveReadMemoryLinkTarget(bitsize));
+     EmitLoadPinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     if (ordered) {
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
+@@ -224,8 +228,10 @@ void CallbackOnlyEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx,
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
+     EmitStorePinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     EmitRelocation(code, ctx, WriteMemoryLinkTarget(bitsize));
+     EmitLoadPinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     if (ordered) {
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
+@@ -247,8 +253,10 @@ void CallbackOnlyEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitConte
+     code.CBZ(Wscratch0, end);
+     code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+     EmitStorePinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitStorePinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     EmitRelocation(code, ctx, ExclusiveWriteMemoryLinkTarget(bitsize));
+     EmitLoadPinnedCallerSavedA32Regs(code, ctx.conf.a32_pinned_gprs);
++    EmitLoadPinnedA32QRegs(code, ctx.conf.a32_pinned_qregs);
+     if (ordered) {
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index fc3c870..f202eae 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -340,6 +340,42 @@ void RegAlloc::SpillPinnedGprs(const std::array<s8, 16>& pinned) {
+     }
+ }
+ 
++void RegAlloc::DefineAsPinnedFpr(IR::Inst* inst, int host_reg) {
++    defined_insts.insert(inst);
++
++    ASSERT(!ValueLocation(inst));
++    const size_t expected = ExpectedUses(inst);
++    if (expected == 0) {
++        return;
++    }
++    auto& info = fprs[static_cast<size_t>(host_reg)];
++    ASSERT(!info.locked && !info.realized);
++    info.values.push_back(inst);
++    info.expected_uses += expected;
++    info.last_used = ++use_clock;
++}
++
++bool RegAlloc::IsInFpr(const Argument& arg, int host_reg) const {
++    if (arg.IsImmediate()) {
++        return false;
++    }
++    const auto loc = ValueLocation(arg.value.GetInst());
++    return loc.has_value() && loc->kind == HostLoc::Kind::Fpr && loc->index == host_reg;
++}
++
++void RegAlloc::EvictPinnedFpr(int host_reg) {
++    auto& info = fprs[static_cast<size_t>(host_reg)];
++    ASSERT(!info.locked && !info.realized);
++    if (info.values.empty()) {
++        return;
++    }
++    const int new_location_index = AllocateRegister(fprs, fpr_order);
++    SpillFpr(new_location_index);
++    code.MOV(oaknut::QReg{new_location_index}.B16(), oaknut::QReg{host_reg}.B16());
++    fprs[static_cast<size_t>(new_location_index)] = std::exchange(info, {});
++    fprs[static_cast<size_t>(new_location_index)].last_used = ++use_clock;
++}
++
+ void RegAlloc::UpdateAllUses() {
+     for (auto& gpr : gprs) {
+         gpr.UpdateUses();
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 603faf9..94b9178 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -296,6 +296,9 @@ public:
+     bool IsInGpr(const Argument& arg, int host_reg) const;
+     void EvictPinnedGpr(int host_reg);
+     void SpillPinnedGprs(const std::array<s8, 16>& pinned);
++    void DefineAsPinnedFpr(IR::Inst* inst, int host_reg);
++    bool IsInFpr(const Argument& arg, int host_reg) const;
++    void EvictPinnedFpr(int host_reg);
+ 
+     void ReadWriteFlags(Argument& read, IR::Inst* write);
+     void SpillFlags();
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 0ea5a1c..311bf2e 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -35,7 +35,15 @@ struct TranslatorVisitor final {
+ 
+     bool CanInlineConditionalSelect(Cond cond, bool S, Reg d) const {
+         return cond != Cond::AL && cond != Cond::NV && !S && d != Reg::PC &&
+-               cond_state == ConditionalState::None && !ir.block.empty();
++               cond_state == ConditionalState::None;
++    }
++
++    bool CanInlineVfpConditionalSelect(Cond cond) const {
++        return !ir.current_location.TFlag() &&
++               cond != Cond::AL && cond != Cond::NV &&
++               cond_state == ConditionalState::None &&
++               ir.current_location.FPSCR().Len() == 1 &&
++               ir.current_location.FPSCR().Stride() == 1;
+     }
+ 
+     bool ArmConditionPassed(Cond cond);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp b/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+index 8075ee8..d29e59b 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+@@ -9,7 +9,8 @@ namespace Dynarmic::A32 {
+ 
+ // ADC{S}<c> <Rd>, <Rn>, #<imm>
+ bool TranslatorVisitor::arm_ADC_imm(Cond cond, bool S, Reg n, Reg d, int rotate, Imm<8> imm8) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -26,7 +27,7 @@ bool TranslatorVisitor::arm_ADC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+@@ -35,7 +36,8 @@ bool TranslatorVisitor::arm_ADC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+ 
+ // ADC{S}<c> <Rd>, <Rn>, <Rm>{, <shift>}
+ bool TranslatorVisitor::arm_ADC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5, ShiftType shift, Reg m) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -52,7 +54,7 @@ bool TranslatorVisitor::arm_ADC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+@@ -816,7 +818,8 @@ bool TranslatorVisitor::arm_RSB_rsr(Cond cond, bool S, Reg n, Reg d, Reg s, Shif
+ 
+ // RSC{S}<c> <Rd>, <Rn>, #<const>
+ bool TranslatorVisitor::arm_RSC_imm(Cond cond, bool S, Reg n, Reg d, int rotate, Imm<8> imm8) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -833,7 +836,7 @@ bool TranslatorVisitor::arm_RSC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+@@ -842,7 +845,8 @@ bool TranslatorVisitor::arm_RSC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+ }
+ 
+ bool TranslatorVisitor::arm_RSC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5, ShiftType shift, Reg m) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -859,7 +863,7 @@ bool TranslatorVisitor::arm_RSC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+@@ -892,7 +896,8 @@ bool TranslatorVisitor::arm_RSC_rsr(Cond cond, bool S, Reg n, Reg d, Reg s, Shif
+ 
+ // SBC{S}<c> <Rd>, <Rn>, #<const>
+ bool TranslatorVisitor::arm_SBC_imm(Cond cond, bool S, Reg n, Reg d, int rotate, Imm<8> imm8) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -909,7 +914,7 @@ bool TranslatorVisitor::arm_SBC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+@@ -919,7 +924,8 @@ bool TranslatorVisitor::arm_SBC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+ 
+ // SBC{S}<c> <Rd>, <Rn>, <Rm>{, <shift>}
+ bool TranslatorVisitor::arm_SBC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5, ShiftType shift, Reg m) {
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, S, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -936,7 +942,7 @@ bool TranslatorVisitor::arm_SBC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         return false;
+     }
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, IR::U32{result}, ir.GetRegister(d)) : IR::U32{result});
+     if (S) {
+         ir.SetCpsrNZCV(ir.NZCVFrom(result));
+     }
+diff --git a/src/dynarmic/frontend/A32/translate/impl/extension.cpp b/src/dynarmic/frontend/A32/translate/impl/extension.cpp
+index 3ee6a67..afbc51f 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/extension.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/extension.cpp
+@@ -18,15 +18,16 @@ bool TranslatorVisitor::arm_SXTAB(Cond cond, Reg n, Reg d, SignExtendRotation ro
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto reg_n = ir.GetRegister(n);
+-    const auto result = ir.Add(reg_n, ir.SignExtendByteToWord(ir.LeastSignificantByte(rotated)));
++    const IR::U32 result = ir.Add(reg_n, ir.SignExtendByteToWord(ir.LeastSignificantByte(rotated)));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -56,15 +57,16 @@ bool TranslatorVisitor::arm_SXTAH(Cond cond, Reg n, Reg d, SignExtendRotation ro
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto reg_n = ir.GetRegister(n);
+-    const auto result = ir.Add(reg_n, ir.SignExtendHalfToWord(ir.LeastSignificantHalf(rotated)));
++    const IR::U32 result = ir.Add(reg_n, ir.SignExtendHalfToWord(ir.LeastSignificantHalf(rotated)));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -74,14 +76,15 @@ bool TranslatorVisitor::arm_SXTB(Cond cond, Reg d, SignExtendRotation rotate, Re
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto result = ir.SignExtendByteToWord(ir.LeastSignificantByte(rotated));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -110,14 +113,15 @@ bool TranslatorVisitor::arm_SXTH(Cond cond, Reg d, SignExtendRotation rotate, Re
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto result = ir.SignExtendHalfToWord(ir.LeastSignificantHalf(rotated));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -127,15 +131,16 @@ bool TranslatorVisitor::arm_UXTAB(Cond cond, Reg n, Reg d, SignExtendRotation ro
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto reg_n = ir.GetRegister(n);
+-    const auto result = ir.Add(reg_n, ir.ZeroExtendByteToWord(ir.LeastSignificantByte(rotated)));
++    const IR::U32 result = ir.Add(reg_n, ir.ZeroExtendByteToWord(ir.LeastSignificantByte(rotated)));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -164,15 +169,16 @@ bool TranslatorVisitor::arm_UXTAH(Cond cond, Reg n, Reg d, SignExtendRotation ro
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto reg_n = ir.GetRegister(n);
+-    const auto result = ir.Add(reg_n, ir.ZeroExtendHalfToWord(ir.LeastSignificantHalf(rotated)));
++    const IR::U32 result = ir.Add(reg_n, ir.ZeroExtendHalfToWord(ir.LeastSignificantHalf(rotated)));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -182,13 +188,14 @@ bool TranslatorVisitor::arm_UXTB(Cond cond, Reg d, SignExtendRotation rotate, Re
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto result = ir.ZeroExtendByteToWord(ir.LeastSignificantByte(rotated));
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -215,14 +222,15 @@ bool TranslatorVisitor::arm_UXTH(Cond cond, Reg d, SignExtendRotation rotate, Re
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rotated = Rotate(ir, m, rotate);
+     const auto result = ir.ZeroExtendHalfToWord(ir.LeastSignificantHalf(rotated));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/misc.cpp b/src/dynarmic/frontend/A32/translate/impl/misc.cpp
+index ef54b66..a73d429 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/misc.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/misc.cpp
+@@ -18,7 +18,8 @@ bool TranslatorVisitor::arm_BFC(Cond cond, Imm<5> msb, Reg d, Imm<5> lsb) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -28,7 +29,7 @@ bool TranslatorVisitor::arm_BFC(Cond cond, Imm<5> msb, Reg d, Imm<5> lsb) {
+     const IR::U32 operand = ir.GetRegister(d);
+     const IR::U32 result = ir.And(operand, ir.Imm32(mask));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, operand) : result);
+     return true;
+ }
+ 
+@@ -41,7 +42,8 @@ bool TranslatorVisitor::arm_BFI(Cond cond, Imm<5> msb, Reg d, Imm<5> lsb, Reg n)
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -49,11 +51,12 @@ bool TranslatorVisitor::arm_BFI(Cond cond, Imm<5> msb, Reg d, Imm<5> lsb, Reg n)
+     const u32 msb_value = msb.ZeroExtend();
+     const u32 inclusion_mask = mcl::bit::ones<u32>(msb_value - lsb_value + 1) << lsb_value;
+     const u32 exclusion_mask = ~inclusion_mask;
+-    const IR::U32 operand1 = ir.And(ir.GetRegister(d), ir.Imm32(exclusion_mask));
++    const IR::U32 old_d = ir.GetRegister(d);
++    const IR::U32 operand1 = ir.And(old_d, ir.Imm32(exclusion_mask));
+     const IR::U32 operand2 = ir.And(ir.LogicalShiftLeft(ir.GetRegister(n), ir.Imm8(u8(lsb_value))), ir.Imm32(inclusion_mask));
+     const IR::U32 result = ir.Or(operand1, operand2);
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, old_d) : result);
+     return true;
+ }
+ 
+@@ -63,11 +66,13 @@ bool TranslatorVisitor::arm_CLZ(Cond cond, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+-    ir.SetRegister(d, ir.CountLeadingZeros(ir.GetRegister(m)));
++    const IR::U32 result = ir.CountLeadingZeros(ir.GetRegister(m));
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -77,7 +82,8 @@ bool TranslatorVisitor::arm_MOVT(Cond cond, Imm<4> imm4, Reg d, Imm<12> imm12) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -85,7 +91,7 @@ bool TranslatorVisitor::arm_MOVT(Cond cond, Imm<4> imm4, Reg d, Imm<12> imm12) {
+     const IR::U32 operand = ir.GetRegister(d);
+     const IR::U32 result = ir.Or(ir.And(operand, ir.Imm32(0x0000FFFFU)), imm16);
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, operand) : result);
+     return true;
+ }
+ 
+@@ -94,13 +100,14 @@ bool TranslatorVisitor::arm_MOVW(Cond cond, Imm<4> imm4, Reg d, Imm<12> imm12) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const IR::U32 imm = ir.Imm32(concatenate(imm4, imm12).ZeroExtend());
+ 
+-    ir.SetRegister(d, imm);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, imm, ir.GetRegister(d)) : imm);
+     return true;
+ }
+ 
+@@ -117,7 +124,8 @@ bool TranslatorVisitor::arm_SBFX(Cond cond, Imm<5> widthm1, Reg d, Imm<5> lsb, R
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -129,7 +137,7 @@ bool TranslatorVisitor::arm_SBFX(Cond cond, Imm<5> widthm1, Reg d, Imm<5> lsb, R
+     const IR::U32 tmp = ir.LogicalShiftLeft(operand, ir.Imm8(left_shift_amount));
+     const IR::U32 result = ir.ArithmeticShiftRight(tmp, ir.Imm8(right_shift_amount));
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -164,7 +172,8 @@ bool TranslatorVisitor::arm_UBFX(Cond cond, Imm<5> widthm1, Reg d, Imm<5> lsb, R
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -172,7 +181,7 @@ bool TranslatorVisitor::arm_UBFX(Cond cond, Imm<5> widthm1, Reg d, Imm<5> lsb, R
+     const IR::U32 mask = ir.Imm32(mcl::bit::ones<u32>(widthm1_value + 1));
+     const IR::U32 result = ir.And(ir.LogicalShiftRight(operand, ir.Imm8(u8(lsb_value))), mask);
+ 
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/reversal.cpp b/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
+index 9e264a6..df9f8bd 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/reversal.cpp
+@@ -13,11 +13,13 @@ bool TranslatorVisitor::arm_RBIT(Cond cond, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+-    ir.SetRegister(d, ir.BitReverse32(ir.GetRegister(m)));
++    const auto result = ir.BitReverse32(ir.GetRegister(m));
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -27,12 +29,13 @@ bool TranslatorVisitor::arm_REV(Cond cond, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto result = ir.ByteReverseWord(ir.GetRegister(m));
+-    ir.SetRegister(d, result);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -42,11 +45,13 @@ bool TranslatorVisitor::arm_REV16(Cond cond, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+-    ir.SetRegister(d, ir.ByteReverseHalf32(ir.GetRegister(m)));
++    const auto result = ir.ByteReverseHalf32(ir.GetRegister(m));
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+@@ -56,12 +61,14 @@ bool TranslatorVisitor::arm_REVSH(Cond cond, Reg d, Reg m) {
+         return UnpredictableInstruction();
+     }
+ 
+-    if (!ArmConditionPassed(cond)) {
++    const bool inline_cond = CanInlineConditionalSelect(cond, false, d);
++    if (!inline_cond && !ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto rev_half = ir.ByteReverseHalf(ir.LeastSignificantHalf(ir.GetRegister(m)));
+-    ir.SetRegister(d, ir.SignExtendHalfToWord(rev_half));
++    const auto result = ir.SignExtendHalfToWord(rev_half);
++    ir.SetRegister(d, inline_cond ? ir.ConditionalSelect(cond, result, ir.GetRegister(d)) : result);
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+index 53ca1ff..28964bd 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+@@ -685,7 +685,8 @@ bool TranslatorVisitor::vfp_VDUP(Cond cond, Imm<1> B, bool Q, size_t Vd, Reg t,
+ // VMOV<c>.F64 <Dd>, #<imm>
+ // VMOV<c>.F32 <Sd>, #<imm>
+ bool TranslatorVisitor::vfp_VMOV_imm(Cond cond, bool D, Imm<4> imm4H, size_t Vd, bool sz, Imm<4> imm4L) {
+-    if (!VFPConditionPassed(cond)) {
++    const bool inline_cond = CanInlineVfpConditionalSelect(cond);
++    if (!inline_cond && !VFPConditionPassed(cond)) {
+         return true;
+     }
+ 
+@@ -701,13 +702,15 @@ bool TranslatorVisitor::vfp_VMOV_imm(Cond cond, bool D, Imm<4> imm4H, size_t Vd,
+         const u64 exp = (imm8.Bit<6>() ? 0x3FC : 0x400) | imm8.Bits<4, 5, u64>();
+         const u64 fract = imm8.Bits<0, 3, u64>() << 48;
+         const u64 immediate = (sign << 63) | (exp << 52) | fract;
+-        ir.SetExtendedRegister(d, ir.Imm64(immediate));
++        const IR::U64 val = ir.Imm64(immediate);
++        ir.SetExtendedRegister(d, inline_cond ? ir.ConditionalSelect(cond, val, IR::U64{ir.GetExtendedRegister(d)}) : val);
+     } else {
+         const u32 sign = static_cast<u32>(imm8.Bit<7>());
+         const u32 exp = (imm8.Bit<6>() ? 0x7C : 0x80) | imm8.Bits<4, 5>();
+         const u32 fract = imm8.Bits<0, 3>() << 19;
+         const u32 immediate = (sign << 31) | (exp << 23) | fract;
+-        ir.SetExtendedRegister(d, ir.Imm32(immediate));
++        const IR::U32 val = ir.Imm32(immediate);
++        ir.SetExtendedRegister(d, inline_cond ? ir.ConditionalSelect(cond, val, IR::U32{ir.GetExtendedRegister(d)}) : val);
+     }
+     return true;
+ }
+@@ -715,13 +718,23 @@ bool TranslatorVisitor::vfp_VMOV_imm(Cond cond, bool D, Imm<4> imm4H, size_t Vd,
+ // VMOV<c>.F64 <Dd>, <Dm>
+ // VMOV<c>.F32 <Sd>, <Sm>
+ bool TranslatorVisitor::vfp_VMOV_reg(Cond cond, bool D, size_t Vd, bool sz, bool M, size_t Vm) {
+-    if (!VFPConditionPassed(cond)) {
++    const bool inline_cond = CanInlineVfpConditionalSelect(cond);
++    if (!inline_cond && !VFPConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const auto d = ToExtReg(sz, Vd, D);
+     const auto m = ToExtReg(sz, Vm, M);
+ 
++    if (inline_cond) {
++        if (sz) {
++            ir.SetExtendedRegister(d, ir.ConditionalSelect(cond, IR::U64{ir.GetExtendedRegister(m)}, IR::U64{ir.GetExtendedRegister(d)}));
++        } else {
++            ir.SetExtendedRegister(d, ir.ConditionalSelect(cond, IR::U32{ir.GetExtendedRegister(m)}, IR::U32{ir.GetExtendedRegister(d)}));
++        }
++        return true;
++    }
++
+     return EmitVfpVectorOperation(sz, d, m, [this](ExtReg d, ExtReg m) {
+         ir.SetExtendedRegister(d, ir.GetExtendedRegister(m));
+     });
+diff --git a/src/dynarmic/frontend/A32/translate/translate_thumb.cpp b/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
+index 9ea8ecc..0c52b33 100644
+--- a/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
+@@ -108,6 +108,30 @@ bool TryInlineThumb16ConditionalAlu(TranslatorVisitor& v, u16 inst, Cond cond) {
+ 
+     const u16 top5 = inst >> 11;
+     switch (top5) {
++    case 0b00000: {  // LSL Rd, Rm, #imm5 (imm5 == 0 is UNPREDICTABLE in IT block)
++        const u8 imm5 = static_cast<u8>((inst >> 6) & 0x1F);
++        if (imm5 == 0) {
++            return false;
++        }
++        const Reg d = static_cast<Reg>(inst & 7);
++        const Reg m = static_cast<Reg>((inst >> 3) & 7);
++        select_set(d, ir.LogicalShiftLeft(ir.GetRegister(m), ir.Imm8(imm5), ir.Imm1(0)).result);
++        return true;
++    }
++    case 0b00001: {  // LSR Rd, Rm, #imm5 (imm5 == 0 -> shift by 32)
++        const u8 imm5 = static_cast<u8>((inst >> 6) & 0x1F);
++        const Reg d = static_cast<Reg>(inst & 7);
++        const Reg m = static_cast<Reg>((inst >> 3) & 7);
++        select_set(d, ir.LogicalShiftRight(ir.GetRegister(m), ir.Imm8(imm5 ? imm5 : u8{32}), ir.Imm1(0)).result);
++        return true;
++    }
++    case 0b00010: {  // ASR Rd, Rm, #imm5 (imm5 == 0 -> shift by 32)
++        const u8 imm5 = static_cast<u8>((inst >> 6) & 0x1F);
++        const Reg d = static_cast<Reg>(inst & 7);
++        const Reg m = static_cast<Reg>((inst >> 3) & 7);
++        select_set(d, ir.ArithmeticShiftRight(ir.GetRegister(m), ir.Imm8(imm5 ? imm5 : u8{32}), ir.Imm1(0)).result);
++        return true;
++    }
+     case 0b00011: {
+         // ADD/SUB (reg T1 / imm T1): 00011 op(2) rm_or_imm3(3) rn(3) rd(3)
+         const Reg d = static_cast<Reg>(inst & 7);
+@@ -207,6 +231,185 @@ bool TryInlineThumb16ConditionalAlu(TranslatorVisitor& v, u16 inst, Cond cond) {
+     return false;
+ }
+ 
++// Inline pure non-flag-setting Thumb-32 ALU/MOV instructions inside an IT block as
++// ConditionalSelect32 so CMP + IT/ITE/ITT + Thumb-32 ops stay in a single basic block.
++bool TryInlineThumb32ConditionalAlu(TranslatorVisitor& v, u32 inst, Cond cond) {
++    auto& ir = v.ir;
++    auto select_set = [&](Reg d, const IR::U32& result) {
++        ir.SetRegister(d, ir.ConditionalSelect(cond, result, ir.GetRegister(d)));
++    };
++
++    // Data Processing (Shifted Register): 1110101 op(4) S(1) nnnn 0 imm3(3) dddd imm2(2) type(2) mmmm
++    if ((inst & 0xFE00'8000u) == 0xEA00'0000u) {
++        const bool S = mcl::bit::get_bit<20>(inst);
++        if (S) {
++            return false;
++        }
++        const u32 op = (inst >> 21) & 0xFu;
++        const Reg n = static_cast<Reg>((inst >> 16) & 0xFu);
++        const Reg d = static_cast<Reg>((inst >> 8) & 0xFu);
++        const Reg m = static_cast<Reg>(inst & 0xFu);
++        if (d == Reg::PC || m == Reg::PC) {
++            return false;
++        }
++        const bool rn_is_pc = (n == Reg::PC);
++        if (rn_is_pc && op != 0b0010u && op != 0b0011u) {
++            return false;
++        }
++
++        const Imm<3> imm3{(inst >> 12) & 7u};
++        const Imm<2> imm2{(inst >> 6) & 3u};
++        const ShiftType type = static_cast<ShiftType>((inst >> 4) & 3u);
++
++        auto emit_shifted_m = [&] {
++            const IR::U1 carry_in = (type == ShiftType::ROR && imm3 == 0 && imm2 == 0) ? ir.GetCFlag() : ir.Imm1(0);
++            return v.EmitImmShift(ir.GetRegister(m), type, imm3, imm2, carry_in).result;
++        };
++
++        switch (op) {
++        case 0b0000u:  // AND
++            select_set(d, ir.And(ir.GetRegister(n), emit_shifted_m()));
++            return true;
++        case 0b0001u:  // BIC
++            select_set(d, ir.AndNot(ir.GetRegister(n), emit_shifted_m()));
++            return true;
++        case 0b0010u:  // MOV (Rn==PC) / ORR
++            select_set(d, rn_is_pc ? emit_shifted_m() : IR::U32{ir.Or(ir.GetRegister(n), emit_shifted_m())});
++            return true;
++        case 0b0011u:  // MVN (Rn==PC) / ORN
++            select_set(d, rn_is_pc ? ir.Not(emit_shifted_m()) : ir.Or(ir.GetRegister(n), ir.Not(emit_shifted_m())));
++            return true;
++        case 0b0100u:  // EOR
++            select_set(d, ir.Eor(ir.GetRegister(n), emit_shifted_m()));
++            return true;
++        case 0b1000u:  // ADD
++            select_set(d, ir.AddWithCarry(ir.GetRegister(n), emit_shifted_m(), ir.Imm1(0)));
++            return true;
++        case 0b1010u:  // ADC
++            select_set(d, ir.AddWithCarry(ir.GetRegister(n), emit_shifted_m(), ir.GetCFlag()));
++            return true;
++        case 0b1011u:  // SBC
++            select_set(d, ir.SubWithCarry(ir.GetRegister(n), emit_shifted_m(), ir.GetCFlag()));
++            return true;
++        case 0b1101u:  // SUB
++            select_set(d, ir.SubWithCarry(ir.GetRegister(n), emit_shifted_m(), ir.Imm1(1)));
++            return true;
++        case 0b1110u:  // RSB
++            select_set(d, ir.SubWithCarry(emit_shifted_m(), ir.GetRegister(n), ir.Imm1(1)));
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    // Data Processing (Modified Immediate): 11110 i 0 op(4) S(1) nnnn 0 imm3(3) dddd imm8(8)
++    if ((inst & 0xFA00'8000u) == 0xF000'0000u) {
++        const bool S = mcl::bit::get_bit<20>(inst);
++        if (S) {
++            return false;
++        }
++        const u32 op = (inst >> 21) & 0xFu;
++        const Reg n = static_cast<Reg>((inst >> 16) & 0xFu);
++        const Reg d = static_cast<Reg>((inst >> 8) & 0xFu);
++        if (d == Reg::PC) {
++            return false;
++        }
++        const bool rn_is_pc = (n == Reg::PC);
++        if (rn_is_pc && op != 0b0010u && op != 0b0011u) {
++            return false;
++        }
++
++        const Imm<1> i{(inst >> 26) & 1u};
++        const Imm<3> imm3{(inst >> 12) & 7u};
++        const Imm<8> imm8{inst & 0xFFu};
++        const u32 imm32 = v.ThumbExpandImm(i, imm3, imm8);
++
++        switch (op) {
++        case 0b0000u:  // AND
++            select_set(d, ir.And(ir.GetRegister(n), ir.Imm32(imm32)));
++            return true;
++        case 0b0001u:  // BIC
++            select_set(d, ir.AndNot(ir.GetRegister(n), ir.Imm32(imm32)));
++            return true;
++        case 0b0010u:  // MOV (Rn==PC) / ORR
++            select_set(d, rn_is_pc ? ir.Imm32(imm32) : IR::U32{ir.Or(ir.GetRegister(n), ir.Imm32(imm32))});
++            return true;
++        case 0b0011u:  // MVN (Rn==PC) / ORN
++            select_set(d, rn_is_pc ? ir.Imm32(~imm32) : IR::U32{ir.Or(ir.GetRegister(n), ir.Imm32(~imm32))});
++            return true;
++        case 0b0100u:  // EOR
++            select_set(d, ir.Eor(ir.GetRegister(n), ir.Imm32(imm32)));
++            return true;
++        case 0b1000u:  // ADD
++            select_set(d, ir.AddWithCarry(ir.GetRegister(n), ir.Imm32(imm32), ir.Imm1(0)));
++            return true;
++        case 0b1010u:  // ADC
++            select_set(d, ir.AddWithCarry(ir.GetRegister(n), ir.Imm32(imm32), ir.GetCFlag()));
++            return true;
++        case 0b1011u:  // SBC
++            select_set(d, ir.SubWithCarry(ir.GetRegister(n), ir.Imm32(imm32), ir.GetCFlag()));
++            return true;
++        case 0b1101u:  // SUB
++            select_set(d, ir.SubWithCarry(ir.GetRegister(n), ir.Imm32(imm32), ir.Imm1(1)));
++            return true;
++        case 0b1110u:  // RSB
++            select_set(d, ir.SubWithCarry(ir.Imm32(imm32), ir.GetRegister(n), ir.Imm1(1)));
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    // Data Processing (Plain Binary Immediate): MOVW, MOVT, ADDW, SUBW
++    if ((inst & 0xFB00'8000u) == 0xF200'0000u) {
++        const u32 subop = (inst >> 20) & 0xFu;
++        const u32 rn_or_imm4 = (inst >> 16) & 0xFu;
++        const Reg d = static_cast<Reg>((inst >> 8) & 0xFu);
++        if (d == Reg::PC) {
++            return false;
++        }
++        const u32 i = (inst >> 26) & 1u;
++        const u32 imm3 = (inst >> 12) & 7u;
++        const u32 imm8 = inst & 0xFFu;
++        const u32 imm12 = (i << 11) | (imm3 << 8) | imm8;
++
++        switch (subop) {
++        case 0b0100u: {  // MOVW
++            const u32 imm16 = (rn_or_imm4 << 12) | imm12;
++            select_set(d, ir.Imm32(imm16));
++            return true;
++        }
++        case 0b1100u: {  // MOVT
++            const u32 imm16 = (rn_or_imm4 << 12) | imm12;
++            const IR::U32 old_d = ir.GetRegister(d);
++            const IR::U32 result = ir.Or(ir.And(old_d, ir.Imm32(0x0000FFFFu)), ir.Imm32(imm16 << 16));
++            ir.SetRegister(d, ir.ConditionalSelect(cond, result, old_d));
++            return true;
++        }
++        case 0b0000u: {  // ADDW (Rn != PC; Rn == PC is ADR)
++            const Reg n = static_cast<Reg>(rn_or_imm4);
++            if (n == Reg::PC) {
++                return false;
++            }
++            select_set(d, ir.AddWithCarry(ir.GetRegister(n), ir.Imm32(imm12), ir.Imm1(0)));
++            return true;
++        }
++        case 0b1010u: {  // SUBW (Rn != PC; Rn == PC is ADR)
++            const Reg n = static_cast<Reg>(rn_or_imm4);
++            if (n == Reg::PC) {
++                return false;
++            }
++            select_set(d, ir.SubWithCarry(ir.GetRegister(n), ir.Imm32(imm12), ir.Imm1(1)));
++            return true;
++        }
++        default:
++            return false;
++        }
++    }
++
++    return false;
++}
++
+ }  // namespace
+ 
+ IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
+@@ -235,10 +438,12 @@ IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb,
+ 
+             const bool in_it = visitor.ir.current_location.IT().IsInITBlock();
+             const Cond it_cond = visitor.ir.current_location.IT().Cond();
+-            if (is_thumb_16 && in_it && !IsUnconditionalInstruction(true, thumb_instruction) &&
++            if (in_it && !IsUnconditionalInstruction(is_thumb_16, thumb_instruction) &&
+                 it_cond != Cond::AL && it_cond != Cond::NV &&
+-                visitor.cond_state == ConditionalState::None && !visitor.ir.block.empty() &&
+-                TryInlineThumb16ConditionalAlu(visitor, static_cast<u16>(thumb_instruction), it_cond)) {
++                visitor.cond_state == ConditionalState::None &&
++                (is_thumb_16
++                     ? TryInlineThumb16ConditionalAlu(visitor, static_cast<u16>(thumb_instruction), it_cond)
++                     : TryInlineThumb32ConditionalAlu(visitor, thumb_instruction, it_cond))) {
+                 should_continue = true;
+             } else if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
+                 if (is_thumb_16) {

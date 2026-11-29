@@ -1,0 +1,374 @@
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -120,6 +120,10 @@
+     const IR::Inst* fused_check_bit_set = nullptr;
+     std::optional<oaknut::WReg> direct_check_bit_reg;
+ 
++    // Block-local A32BXWritePC -> PopRSBHint X0 forwarding (avoids r15 store-to-load stall).
++    const IR::Inst* bx_pc_forward_inst = nullptr;
++    bool bx_pc_in_x0 = false;
++
+     FP::FPCR FPCR(bool fpcr_controlled = true) const {
+         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
+         if (fpcr_controlled) {
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -174,7 +174,10 @@
+     const bool is_check_bit_term = boost::apply_visitor(
+         [](const auto& t) { return std::is_same_v<std::decay_t<decltype(t)>, IR::Term::CheckBit>; },
+         ctx.block.GetTerminal());
+-    if (!is_check_bit_term) {
++    const bool is_pop_rsb_term = boost::apply_visitor(
++        [](const auto& t) { return std::is_same_v<std::decay_t<decltype(t)>, IR::Term::PopRSBHint>; },
++        ctx.block.GetTerminal());
++    if (!is_check_bit_term && !is_pop_rsb_term) {
+         return;
+     }
+ 
+@@ -186,6 +189,25 @@
+                ctx.skipped_fused_alu.count(inst) != 0;
+     };
+ 
++    if (is_pop_rsb_term) {
++        IR::Inst* last_active = nullptr;
++        for (auto& inst_ref : ctx.block) {
++            IR::Inst* inst = &inst_ref;
++            if (is_skipped(inst)) {
++                continue;
++            }
++            const IR::Opcode op = inst->GetOpcode();
++            if (op == IR::Opcode::Void || op == IR::Opcode::A32UpdateUpperLocationDescriptor) {
++                continue;
++            }
++            last_active = inst;
++        }
++        if (last_active != nullptr && last_active->GetOpcode() == IR::Opcode::A32BXWritePC) {
++            ctx.bx_pc_forward_inst = last_active;
++        }
++        return;
++    }
++
+     IR::Inst* last_active = nullptr;
+     for (auto& inst_ref : ctx.block) {
+         IR::Inst* inst = &inst_ref;
+@@ -345,8 +367,11 @@
+ 
+         static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+         static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
+-        // Issue both independent loads together; rsb_ptr is kept pre-masked on store.
+-        code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        // Issue both independent loads together; skip r15 reload if A32BXWritePC just left it in X0.
++        if (!ctx.bx_pc_in_x0) {
++            code.LDR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        }
++        ctx.bx_pc_in_x0 = false;
+         code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+         code.ADD(X2, SP, Xscratch2);
+         code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+@@ -1070,6 +1095,7 @@
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     const u32 upper_without_t = (A32::LocationDescriptor{ctx.block.EndLocation()}.SetSingleStepping(false).UniqueHash() >> 32) & 0xFFFFFFFE;
++    const bool forward_to_x0 = (inst == ctx.bx_pc_forward_inst);
+ 
+     static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+     static_assert((offsetof(A32JitState, regs) + 15 * sizeof(u32)) % 8 == 0);
+@@ -1079,23 +1105,32 @@
+         const u32 mask = mcl::bit::get_bit<0>(new_pc) ? 0xFFFFFFFE : 0xFFFFFFFC;
+         const u32 new_upper = upper_without_t | (mcl::bit::get_bit<0>(new_pc) ? 1 : 0);
+ 
+-        code.MOV(Xscratch0, (u64{new_upper} << 32) | (new_pc & mask));
+-        code.STR(Xscratch0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        const oaknut::XReg Xdst = forward_to_x0 ? X0 : Xscratch0;
++        code.MOV(Xdst, (u64{new_upper} << 32) | (new_pc & mask));
++        code.STR(Xdst, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        if (forward_to_x0) {
++            ctx.bx_pc_in_x0 = true;
++        }
+     } else {
+         auto Wpc = ctx.reg_alloc.ReadW(args[0]);
+         RegAlloc::Realize(Wpc);
+-        ctx.reg_alloc.SpillFlags();
+ 
+-        code.ANDS(Wscratch0, Wpc, 1);
++        const oaknut::WReg Wdst = forward_to_x0 ? W0 : Wscratch1;
++        const oaknut::XReg Xdst = forward_to_x0 ? X0 : Xscratch1;
++        // Flag-free alignment mask: T=1 -> clear bit 0 (mask=1), T=0 -> clear bits 1:0 (mask=3).
++        code.AND(Wscratch0, *Wpc, 1);
+         code.MOV(Wscratch1, 3);
+-        code.CSEL(Wscratch1, Wscratch0, Wscratch1, NE);
+-        code.BIC(Wscratch1, Wpc, Wscratch1);
++        code.EOR(Wscratch1, Wscratch1, Wscratch0, LSL, 1);
++        code.BIC(Wdst, *Wpc, Wscratch1);
+         if (upper_without_t != 0) {
+-            code.MOV(Wscratch0, upper_without_t);
+-            code.CINC(Wscratch0, Wscratch0, NE);
++            code.MOV(Wscratch2, upper_without_t);
++            code.ORR(Wscratch0, Wscratch0, Wscratch2);
++        }
++        code.ORR(Xdst, Xdst, Xscratch0, LSL, 32);
++        code.STR(Xdst, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        if (forward_to_x0) {
++            ctx.bx_pc_in_x0 = true;
+         }
+-        code.ORR(Xscratch1, Xscratch1, Xscratch0, LSL, 32);
+-        code.STR(Xscratch1, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+     }
+ }
+ 
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -1882,6 +1882,15 @@
+ template<>
+ void EmitIR<IR::Opcode::ZeroExtendLongToQuad>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (args[0].IsInFpr()) {
++        auto Dvalue = ctx.reg_alloc.ReadD(args[0]);
++        auto Qresult = ctx.reg_alloc.WriteQ(inst);
++        RegAlloc::Realize(Dvalue, Qresult);
++
++        code.FMOV(Qresult->toD(), Dvalue);
++        return;
++    }
++
+     auto Xvalue = ctx.reg_alloc.ReadX(args[0]);
+     auto Qresult = ctx.reg_alloc.WriteQ(inst);
+     RegAlloc::Realize(Xvalue, Qresult);
+--- a/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp
+@@ -70,90 +70,166 @@
+     emit(Vto, Vfrom);
+ }
+ 
++static bool IsDirectFprFixedConsumer(IR::Opcode op) {
++    switch (op) {
++    case IR::Opcode::A32SetExtendedRegister32:
++    case IR::Opcode::A32SetExtendedRegister64:
++    case IR::Opcode::A32SetVector:
++    case IR::Opcode::FPFixedS32ToSingle:
++    case IR::Opcode::FPFixedU32ToSingle:
++    case IR::Opcode::FPFixedS64ToDouble:
++    case IR::Opcode::FPFixedU64ToDouble:
++    case IR::Opcode::ZeroExtendLongToQuad:
++    case IR::Opcode::Pack2x64To1x128:
++    case IR::Opcode::A32WriteMemory32:
++    case IR::Opcode::A32WriteMemory64:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool AllFixedUsersPreferFpr(const EmitContext& ctx, const IR::Inst* inst) {
++    size_t remaining = inst->UseCount();
++    if (remaining == 0) {
++        return false;
++    }
++    bool found = false;
++    size_t scanned = 0;
++    for (const auto& candidate : ctx.block) {
++        if (!found) {
++            if (&candidate == inst) {
++                found = true;
++            }
++            continue;
++        }
++        if (scanned++ >= 16) {
++            return false;
++        }
++        size_t uses_here = 0;
++        for (size_t a = 0; a < candidate.NumArgs(); ++a) {
++            const IR::Value arg = candidate.GetArg(a);
++            if (!arg.IsImmediate() && arg.GetInst() == inst) {
++                ++uses_here;
++            }
++        }
++        if (uses_here > 0) {
++            if (!IsDirectFprFixedConsumer(candidate.GetOpcode())) {
++                return false;
++            }
++            remaining -= uses_here;
++            if (remaining == 0) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ template<size_t bitsize_from, size_t bitsize_to, bool is_signed>
+ static void EmitToFixed(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    auto Rto = ctx.reg_alloc.WriteReg<std::max<size_t>(bitsize_to, 32)>(inst);
+-    auto Vfrom = ctx.reg_alloc.ReadVec<bitsize_from>(args[0]);
+     const size_t fbits = args[1].GetImmediateU8();
+     const auto rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
+-    RegAlloc::Realize(Rto, Vfrom);
+-    ctx.fpsr.Load();
+ 
+-    if (rounding_mode == FP::RoundingMode::TowardsZero) {
+-        if constexpr (is_signed) {
+-            if constexpr (bitsize_to == 16) {
+-                code.FCVTZS(Rto, Vfrom, fbits + 16);
+-                code.ASR(Wscratch0, Rto, 31);
+-                code.ADD(Rto, Rto, Wscratch0, LSR, 16);  // Round towards zero when truncating
+-                code.LSR(Rto, Rto, 16);
+-            } else if (fbits) {
+-                code.FCVTZS(Rto, Vfrom, fbits);
++    auto emit_conv = [&](auto& dst, auto& src) {
++        if (rounding_mode == FP::RoundingMode::TowardsZero) {
++            if constexpr (is_signed) {
++                if (fbits) {
++                    code.FCVTZS(dst, src, fbits);
++                } else {
++                    code.FCVTZS(dst, src);
++                }
+             } else {
+-                code.FCVTZS(Rto, Vfrom);
++                if (fbits) {
++                    code.FCVTZU(dst, src, fbits);
++                } else {
++                    code.FCVTZU(dst, src);
++                }
+             }
+         } else {
+-            if constexpr (bitsize_to == 16) {
+-                code.FCVTZU(Rto, Vfrom, fbits + 16);
+-                code.LSR(Rto, Rto, 16);
+-            } else if (fbits) {
+-                code.FCVTZU(Rto, Vfrom, fbits);
++            ASSERT(fbits == 0);
++            if constexpr (is_signed) {
++                switch (rounding_mode) {
++                case FP::RoundingMode::ToNearest_TieEven:
++                    code.FCVTNS(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsPlusInfinity:
++                    code.FCVTPS(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsMinusInfinity:
++                    code.FCVTMS(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsZero:
++                    code.FCVTZS(dst, src);
++                    break;
++                case FP::RoundingMode::ToNearest_TieAwayFromZero:
++                    code.FCVTAS(dst, src);
++                    break;
++                case FP::RoundingMode::ToOdd:
++                    ASSERT_FALSE("Unimplemented");
++                    break;
++                default:
++                    ASSERT_FALSE("Invalid RoundingMode");
++                    break;
++                }
+             } else {
+-                code.FCVTZU(Rto, Vfrom);
++                switch (rounding_mode) {
++                case FP::RoundingMode::ToNearest_TieEven:
++                    code.FCVTNU(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsPlusInfinity:
++                    code.FCVTPU(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsMinusInfinity:
++                    code.FCVTMU(dst, src);
++                    break;
++                case FP::RoundingMode::TowardsZero:
++                    code.FCVTZU(dst, src);
++                    break;
++                case FP::RoundingMode::ToNearest_TieAwayFromZero:
++                    code.FCVTAU(dst, src);
++                    break;
++                case FP::RoundingMode::ToOdd:
++                    ASSERT_FALSE("Unimplemented");
++                    break;
++                default:
++                    ASSERT_FALSE("Invalid RoundingMode");
++                    break;
++                }
+             }
+         }
+-    } else {
+-        ASSERT(fbits == 0);
+-        ASSERT(bitsize_to != 16);
++    };
++
++    if constexpr (bitsize_from == bitsize_to && (bitsize_to == 32 || bitsize_to == 64)) {
++        if (AllFixedUsersPreferFpr(ctx, inst)) {
++            auto Vto = ctx.reg_alloc.WriteVec<bitsize_to>(inst);
++            auto Vfrom = ctx.reg_alloc.ReadVec<bitsize_from>(args[0]);
++            RegAlloc::Realize(Vto, Vfrom);
++            ctx.fpsr.Load();
++            emit_conv(Vto, Vfrom);
++            return;
++        }
++    }
++
++    auto Rto = ctx.reg_alloc.WriteReg<std::max<size_t>(bitsize_to, 32)>(inst);
++    auto Vfrom = ctx.reg_alloc.ReadVec<bitsize_from>(args[0]);
++    RegAlloc::Realize(Rto, Vfrom);
++    ctx.fpsr.Load();
++
++    if constexpr (bitsize_to == 16) {
++        ASSERT(rounding_mode == FP::RoundingMode::TowardsZero);
+         if constexpr (is_signed) {
+-            switch (rounding_mode) {
+-            case FP::RoundingMode::ToNearest_TieEven:
+-                code.FCVTNS(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsPlusInfinity:
+-                code.FCVTPS(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsMinusInfinity:
+-                code.FCVTMS(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsZero:
+-                code.FCVTZS(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::ToNearest_TieAwayFromZero:
+-                code.FCVTAS(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::ToOdd:
+-                ASSERT_FALSE("Unimplemented");
+-                break;
+-            default:
+-                ASSERT_FALSE("Invalid RoundingMode");
+-                break;
+-            }
++            code.FCVTZS(Rto, Vfrom, fbits + 16);
++            code.ASR(Wscratch0, Rto, 31);
++            code.ADD(Rto, Rto, Wscratch0, LSR, 16);  // Round towards zero when truncating
++            code.LSR(Rto, Rto, 16);
+         } else {
+-            switch (rounding_mode) {
+-            case FP::RoundingMode::ToNearest_TieEven:
+-                code.FCVTNU(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsPlusInfinity:
+-                code.FCVTPU(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsMinusInfinity:
+-                code.FCVTMU(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::TowardsZero:
+-                code.FCVTZU(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::ToNearest_TieAwayFromZero:
+-                code.FCVTAU(Rto, Vfrom);
+-                break;
+-            case FP::RoundingMode::ToOdd:
+-                ASSERT_FALSE("Unimplemented");
+-                break;
+-            default:
+-                ASSERT_FALSE("Invalid RoundingMode");
+-                break;
+-            }
++            code.FCVTZU(Rto, Vfrom, fbits + 16);
++            code.LSR(Rto, Rto, 16);
+         }
++    } else {
++        emit_conv(Rto, Vfrom);
+     }
+ }
+ 

@@ -1,0 +1,22 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: lock-free hardware LDREX/STREX under Unsafe_IgnoreGlobalMonitor
+
+Even with fastmem_exclusive_access enabled, Dynarmic's ARM64 backend previously
+emitted ~50-80 instructions per LDREX/STREX to acquire a striped global monitor
+spinlock, update shared stripe bitmasks, and clear other cores' reservations.
+On multi-threaded ARM32 games (e.g. Unity/IL2CPP with 30+ threads), striped
+spinlock contention and extra code size add significant atomic overhead.
+
+Implement OptimizationFlag::Unsafe_IgnoreGlobalMonitor on the ARM64 backend:
+- FastmemEmitLockFreeExclusiveReadMemory performs a direct single-copy-atomic
+  LDR/LDAR and saves (vaddr, value, state=1) into thread-local A32JitState.
+- FastmemEmitLockFreeExclusiveWriteMemory checks thread-local (state, vaddr)
+  and runs a direct hardware LDAXR/CMP/STLXR CAS loop with zero spinlocks and
+  zero shared monitor state.
+- Fallback and CallbackOnly exclusive read/write trampolines in
+  a32_address_space.cpp match the same thread-local CAS contract so unaligned
+  or faulting exclusive accesses preserve exact guest fault semantics.
+---
+ src/dynarmic/backend/arm64/a32_address_space.cpp | 68 +++++++++++--
+ src/dynarmic/backend/arm64/emit_arm64_memory.cpp | 220 ++++++++++++++++++++++-
+ 2 files changed, 272 insertions(+), 16 deletions(-)

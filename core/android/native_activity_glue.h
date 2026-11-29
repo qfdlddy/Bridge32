@@ -17,6 +17,7 @@ class NativeActivityGlue final : public NativeActivityPlatform {
 public:
     NativeActivityGlue(HostNativeActivity& activities, HostNativeWindow* windows, HostInput* input)
         : activities_(activities), windows_(windows), input_(input) {}
+    ~NativeActivityGlue() override;
 
     bool read(std::uint64_t activity, Facts& facts) override;
     void attach(std::uint64_t activity, std::uint32_t guest_activity) override;

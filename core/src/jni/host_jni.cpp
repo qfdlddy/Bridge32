@@ -96,26 +96,54 @@ std::uint32_t loader_operation(HostJni::Impl& jni, JniBackend::Env env, bool sym
     ThreadEnvScope env_scope(state, env, error);
     if (!env_scope.active()) return 0;
 
-    bool pushed_frame = false;
+    const std::size_t pinned_mark = state.pinned_retired.size();
+    struct LoaderCleanup {
+        HostJni::Impl& jni;
+        JniThread& state;
+        JniBackend::Env env;
+        std::size_t pinned_mark;
+        bool pushed_frame = false;
+        int outer_user_frames = 0;
+
+        ~LoaderCleanup() {
+            if (pushed_frame) {
+                if (state.user_frames > 0) {
+                    log("JNI: dlopen constructor left %d unpopped PushLocalFrame frames", state.user_frames);
+                    while (state.user_frames > 0) {
+                        state.locals.pop_frame();
+                        (void)jni.backend.pop_local_frame(env, 0);
+                        --state.user_frames;
+                    }
+                }
+                state.locals.pop_frame();
+                (void)jni.backend.pop_local_frame(env, 0);
+                state.user_frames = outer_user_frames;
+            }
+            if (state.pinned_retired.size() > pinned_mark) {
+                jni.unpin_retired(state, pinned_mark);
+            }
+        }
+    } cleanup{jni, state, env, pinned_mark};
+
     if (!symbol) {
         if (!jni.ensure_guest_env(state)) {
             error = "cannot allocate guest JNIEnv for dlopen";
             return 0;
         }
-        if (env != 0 && jni.backend.push_local_frame(env, 16) == 0) {
-            state.locals.push_frame();
-            pushed_frame = true;
+        if (jni.backend.push_local_frame(env, 16) != 0) {
+            error = "cannot push JNI local frame for dlopen";
+            return 0;
         }
+        cleanup.outer_user_frames = state.user_frames;
+        state.user_frames = 0;
+        state.locals.push_frame();
+        cleanup.pushed_frame = true;
     }
 
     GuestCall allocate;
     allocate.regs = {static_cast<std::uint32_t>(text.size() + 1), 0, 0, 0};
     const auto allocated = jni.invoke(state, jni.runtime.service_api().malloc_fn, allocate);
     if (!allocated || allocated->r0 == 0) {
-        if (pushed_frame) {
-            state.locals.pop_frame();
-            (void)jni.backend.pop_local_frame(env, 0);
-        }
         error = "guest malloc for the loader string failed";
         return 0;
     }
@@ -145,10 +173,6 @@ std::uint32_t loader_operation(HostJni::Impl& jni, JniBackend::Env env, bool sym
     GuestCall release;
     release.regs = {scratch, 0, 0, 0};
     (void)jni.invoke(state, jni.runtime.service_api().free_fn, release);
-    if (pushed_frame) {
-        state.locals.pop_frame();
-        (void)jni.backend.pop_local_frame(env, 0);
-    }
     return result ? result->r0 : 0;
 }
 
@@ -162,6 +186,9 @@ const char* jni_host_call_name(std::uint32_t index) {
 }
 
 JniThread::~JniThread() {
+    if (owner != nullptr && !pinned_retired.empty()) {
+        owner->unpin_retired(*this, 0);
+    }
     // A Java thread that ran guest natives frees its guest JNIEnv on its carrier before the lease
     // ends. Guest threads free theirs in DetachCurrentThread.
     if (owner != nullptr && carrier && guest_env != 0) {
@@ -216,12 +243,26 @@ void HostJni::Impl::fatal(JniBackend::Env env, const char* fmt, ...) {
     std::abort();
 }
 
-JniBackend::Ref HostJni::Impl::resolve(JniThread& state, std::uint32_t handle, const char* function) {
+JniBackend::Ref HostJni::Impl::resolve(JniThread& state, std::uint32_t handle, const char* function,
+                                       bool pin_retired) {
     if (handle == 0) return 0;
     std::optional<std::uint64_t> ref;
     switch (handle & 3u) {
+    case static_cast<std::uint32_t>(HandleKind::ArgLocal):
     case static_cast<std::uint32_t>(HandleKind::Local):
         ref = state.locals.get(handle);
+        // A guest may keep an argument reference past the call that received it; release ART
+        // allows that because its local reference is a raw pointer. Answer it from the retired
+        // table instead of aborting (see RetiredLocals), pinning it when the caller owns an
+        // unpin scope (JniCall / call_native / ScopedRef).
+        if (!ref) {
+            ref = pin_retired ? retired.pin(handle, state.pinned_retired) : retired.get(handle);
+            if (ref && !retired_local_noted.exchange(true)) {
+                runtime_report().note_jni_detail(
+                    "retired-local",
+                    std::string(function) + " used a local reference from an earlier native call", true);
+            }
+        }
         break;
     case static_cast<std::uint32_t>(HandleKind::Global):
         ref = globals.get(handle);
@@ -234,6 +275,34 @@ JniBackend::Ref HostJni::Impl::resolve(JniThread& state, std::uint32_t handle, c
     }
     if (!ref) fatal(state.env, "%s: invalid JNI reference 0x%08x", function, handle);
     return *ref;
+}
+
+void HostJni::Impl::unpin_retired(JniThread& state, std::size_t mark) {
+    std::vector<JniBackend::Ref> to_delete;
+    while (state.pinned_retired.size() > mark) {
+        std::shared_ptr<RetiredLocals::Entry> entry = std::move(state.pinned_retired.back());
+        state.pinned_retired.pop_back();
+        if (const auto ref = retired.unpin(entry)) {
+            to_delete.push_back(*ref);
+        }
+    }
+    if (state.env == 0) {
+        if (!to_delete.empty()) {
+            std::lock_guard<std::mutex> lock(pending_retired_deletes_mutex_);
+            pending_retired_deletes_.insert(pending_retired_deletes_.end(), to_delete.begin(), to_delete.end());
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pending_retired_deletes_mutex_);
+        if (!pending_retired_deletes_.empty()) {
+            to_delete.insert(to_delete.end(), pending_retired_deletes_.begin(), pending_retired_deletes_.end());
+            pending_retired_deletes_.clear();
+        }
+    }
+    for (const JniBackend::Ref ref : to_delete) {
+        backend.delete_global_ref(state.env, ref);
+    }
 }
 
 std::uint32_t HostJni::Impl::intern_method(JniBackend::Id id, const std::string& shorty,
@@ -276,7 +345,14 @@ std::uint32_t HostJni::Impl::intern_method(JniBackend::Id id, const std::string&
     }
     const std::size_t overflow_idx = guest - kMethodPages * kMethodPageSize;
     if (method_overflow_.size() <= overflow_idx) method_overflow_.resize(overflow_idx + 1);
-    method_overflow_[overflow_idx] = MethodRecord{id, shorty, java_name, java_signature, hook};
+    MethodRecord& overflow_slot = method_overflow_[overflow_idx];
+    if (overflow_slot.id == 0) {
+        overflow_slot = MethodRecord{id, shorty, java_name, java_signature, hook};
+    } else {
+        if (hook != MethodHook::None && overflow_slot.hook != hook) overflow_slot.hook = hook;
+        if (overflow_slot.name.empty() && !java_name.empty()) overflow_slot.name = java_name;
+        if (overflow_slot.signature.empty() && !java_signature.empty()) overflow_slot.signature = java_signature;
+    }
     return guest;
 }
 
@@ -443,7 +519,23 @@ JniBackend::Env HostJni::current_env() {
 }
 
 JniBackend::Ref HostJni::resolve_ref(std::uint32_t handle, const char* function) {
-    return impl_->resolve(impl_->thread(), handle, function);
+    // External NDK bridges call resolve_ref outside a JniCall frame, so do not permanently pin
+    // into thread-local state.pinned_retired here.
+    return impl_->resolve(impl_->thread(), handle, function, false);
+}
+
+HostJni::ScopedRef::ScopedRef(HostJni& jni, std::uint32_t handle, const char* function) : jni_(&jni) {
+    JniThread& state = jni_->impl_->thread();
+    pinned_mark_ = state.pinned_retired.size();
+    ref_ = jni_->impl_->resolve(state, handle, function, true);
+}
+
+HostJni::ScopedRef::~ScopedRef() {
+    if (jni_ == nullptr) return;
+    JniThread& state = jni_->impl_->thread();
+    if (state.pinned_retired.size() > pinned_mark_) {
+        jni_->impl_->unpin_retired(state, pinned_mark_);
+    }
 }
 
 std::uint32_t HostJni::new_global_handle(JniBackend::Ref ref) {
@@ -481,6 +573,13 @@ std::uint32_t HostJni::ensure_guest_env_for_current(JniBackend::Env env) {
 std::uint32_t HostJni::new_local_handle(JniBackend::Ref ref) {
     if (ref == 0) return 0;
     return impl_->local(impl_->thread(), ref);
+}
+
+std::uint32_t HostJni::new_local_handle_from_ref(JniBackend::Env env, JniBackend::Ref ref) {
+    if (env == 0 || ref == 0) return 0;
+    const JniBackend::Ref local_ref = impl_->backend.new_local_ref(env, ref);
+    if (local_ref == 0) return 0;
+    return impl_->local(impl_->thread(), local_ref);
 }
 
 std::uint32_t HostJni::load_library_on_current(JniBackend::Env env, const std::string& path,
@@ -607,14 +706,23 @@ namespace {
     std::abort();
 }
 
-// The JNI calls whose whole subject is the pending exception's state. Holding the exception aside
-// for one of these would answer it wrongly, so they always run against the real state.
-bool jni_call_inspects_exception(std::uint32_t index) {
+// JNI calls that must run against the real exception state without deferral: exception inspection
+// and clearing calls, fatal error, PopLocalFrame and reference-deletion calls (explicitly allowed
+// by JNI with a pending exception, and PopLocalFrame would invalidate a deferred local ref), and
+// thread-attachment/env-query calls (where DetachCurrentThread invalidates the JNIEnv).
+bool jni_call_skips_exception_deferral(std::uint32_t index) {
     switch (index) {
     case ZB_JNI_HC_ExceptionOccurred:
     case ZB_JNI_HC_ExceptionDescribe:
     case ZB_JNI_HC_ExceptionClear:
     case ZB_JNI_HC_ExceptionCheck:
+    case ZB_JNI_HC_FatalError:
+    case ZB_JNI_HC_DeleteLocalRef:
+    case ZB_JNI_HC_DeleteGlobalRef:
+    case ZB_JNI_HC_DeleteWeakGlobalRef:
+    case ZB_JNI_HC_PopLocalFrame:
+    case ZB_JNI_HC_GetEnv:
+    case ZB_JNI_HC_DetachCurrentThread:
         return true;
     default:
         return false;
@@ -719,7 +827,8 @@ bool HostJni::handle_host_call(std::uint32_t index, GuestThread& thread) {
     // and one Java exception in an old game can no longer kill the process.
     const JniBackend::Env env = jni.thread().env;
     JniBackend::Ref held = 0;
-    if (env != 0 && !jni_call_inspects_exception(index) && jni.backend.exception_check(env)) {
+    bool held_is_global = false;
+    if (env != 0 && !jni_call_skips_exception_deferral(index) && jni.backend.exception_check(env)) {
         held = jni.backend.exception_occurred(env);
         if (held != 0) {
             jni.backend.exception_clear(env);
@@ -734,14 +843,38 @@ bool HostJni::handle_host_call(std::uint32_t index, GuestThread& thread) {
                                                : " while " + pending_class + " was pending"),
                     true);
             }
+            if (index == ZB_JNI_HC_PushLocalFrame) {
+                // PushLocalFrame opens a new JNI local frame; deleting a local ref created before
+                // it from inside the new frame triggers CheckJNI abort. Promote it to a temporary
+                // global ref across PushLocalFrame instead.
+                const JniBackend::Ref held_global = jni.backend.new_global_ref(env, held);
+                if (held_global != 0 && !jni.backend.exception_check(env)) {
+                    jni.backend.delete_local_ref(env, held);
+                    held = held_global;
+                    held_is_global = true;
+                } else {
+                    if (jni.backend.exception_check(env)) jni.backend.exception_clear(env);
+                    if (held_global != 0) jni.backend.delete_global_ref(env, held_global);
+                    jni.backend.throw_exception(env, held);
+                    jni.backend.delete_local_ref(env, held);
+                    held = 0;
+                }
+            }
         }
     }
     const bool served = jni.serve_vm(call) || jni.serve_objects(call) || jni.serve_values(call) ||
                         jni.serve_data(call) || jni.serve_natives(call);
     if (held != 0) {
-        // A call that throws its own exception wins: the guest is meant to see that one.
-        if (!jni.backend.exception_check(env)) jni.backend.throw_exception(env, held);
-        jni.backend.delete_local_ref(env, held);
+        const JniBackend::Env restore_env = jni.thread().env;
+        if (restore_env != 0) {
+            // A call that throws its own exception wins: the guest is meant to see that one.
+            if (!jni.backend.exception_check(restore_env)) jni.backend.throw_exception(restore_env, held);
+            if (held_is_global) {
+                jni.backend.delete_global_ref(restore_env, held);
+            } else {
+                jni.backend.delete_local_ref(restore_env, held);
+            }
+        }
     }
     if (served) return true;
     const char* name = jni_host_call_name(index);
@@ -774,32 +907,80 @@ std::optional<HostJni::NativeResult> HostJni::call_native(JniBackend::Env env, c
         log("JNI native call with a JNIEnv that differs from this thread's JNIEnv");
         abort_jni("native call JNIEnv mismatch");
     }
-    if (!jni.ready.load() || !jni.ensure_guest_env(state)) {
-        runtime_report().note_jni_detail(
-            "native-call-aborted", !jni.ready.load() ? "host jni not ready" : "ensure_guest_env failed", true);
+    if (!jni.ready.load()) {
+        runtime_report().note_jni_detail("native-call-aborted", "host jni not ready", true);
+        return std::nullopt;
+    }
+    struct EnvRestore {
+        JniThread& state;
+        JniBackend::Env outer_env;
+        ~EnvRestore() { state.env = outer_env; }
+    } env_restore{state, outer_env};
+    state.env = env;
+
+    const std::size_t pinned_mark = state.pinned_retired.size();
+    struct PinnedRestore {
+        HostJni::Impl& jni;
+        JniThread& state;
+        std::size_t mark;
+        ~PinnedRestore() {
+            if (state.pinned_retired.size() > mark) {
+                jni.unpin_retired(state, mark);
+            }
+        }
+    } pinned_restore{jni, state, pinned_mark};
+
+    if (!jni.ensure_guest_env(state)) {
+        runtime_report().note_jni_detail("native-call-aborted", "ensure_guest_env failed", true);
         return std::nullopt;
     }
     // The backend frame frees every host local created during the call in one step and keeps
     // the caller's (argument) references untouched.
     if (jni.backend.push_local_frame(env, 16) != 0) return std::nullopt;
-    state.env = env;
     ++state.native_depth;
     const int outer_user_frames = state.user_frames;
     state.user_frames = 0;
     state.locals.push_frame();
     const std::size_t frames = state.locals.frame_count();
 
-    const GuestCall args =
-        build(state.guest_env, [&](std::uint64_t ref) { return state.locals.add(ref); });
-    std::optional<GuestResult> guest = jni.invoke(state, function, args);
+    bool arg_dup_failed = false;
+    std::array<std::uint32_t, 16> inline_arg_handles;
+    std::size_t inline_arg_count = 0;
+    std::vector<std::uint32_t> overflow_arg_handles;
+    const GuestCall args = build(state.guest_env, [&](std::uint64_t ref) -> std::uint32_t {
+        if (ref == 0 || arg_dup_failed) return 0;
+        // Duplicate each caller-supplied reference into this pushed local frame so that if the
+        // guest calls DeleteLocalRef on an argument handle, ART deletes our inner-frame local
+        // reference rather than a borrowed outer-frame argument reference.
+        const JniBackend::Ref dup = jni.backend.new_local_ref(env, ref);
+        if (dup == 0) {
+            arg_dup_failed = true;
+            return 0;
+        }
+        const std::uint32_t handle = state.locals.add_arg(dup);
+        if (inline_arg_count < inline_arg_handles.size()) {
+            inline_arg_handles[inline_arg_count++] = handle;
+        } else {
+            overflow_arg_handles.push_back(handle);
+        }
+        return handle;
+    });
+    std::optional<GuestResult> guest;
+    if (!arg_dup_failed) {
+        guest = jni.invoke(state, function, args);
+    }
 
     // The one guest -> host sync point of the direct-buffer mirrors (host_jni_data.cpp): whatever
     // the guest wrote into a mirrored Java buffer becomes visible to Java here, when the native
     // method returns. A guest that writes to a mirror outside a Java -> guest native call (from a
     // guest thread of its own, say) is not seen by Java until the next native call returns, and a
     // later GetDirectBufferAddress for the same buffer overwrites those writes with Java's bytes.
-    const bool exception_pending = jni.backend.exception_check(env);
-    if (!exception_pending) jni.flush_buffer_mirrors(env);
+    bool exception_pending = jni.backend.exception_check(env);
+    bool recheck_exception = false;
+    if (guest && !exception_pending && jni.has_mirrors.load(std::memory_order_acquire)) {
+        jni.flush_buffer_mirrors(env);
+        exception_pending = jni.backend.exception_check(env);
+    }
 
     std::optional<NativeResult> result;
     JniBackend::Ref kept = 0;
@@ -807,6 +988,7 @@ std::optional<HostJni::NativeResult> HostJni::call_native(JniBackend::Env env, c
         result = NativeResult{*guest, 0};
         if (return_type == 'L' && !exception_pending) {
             kept = jni.resolve(state, guest->r0, "native method result");
+            recheck_exception = true;
         }
     }
     if (state.locals.frame_count() != frames || state.user_frames != 0) {
@@ -816,13 +998,120 @@ std::optional<HostJni::NativeResult> HostJni::call_native(JniBackend::Env env, c
             kept = jni.backend.pop_local_frame(env, kept);
             --state.user_frames;
         }
+        recheck_exception = true;
+    }
+    // Release ART lets a native method keep its `jobject` arguments and use them after it returns
+    // (a local reference there is a raw pointer), and some guests rely on it: cyberon's TTS engine
+    // stores `thiz` in a C global during BSR_TTSInit and uses it from its own callback thread.
+    // Keep those handles answerable with a bounded strong reference before the frame that owns the
+    // argument references is deleted.
+    if (!arg_dup_failed && !exception_pending && inline_arg_count > 0 &&
+        (!recheck_exception || !jni.backend.exception_check(env))) {
+        if (inline_arg_count == 1 && overflow_arg_handles.empty()) {
+            const std::uint32_t handle = inline_arg_handles[0];
+            if (const std::optional<std::uint64_t> ref = state.locals.get(handle)) {
+                // Reuse an existing retired global ref via IsSameObject when the same Java object
+                // (such as UnityPlayer `thiz` on nativeRender / nativeAddVSyncTime) is passed on
+                // repeated calls, avoiding NewGlobalRef/DeleteGlobalRef churn on ART's global
+                // reference table.
+                std::array<std::shared_ptr<RetiredLocals::SharedRef>, RetiredLocals::kRecentRefs>
+                    recent{};
+                std::size_t recent_count = jni.retired.snapshot_recent_refs(recent);
+                std::shared_ptr<RetiredLocals::SharedRef> matched;
+                for (std::size_t j = 0; j < recent_count; ++j) {
+                    if (recent[j] && jni.backend.is_same_object(env, *ref, recent[j]->ref)) {
+                        matched = recent[j];
+                        break;
+                    }
+                }
+                if (matched) {
+                    std::array<std::uint64_t, RetiredLocals::kRecentRefs + 1> to_delete{};
+                    const std::size_t n = jni.retired.add_shared_and_release(
+                        handle, matched, recent, recent_count, to_delete);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        jni.backend.delete_global_ref(env, to_delete[i]);
+                    }
+                } else {
+                    if (recent_count != 0) {
+                        std::array<std::uint64_t, RetiredLocals::kRecentRefs> to_delete{};
+                        const std::size_t n =
+                            jni.retired.release_recent_refs(recent, recent_count, to_delete);
+                        for (std::size_t i = 0; i < n; ++i) {
+                            jni.backend.delete_global_ref(env, to_delete[i]);
+                        }
+                    }
+                    const JniBackend::Ref global = jni.backend.new_global_ref(env, *ref);
+                    if (global == 0 || jni.backend.exception_check(env)) {
+                        if (jni.backend.exception_check(env)) jni.backend.exception_clear(env);
+                        if (global != 0) jni.backend.delete_global_ref(env, global);
+                    } else if (const auto evicted = jni.retired.add(handle, global)) {
+                        jni.backend.delete_global_ref(env, *evicted);
+                    }
+                }
+            }
+        } else {
+            std::array<std::shared_ptr<RetiredLocals::SharedRef>, RetiredLocals::kRecentRefs>
+                recent{};
+            std::size_t recent_count = jni.retired.snapshot_recent_refs(recent);
+            auto release_recent = [&] {
+                if (recent_count == 0) return;
+                std::array<std::uint64_t, RetiredLocals::kRecentRefs> to_delete{};
+                const std::size_t n =
+                    jni.retired.release_recent_refs(recent, recent_count, to_delete);
+                recent_count = 0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    jni.backend.delete_global_ref(env, to_delete[i]);
+                }
+            };
+            auto find_recent_match =
+                [&](std::uint64_t local_ref) -> std::shared_ptr<RetiredLocals::SharedRef> {
+                for (std::size_t j = 0; j < recent_count; ++j) {
+                    if (recent[j] && jni.backend.is_same_object(env, local_ref, recent[j]->ref)) {
+                        return recent[j];
+                    }
+                }
+                return nullptr;
+            };
+            auto retire_handle = [&](std::uint32_t handle) -> bool {
+                const std::optional<std::uint64_t> ref = state.locals.get(handle);
+                if (!ref) return true;  // the guest deleted the argument itself
+                if (const auto matched = find_recent_match(*ref)) {
+                    if (const auto evicted = jni.retired.add_shared(handle, matched)) {
+                        jni.backend.delete_global_ref(env, *evicted);
+                    }
+                    return true;
+                }
+                const JniBackend::Ref global = jni.backend.new_global_ref(env, *ref);
+                if (global == 0 || jni.backend.exception_check(env)) {
+                    if (jni.backend.exception_check(env)) jni.backend.exception_clear(env);
+                    if (global != 0) jni.backend.delete_global_ref(env, global);
+                    return false;
+                }
+                if (const auto evicted = jni.retired.add(handle, global)) {
+                    jni.backend.delete_global_ref(env, *evicted);
+                }
+                return true;
+            };
+            bool keep_going = true;
+            for (std::size_t i = 0; i < inline_arg_count; ++i) {
+                if (!retire_handle(inline_arg_handles[i])) {
+                    keep_going = false;
+                    break;
+                }
+            }
+            if (keep_going) {
+                for (const std::uint32_t handle : overflow_arg_handles) {
+                    if (!retire_handle(handle)) break;
+                }
+            }
+            release_recent();
+        }
     }
     state.locals.pop_frame();
     const JniBackend::Ref outer = jni.backend.pop_local_frame(env, kept);
     if (result && return_type == 'L') result->ref = outer;
     state.user_frames = outer_user_frames;
     --state.native_depth;
-    state.env = outer_env;
     return result;
 }
 

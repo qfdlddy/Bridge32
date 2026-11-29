@@ -43,18 +43,32 @@ final class GuestInstrumentation extends Instrumentation {
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle) {
-        runtime.prepareActivity(activity, icicle);
-        base.callActivityOnCreate(activity, icicle);
-        runtime.prepareActivityContent(activity);
-        GuestWindowStyle.afterCreate(activity);
+        try {
+            runtime.prepareActivity(activity, icicle);
+            base.callActivityOnCreate(activity, icicle);
+            runtime.prepareActivityContent(activity);
+        } catch (Throwable t) {
+            runtime.onActivityDestroyed(activity);
+            throw t;
+        }
     }
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle, PersistableBundle persistentState) {
-        runtime.prepareActivity(activity, icicle);
-        base.callActivityOnCreate(activity, icicle, persistentState);
-        runtime.prepareActivityContent(activity);
-        GuestWindowStyle.afterCreate(activity);
+        try {
+            runtime.prepareActivity(activity, icicle);
+            base.callActivityOnCreate(activity, icicle, persistentState);
+            runtime.prepareActivityContent(activity);
+        } catch (Throwable t) {
+            runtime.onActivityDestroyed(activity);
+            throw t;
+        }
+    }
+
+    @Override
+    public void callActivityOnNewIntent(Activity activity, Intent intent) {
+        Intent unwrapped = runtime.unwrapNewIntent(activity, intent);
+        base.callActivityOnNewIntent(activity, unwrapped);
     }
 
     @Override

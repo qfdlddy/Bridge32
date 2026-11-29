@@ -1,0 +1,22 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: dead-result WZR/XZR CMP/CMN/TST, shifted-operand ALU fusion, and MADD/MSUB fusion
+
+1. Dead-result WZR/XZR targeting for flag-setting Add/Sub/And/AndNot:
+   - When inst->UseCount() == 0 and a flag pseudo-op (GetNZCVFromOp/GetNZFromOp)
+     is attached (ARM32 CMP/CMN/TST), skip allocating a destination GPR and emit
+     ADDS/SUBS/ANDS/BICS directly to WZR/XZR, cutting register pressure/spills
+     and enabling ARM64 CMP + B.cc hardware macro-op fusion.
+2. Block-local shifted-operand ALU fusion (PrepareAluFusion):
+   - Fuse single-use constant-shift (1..31, no GetCarryFromOp) LSL/LSR/ASR
+     (plus ROR for bitwise ops) into ARM64 shifted-register ADD/ADDS/SUB/SUBS/
+     AND/ANDS/ORR/EOR/BIC/BICS, halving instruction count and temporary GPR
+     usage for shifted-register ARM32/Thumb-2 data-processing instructions.
+3. Block-local MADD / MSUB fusion (PrepareAluFusion):
+   - Fuse single-use Mul32 into Add32 (MLA -> MADD) and Sub32 (MLS -> MSUB)
+     when no NZCV/overflow pseudo-op is attached to the Add32/Sub32.
+---
+ src/dynarmic/backend/arm64/emit_context.h                 |  19 +++
+ src/dynarmic/backend/arm64/emit_arm64.h                   |   1 +
+ src/dynarmic/backend/arm64/emit_arm64.cpp                 |   4 +-
+ src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp | 298 ++++++++++++++++++++++++++++---
+ 4 files changed, 297 insertions(+), 25 deletions(-)

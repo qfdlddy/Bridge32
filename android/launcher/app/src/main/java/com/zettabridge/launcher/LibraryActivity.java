@@ -14,6 +14,8 @@ import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
 import android.util.TypedValue;
@@ -45,6 +47,7 @@ public class LibraryActivity extends Activity {
     private static final int REQUEST_IMPORT_OBB = 4;
     private static final String PREFS = "zb";
     private static final String PREF_NOTIFICATIONS_ASKED = "notification-permission-asked";
+    private static final String PREF_STORAGE_ASKED = "storage-permission-asked";
 
     private static final String STATE_EXPORT_RECORD = "zb.export.record";
     private static final String STATE_EXPORT_PACKAGE = "zb.export.package";
@@ -58,6 +61,9 @@ public class LibraryActivity extends Activity {
     private String pendingExportPackage;
     private String pendingExportLabel;
     private String pendingObbPackage;
+    private AlertDialog activeProgressDialog;
+    private AlertDialog storageDialog;
+    private Button storageButton;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -75,15 +81,23 @@ public class LibraryActivity extends Activity {
         root.setFitsSystemWindows(true);
 
         Button importButton = new Button(this);
-        importButton.setText("Import APK");
+        importButton.setText("Import APK / XAPK");
         importButton.setOnClickListener(v -> pickApk());
         root.addView(importButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         emptyView = new TextView(this);
-        emptyView.setText("No apps yet. Import an APK to add one. Tap to launch, long-press for more.");
+        emptyView.setText("No apps yet. Import an APK or an XAPK to add one. Tap to launch, long-press or the \u22ee button for more.");
         emptyView.setPadding(0, pad, 0, pad);
         root.addView(emptyView);
+
+        // Guests predate scoped storage, so /sdcard is closed to them until the launcher holds
+        // "All files access". The button stays until the grant lands, then hides itself.
+        storageButton = new Button(this);
+        storageButton.setText("Allow /sdcard access for apps");
+        storageButton.setOnClickListener(v -> openStorageSettings());
+        root.addView(storageButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ListView list = new ListView(this);
         adapter = new BaseAdapter() {
@@ -108,14 +122,13 @@ public class LibraryActivity extends Activity {
             }
         };
         list.setAdapter(adapter);
-        list.setOnItemClickListener((parent, view, position, id) -> launch(plugins.get(position)));
-        list.setOnItemLongClickListener((parent, view, position, id) -> {
-            showActions(plugins.get(position));
-            return true;
-        });
+        // Rows carry their own click/long-click listeners because each one has a clickable
+        // "more" child; an OnItemClickListener would never fire for such rows.
         root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
-        requestNotificationPermission();
+        if (!requestNotificationPermission()) {
+            askForStorageAccess();
+        }
         // Pre-install the guest runtime bundle in the background so cold-launching a game after an
         // app update does not stall the :guest main thread.
         new Thread(() -> {
@@ -139,23 +152,119 @@ public class LibraryActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        updateStorageButton();
         refresh();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (storageDialog != null) {
+            AlertDialog dialog = storageDialog;
+            storageDialog = null;
+            if (dialog.isShowing()) {
+                try {
+                    dialog.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                    // Window already detached.
+                }
+            }
+        }
+        dismissProgressDialog(activeProgressDialog);
+        super.onDestroy();
+    }
+
+    private AlertDialog showProgressDialog(AlertDialog dialog) {
+        dismissProgressDialog(activeProgressDialog);
+        activeProgressDialog = dialog;
+        return dialog;
+    }
+
+    private void dismissProgressDialog(AlertDialog dialog) {
+        if (dialog == null) return;
+        if (activeProgressDialog == dialog) activeProgressDialog = null;
+        if (dialog.isShowing()) {
+            try {
+                dialog.dismiss();
+            } catch (IllegalArgumentException ignored) {
+                // Window already detached.
+            }
+        }
     }
 
     /**
      * Android 13+ will not post a notification without a runtime grant. A translated guest asks
      * for none (it was built for an older target), so the launcher asks once on its behalf.
+     *
+     * @return true if a runtime permission prompt was launched.
      */
-    private void requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+    private boolean requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false;
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            return;
+            return false;
         }
         android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (prefs.getBoolean(PREF_NOTIFICATIONS_ASKED, false)) return;
+        if (prefs.getBoolean(PREF_NOTIFICATIONS_ASKED, false)) return false;
         prefs.edit().putBoolean(PREF_NOTIFICATIONS_ASKED, true).apply();
         requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        return true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_NOTIFICATIONS && !isFinishing() && !isDestroyed()) {
+            askForStorageAccess();
+        }
+    }
+
+    /**
+     * Android 11+ hides /sdcard behind scoped storage, and a translated guest cannot be asked for
+     * a document tree: it writes its own paths with plain java.io (the dictionary saves bookmarks
+     * to /sdcard/&lt;name&gt;.bmk, most games keep their saves there too). The launcher therefore
+     * holds "All files access" on the guest's behalf. The grant lives in system settings, so it is
+     * explained once and offered again from the button until it is given.
+     */
+    private void askForStorageAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        if (Environment.isExternalStorageManager()) return;
+        if (isFinishing() || isDestroyed()) return;
+        if (storageDialog != null && storageDialog.isShowing()) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_STORAGE_ASKED, false)) return;
+        prefs.edit().putBoolean(PREF_STORAGE_ASKED, true).apply();
+        storageDialog = new AlertDialog.Builder(this)
+                .setTitle("File access")
+                .setMessage("Translated apps were written to save to /sdcard. Grant \"All files"
+                        + " access\" to Bridge32 so their exports and saved games work.")
+                .setPositiveButton("Open settings", (dialog, which) -> openStorageSettings())
+                .setNegativeButton("Later", null)
+                .setOnDismissListener(d -> {
+                    if (storageDialog == d) storageDialog = null;
+                })
+                .show();
+    }
+
+    private void openStorageSettings() {
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + getPackageName()));
+        try {
+            startActivity(intent);
+        } catch (Exception unavailable) {
+            // Some builds only publish the list, not the per-package detail page.
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Exception alsoUnavailable) {
+                Diagnostics.report(this, "cannot open the all-files-access settings", alsoUnavailable, false);
+            }
+        }
+    }
+
+    private void updateStorageButton() {
+        if (storageButton == null) return;
+        boolean needed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !Environment.isExternalStorageManager();
+        storageButton.setVisibility(needed ? View.VISIBLE : View.GONE);
     }
 
     private void refresh() {
@@ -196,11 +305,13 @@ public class LibraryActivity extends Activity {
         final ImageView icon;
         final TextView title;
         final TextView details;
+        final TextView more;
 
-        RowHolder(ImageView icon, TextView title, TextView details) {
+        RowHolder(ImageView icon, TextView title, TextView details, TextView more) {
             this.icon = icon;
             this.title = title;
             this.details = details;
+            this.more = more;
         }
     }
 
@@ -227,8 +338,20 @@ public class LibraryActivity extends Activity {
             TextView details = new TextView(this);
             texts.addView(title);
             texts.addView(details);
-            row.addView(texts);
-            holder = new RowHolder(icon, title, details);
+            row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            // The vertical "more" affordance on the right edge, so the long-press menu can be
+            // reached with one tap. Same actions as a long press.
+            TextView more = new TextView(this);
+            more.setText("\u22ee");
+            more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+            more.setGravity(Gravity.CENTER);
+            more.setTextColor(0xFF888888);
+            more.setContentDescription("More actions");
+            more.setBackgroundResource(android.R.drawable.list_selector_background);
+            row.addView(more, new LinearLayout.LayoutParams(dp(44), dp(48)));
+
+            holder = new RowHolder(icon, title, details, more);
             row.setTag(holder);
             rowView = row;
         }
@@ -243,6 +366,14 @@ public class LibraryActivity extends Activity {
         holder.details.setText(r.packageName + (r.versionName != null ? " " + r.versionName : "") + "\n" + r.status());
         final String warning = r.symbolWarning();
         if (warning != null) holder.details.setText(holder.details.getText() + "\n" + warning);
+        // The row itself handles tap and long-press because it carries a clickable child; letting
+        // ListView's item listener do it would make the whole row untappable once `more` is set.
+        rowView.setOnClickListener(v -> launch(r));
+        rowView.setOnLongClickListener(v -> {
+            showActions(r);
+            return true;
+        });
+        holder.more.setOnClickListener(v -> showActions(r));
         return rowView;
     }
 
@@ -260,8 +391,14 @@ public class LibraryActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_IMPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
             importApk(data.getData());
-        } else if (requestCode == REQUEST_EXPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            startExport(data.getData());
+        } else if (requestCode == REQUEST_EXPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                startExport(data.getData());
+            } else {
+                pendingExportRecordPackage = null;
+                pendingExportPackage = null;
+                pendingExportLabel = null;
+            }
         } else if (requestCode == REQUEST_IMPORT_OBB) {
             // The picker can be cancelled or the activity recreated while it is open, so the
             // package is restored from saved state and looked up again.
@@ -280,15 +417,17 @@ public class LibraryActivity extends Activity {
     }
 
     /**
-     * Copies an expansion file next to the plugin's saved game data. The file keeps its own name,
-     * because that name is how the guest's storage APIs find it; PluginFiles refuses one that does
-     * not belong to this package.
+     * Copies an expansion file into the launcher's OBB directory, which is where the guest looks
+     * for it: the file keeps its own (normalized) name, because that name is how Android and the
+     * guest's own path derivation find it. PluginFiles refuses one that does not belong to this
+     * package, and a file another plugin recorded is refused rather than replaced.
      */
     private void importObb(PluginRecord r, Uri uri) {
         // A running guest has the old file open: stop it before the directory changes underneath.
         stopGuestProcess();
         final android.content.Context app = getApplicationContext();
-        AlertDialog progress = new AlertDialog.Builder(this).setMessage("Importing OBB...").setCancelable(false).show();
+        AlertDialog progress = showProgressDialog(
+                new AlertDialog.Builder(this).setMessage("Importing OBB...").setCancelable(false).show());
         new Thread(() -> {
             String message;
             try {
@@ -300,9 +439,10 @@ public class LibraryActivity extends Activity {
             }
             final String shown = message;
             runOnUiThread(() -> {
-                if (progress.isShowing()) progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
+                dismissProgressDialog(progress);
                 Toast.makeText(this, shown, Toast.LENGTH_LONG).show();
+                refresh();
             });
         }, "zb-obb-import").start();
     }
@@ -311,15 +451,18 @@ public class LibraryActivity extends Activity {
         // A running plugin keeps the old APK mapped: stop the guest process first.
         stopGuestProcess();
         final android.content.Context app = getApplicationContext();
-        AlertDialog progress = new AlertDialog.Builder(this).setMessage("Importing...").setCancelable(false).show();
+        AlertDialog progress = showProgressDialog(
+                new AlertDialog.Builder(this).setMessage("Importing...").setCancelable(false).show());
         new Thread(() -> {
             String success = null;
             String error = null;
             try {
-                PluginRecord r = PluginStore.importApk(app, uri);
+                PluginRecord r = PluginStore.importArchive(app, uri);
                 success = "Imported " + r.label + " (" + r.status() + ")";
                 final String warning = r.symbolWarning();
                 if (warning != null) success += "\n" + warning;
+                final String notes = r.importWarning();
+                if (notes != null) success += "\n" + notes;
             } catch (Exception e) {
                 Log.e(TAG, "import failed", e);
                 Diagnostics.report(app, "import failed", e, false);
@@ -328,8 +471,8 @@ public class LibraryActivity extends Activity {
             String okMessage = success;
             String errMessage = error;
             runOnUiThread(() -> {
-                if (progress.isShowing()) progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
+                dismissProgressDialog(progress);
                 if (errMessage == null) {
                     Toast.makeText(this, okMessage, Toast.LENGTH_LONG).show();
                 } else {
@@ -353,7 +496,7 @@ public class LibraryActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Import failed")
                 .setView(scroll)
-                .setPositiveButton("Copy", (d, w) -> Diagnostics.copy(this, "ZettaBridge import error", error))
+                .setPositiveButton("Copy", (d, w) -> Diagnostics.copy(this, "Bridge32 import error", error))
                 .setNegativeButton("Close", null)
                 .show();
     }
@@ -400,6 +543,7 @@ public class LibraryActivity extends Activity {
         try {
             r.save();
         } catch (IOException e) {
+            r.hideAds = !r.hideAds;
             Diagnostics.report(this, "cannot save the ad setting of " + r.label, e, false);
             return;
         }
@@ -417,6 +561,7 @@ public class LibraryActivity extends Activity {
         try {
             r.save();
         } catch (IOException e) {
+            r.preciseFaults = !r.preciseFaults;
             Diagnostics.report(this, "cannot save the precise-faults setting of " + r.label, e, false);
             return;
         }
@@ -433,6 +578,7 @@ public class LibraryActivity extends Activity {
         try {
             r.save();
         } catch (IOException e) {
+            r.diagnostics = !r.diagnostics;
             Diagnostics.report(this, "cannot save the diagnostics setting of " + r.label, e, false);
             return;
         }
@@ -445,6 +591,7 @@ public class LibraryActivity extends Activity {
         try {
             r.save();
         } catch (IOException e) {
+            r.unsafeFp = !r.unsafeFp;
             Diagnostics.report(this, "cannot save the fast-FP setting of " + r.label, e, false);
             return;
         }
@@ -457,6 +604,7 @@ public class LibraryActivity extends Activity {
         try {
             r.save();
         } catch (IOException e) {
+            r.unityMt = !r.unityMt;
             Diagnostics.report(this, "cannot save the Unity MT setting of " + r.label, e, false);
             return;
         }
@@ -543,11 +691,11 @@ public class LibraryActivity extends Activity {
         if (r == null || exportPkg == null || exportLabel == null) return;
 
         final android.content.Context app = getApplicationContext();
-        AlertDialog progress = new AlertDialog.Builder(this)
+        AlertDialog progress = showProgressDialog(new AlertDialog.Builder(this)
                 .setTitle("Exporting " + exportLabel)
                 .setMessage("Preparing...")
                 .setCancelable(false)
-                .show();
+                .show());
 
         new Thread(() -> {
             String error = null;
@@ -565,8 +713,8 @@ public class LibraryActivity extends Activity {
             }
             String errMsg = error;
             runOnUiThread(() -> {
-                if (progress.isShowing()) progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
+                dismissProgressDialog(progress);
                 if (errMsg == null) {
                     Toast.makeText(this, "Exported " + exportLabel + " APK", Toast.LENGTH_LONG).show();
                 } else {
@@ -589,7 +737,7 @@ public class LibraryActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Export failed")
                 .setView(scroll)
-                .setPositiveButton("Copy", (d, w) -> Diagnostics.copy(this, "ZettaBridge export error", error))
+                .setPositiveButton("Copy", (d, w) -> Diagnostics.copy(this, "Bridge32 export error", error))
                 .setNegativeButton("Close", null)
                 .show();
     }
@@ -623,7 +771,7 @@ public class LibraryActivity extends Activity {
                     sb.append("=== ").append(errorFileName).append(" ===\n").append(errors);
                 }
                 String text = sb.toString();
-                boolean copied = Diagnostics.copy(this, "ZettaBridge run report", text);
+                boolean copied = Diagnostics.copy(this, "Bridge32 run report", text);
 
                 TextView view = new TextView(this);
                 view.setText(text);
@@ -678,8 +826,9 @@ public class LibraryActivity extends Activity {
                             Log.w(TAG, "cannot disable shortcut: " + e);
                         }
                     }
+                    final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
-                        PluginStore.delete(r);
+                        PluginStore.delete(app, r);
                         runOnUiThread(() -> {
                             if (!isFinishing() && !isDestroyed()) refresh();
                         });

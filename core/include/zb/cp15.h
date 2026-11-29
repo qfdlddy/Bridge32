@@ -8,12 +8,16 @@
 
 namespace zb {
 
-// Minimal CP15 for user mode: only the thread ID registers used by bionic's TLS access.
-//   MRC p15, 0, Rt, c13, c0, 3  -> TPIDRURO (read-only for user mode, set via __ARM_NR_set_tls)
-//   MRC/MCR p15, 0, Rt, c13, c0, 2 -> TPIDRURW
+// Minimal stateless CP15 for user mode: thread ID registers stored in per-thread JitState slots
+// so emitted MRC/MCR instructions are completely thread-independent.
+//   MRC p15, 0, Rt, c13, c0, 3  -> TPIDRURO (slot 0, read-only for user mode, set via __ARM_NR_set_tls)
+//   MRC/MCR p15, 0, Rt, c13, c0, 2 -> TPIDRURW (slot 1)
 class Cp15 final : public Dynarmic::A32::Coprocessor {
 public:
-    Cp15(std::uint32_t* tpidruro, std::uint32_t* tpidrurw) : tpidruro_(tpidruro), tpidrurw_(tpidrurw) {}
+    static constexpr std::size_t kTpIdrUroSlot = 0;
+    static constexpr std::size_t kTpIdrUrwSlot = 1;
+
+    Cp15() = default;
 
     std::optional<Callback> CompileInternalOperation(bool two, unsigned opc1, Dynarmic::A32::CoprocReg CRd,
                                                      Dynarmic::A32::CoprocReg CRn, Dynarmic::A32::CoprocReg CRm,
@@ -28,10 +32,6 @@ public:
                                              std::optional<std::uint8_t> option) override;
     std::optional<Callback> CompileStoreWords(bool two, bool long_transfer, Dynarmic::A32::CoprocReg CRd,
                                               std::optional<std::uint8_t> option) override;
-
-private:
-    std::uint32_t* tpidruro_;
-    std::uint32_t* tpidrurw_;
 };
 
 }  // namespace zb

@@ -24,6 +24,7 @@ public class PluginSwitchActivity extends Activity {
     private static final int WAIT_STEPS = 40;
     private static final long WAIT_STEP_MS = 50;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private int switchGeneration;
 
     static Intent intent(Context context, String packageName) {
         return new Intent(Intent.ACTION_MAIN)
@@ -34,11 +35,34 @@ public class PluginSwitchActivity extends Activity {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
     }
 
+    /** Launch intent for a notification tap: brings the plugin's task forward, clears nothing. */
+    static Intent resumeIntent(Context context, String packageName) {
+        return intent(context, packageName).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        final String packageName = getIntent().getStringExtra(EXTRA_PACKAGE);
-        if (!PluginStore.isValidPackageName(packageName) || PluginStore.find(this, packageName) == null) {
+        handleLaunchIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLaunchIntent(intent);
+    }
+
+    private void handleLaunchIntent(Intent intent) {
+        handler.removeCallbacksAndMessages(null);
+        final int generation = ++switchGeneration;
+        final String packageName = intent != null ? intent.getStringExtra(EXTRA_PACKAGE) : null;
+        PluginRecord record = PluginStore.isValidPackageName(packageName)
+                ? PluginStore.find(this, packageName) : null;
+        if (record == null || !record.isLaunchable()) {
+            if (record != null) {
+                Toast.makeText(this, record.label + ": " + record.status(), Toast.LENGTH_LONG).show();
+            }
             finish();
             return;
         }
@@ -56,20 +80,21 @@ public class PluginSwitchActivity extends Activity {
         }
         Toast.makeText(this, "Closing the previous game...", Toast.LENGTH_SHORT).show();
         ActivePlugin.endGuestProcess(this);
-        waitForGuestToGo(0, packageName);
+        waitForGuestToGo(generation, 0, packageName);
     }
 
     @Override
     protected void onDestroy() {
+        switchGeneration++;
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
     /** The new process must not start before the old one is gone, or it inherits the old plugin. */
-    private void waitForGuestToGo(int step, String packageName) {
-        if (isFinishing() || isDestroyed()) return;
+    private void waitForGuestToGo(int generation, int step, String packageName) {
+        if (generation != switchGeneration || isFinishing() || isDestroyed()) return;
         if (step < WAIT_STEPS && ActivePlugin.guestIsRunning(this)) {
-            handler.postDelayed(() -> waitForGuestToGo(step + 1, packageName), WAIT_STEP_MS);
+            handler.postDelayed(() -> waitForGuestToGo(generation, step + 1, packageName), WAIT_STEP_MS);
             return;
         }
         startGuest(packageName, true);

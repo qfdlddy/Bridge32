@@ -714,3 +714,6 @@
 {712, "libGLESv2.so", "glWaitSyncAPPLE"},
 {713, "libGLESv2.so", "glWeightPointerOES"},
 {714, "libEGL.so", "zb_unsupported_entry_point"},
+{715, "libGLESv2.so", "glGetProgramInterfaceiv"},
+{716, "libGLESv2.so", "glGetProgramResourceName"},
+{717, "libGLESv2.so", "glGetProgramResourceiv"},

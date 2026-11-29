@@ -1,0 +1,24 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: reuse live host NZCV in EmitA32Cond and avoid redundant Fastmem SpillFlags
+
+1. FastmemEmitReadMemory / FastmemEmitWriteMemory previously called
+   RegAlloc::SpillFlags() unconditionally even on 32-bit silently-mirrored
+   fastmem without precise memory-abort checks, where the emitted LDR/STR
+   never touches host NZCV. Preserve NZCV in the unused stack slot (SP+8)
+   of WrappedRead/Write trampolines (cold SIGSEGV fallback only) and skip
+   SpillFlags() on the 32-bit fastmem hot path.
+2. Track host_nzcv_valid_mask (N=8, Z=4, C=2, V=1) in EmitContext across a
+   conservative whitelist of pure non-NZCV IR opcodes.
+3. A32SetCpsrNZCV / A32SetCpsrNZCVRaw / A32SetCpsrNZ / A32SetCpsrNZC store
+   directly from HostLoc::Kind::Flags without allocating a GPR and record
+   which CPSR flag bits remain live in host NZCV.
+4. EmitA32Cond skips LDR [Xstate, #cpsr_nzcv] + MSR NZCV whenever all flag
+   bits required by the branch condition are already live in host NZCV,
+   emitting a single B.<cond> directly.
+---
+ src/dynarmic/backend/arm64/a32_address_space.cpp |  16 +++
+ src/dynarmic/backend/arm64/emit_arm64.cpp        |  40 +++++++-
+ src/dynarmic/backend/arm64/emit_arm64_a32.cpp    | 118 ++++++++++++++++++----
+ src/dynarmic/backend/arm64/emit_arm64_memory.cpp |  18 +++-
+ src/dynarmic/backend/arm64/emit_context.h        |   3 +
+ 5 files changed, 175 insertions(+), 20 deletions(-)

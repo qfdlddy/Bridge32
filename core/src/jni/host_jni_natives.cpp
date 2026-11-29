@@ -62,6 +62,17 @@ std::int32_t HostJni::register_native(JniBackend::Env env, JniBackend::Ref cls, 
                                       const char* signature, std::uint32_t guest_function, bool is_static,
                                       const char* class_name) {
     Impl& jni = *impl_;
+    if (guest_function == 0) {
+        const char* safe_name = name != nullptr ? name : "";
+        const char* safe_sig = signature != nullptr ? signature : "";
+        log("RegisterNatives: null guest function pointer for %s%s", safe_name, safe_sig);
+        const JniBackend::Ref error = jni.backend.find_class(env, "java/lang/NullPointerException");
+        if (error != 0) {
+            jni.backend.throw_new(env, error, (std::string(safe_name) + safe_sig).c_str());
+            jni.backend.delete_local_ref(env, error);
+        }
+        return -1;
+    }
     std::string_view stripped = signature;
     if (!stripped.empty() && stripped.front() == '!') stripped.remove_prefix(1);  // pre-O fast JNI marker
     const std::string descriptor(stripped);

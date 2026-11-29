@@ -460,17 +460,29 @@ ZBJNI_FIELDS(Double, jdouble, D)
 /* ---- Guest copies of Java data ------------------------------------------------------------- */
 
 /* Every buffer handed out by Get*Elements / Get*Chars / Get*Critical starts with this header.
- * 16 bytes keep the payload aligned for jlong and jdouble. */
+ * 16 bytes keep the payload aligned for jlong and jdouble.
+ * pool_slot == 0 means heap-allocated via malloc(); 1..ZBJNI_SCRATCH_SLOTS indexes the lock-free
+ * scratch pool below so small transient string/array copies avoid scudo malloc/free churn. */
 #define ZBJNI_BUFFER_MAGIC 0x5a424a42u /* "BJBZ" */
+#define ZBJNI_SCRATCH_SLOTS 32u
+#define ZBJNI_SCRATCH_SLOT_BYTES 4096u
 
 struct zbjni_buffer {
     uint32_t magic;
     int32_t length; /* elements */
     uint32_t type;  /* element letter; 'U' for modified UTF-8 */
-    uint32_t reserved;
+    uint32_t pool_slot;
 };
 
 _Static_assert(sizeof(struct zbjni_buffer) == 16, "zbjni_buffer");
+
+struct zbjni_scratch_slot {
+    _Alignas(16) uint8_t bytes[ZBJNI_SCRATCH_SLOT_BYTES];
+};
+
+static struct zbjni_scratch_slot zbjni_scratch_pool[ZBJNI_SCRATCH_SLOTS];
+static uint32_t zbjni_scratch_in_use[ZBJNI_SCRATCH_SLOTS];
+static __thread uint32_t zbjni_scratch_hint = 0;
 
 static size_t zbjni_element_size(char type) {
     switch (type) {
@@ -482,21 +494,39 @@ static size_t zbjni_element_size(char type) {
     }
 }
 
-/* length elements plus one zero element of slack (a terminator for strings). */
+/* length elements plus one zero element of slack (a terminator for strings).
+ * Callers immediately populate [0, length * size) via Get*Region, so only the trailing slack
+ * element needs zero-initialization. */
 static void* zbjni_buffer_new(char type, jsize length) {
     const size_t size = zbjni_element_size(type);
     if (length < 0 || size == 0) return NULL;
-    const uint64_t payload64 = ((uint64_t)length + 1) * (uint64_t)size;
+    const uint64_t data_bytes64 = (uint64_t)length * (uint64_t)size;
+    const uint64_t payload64 = data_bytes64 + (uint64_t)size;
     const uint64_t total64 = (uint64_t)sizeof(struct zbjni_buffer) + payload64;
     if (total64 > SIZE_MAX) return NULL;
-    const size_t payload = (size_t)payload64;
-    struct zbjni_buffer* header = malloc((size_t)total64);
-    if (header == NULL) return NULL;
+    struct zbjni_buffer* header = NULL;
+    uint32_t pool_slot = 0;
+    if (total64 <= ZBJNI_SCRATCH_SLOT_BYTES) {
+        const uint32_t start = zbjni_scratch_hint;
+        for (uint32_t probe = 0; probe < 4u; ++probe) {
+            const uint32_t idx = (start + probe) & (ZBJNI_SCRATCH_SLOTS - 1u);
+            if (__atomic_exchange_n(&zbjni_scratch_in_use[idx], 1u, __ATOMIC_ACQ_REL) == 0u) {
+                header = (struct zbjni_buffer*)zbjni_scratch_pool[idx].bytes;
+                pool_slot = idx + 1u;
+                zbjni_scratch_hint = (idx + 1u) & (ZBJNI_SCRATCH_SLOTS - 1u);
+                break;
+            }
+        }
+    }
+    if (header == NULL) {
+        header = malloc((size_t)total64);
+        if (header == NULL) return NULL;
+    }
     header->magic = ZBJNI_BUFFER_MAGIC;
     header->length = length;
     header->type = (uint32_t)type;
-    header->reserved = 0;
-    memset(header + 1, 0, payload);
+    header->pool_slot = pool_slot;
+    memset((char*)(header + 1) + (size_t)data_bytes64, 0, size);
     return header + 1;
 }
 
@@ -513,24 +543,48 @@ static struct zbjni_buffer* zbjni_buffer_header(const void* data, const char* fu
 }
 
 static void zbjni_buffer_free(struct zbjni_buffer* header) {
+    const uint32_t slot = header->pool_slot;
     header->magic = 0;
+    header->pool_slot = 0;
+    if (slot != 0u && slot <= ZBJNI_SCRATCH_SLOTS) {
+        __atomic_store_n(&zbjni_scratch_in_use[slot - 1u], 0u, __ATOMIC_RELEASE);
+        return;
+    }
     free(header);
+}
+
+static uint32_t zbjni_save_exception(void) {
+    if (!zbjni_hc_ExceptionCheck()) return 0;
+    const uint32_t saved = zbjni_hc_ExceptionOccurred();
+    zbjni_hc_ExceptionClear();
+    return saved;
+}
+
+static void zbjni_restore_exception(uint32_t saved) {
+    if (saved == 0) return;
+    if (!zbjni_hc_ExceptionCheck()) zbjni_hc_Throw(saved);
+    zbjni_hc_DeleteLocalRef(saved);
 }
 
 static void* zbjni_get_elements(jarray array, char type, jboolean* is_copy) {
     if (array == NULL) return NULL;
+    const uint32_t saved = zbjni_save_exception();
+    void* data = NULL;
     const jsize length = (jsize)zbjni_hc_GetArrayLength(U(array));
-    if (zbjni_hc_ExceptionCheck()) return NULL;
-    void* data = zbjni_buffer_new(type, length);
-    if (data == NULL) return NULL;
+    if (zbjni_hc_ExceptionCheck()) goto done;
+    data = zbjni_buffer_new(type, length);
+    if (data == NULL) goto done;
     if (length > 0) {
         zbjni_hc_GetPrimitiveArrayRegion((uint32_t)type, U(array), 0, (uint32_t)length, U(data));
         if (zbjni_hc_ExceptionCheck()) {
             zbjni_buffer_free((struct zbjni_buffer*)((char*)data - sizeof(struct zbjni_buffer)));
-            return NULL;
+            data = NULL;
+            goto done;
         }
     }
     if (is_copy != NULL) *is_copy = JNI_TRUE;
+done:
+    zbjni_restore_exception(saved);
     return data;
 }
 
@@ -568,18 +622,23 @@ static jsize zbjni_GetStringLength(JNIEnv* env, jstring str) {
 
 static const jchar* zbjni_GetStringChars(JNIEnv* env, jstring str, jboolean* is_copy) {
     if (str == NULL) return NULL;
+    const uint32_t saved = zbjni_save_exception();
+    jchar* chars = NULL;
     const jsize length = zbjni_GetStringLength(env, str);
-    if (zbjni_hc_ExceptionCheck()) return NULL;
-    jchar* chars = zbjni_buffer_new('C', length);
-    if (chars == NULL) return NULL;
+    if (zbjni_hc_ExceptionCheck()) goto done;
+    chars = zbjni_buffer_new('C', length);
+    if (chars == NULL) goto done;
     if (length > 0) {
         zbjni_hc_GetStringRegion(U(str), 0, (uint32_t)length, U(chars));
         if (zbjni_hc_ExceptionCheck()) {
             zbjni_buffer_free((struct zbjni_buffer*)((char*)chars - sizeof(struct zbjni_buffer)));
-            return NULL;
+            chars = NULL;
+            goto done;
         }
     }
     if (is_copy != NULL) *is_copy = JNI_TRUE;
+done:
+    zbjni_restore_exception(saved);
     return chars;
 }
 
@@ -598,18 +657,24 @@ static jsize zbjni_GetStringUTFLength(JNIEnv* env, jstring str) {
 
 static const char* zbjni_GetStringUTFChars(JNIEnv* env, jstring str, jboolean* is_copy) {
     if (str == NULL) return NULL;
+    const uint32_t saved = zbjni_save_exception();
+    char* utf = NULL;
     const jsize bytes = zbjni_GetStringUTFLength(env, str);
+    if (zbjni_hc_ExceptionCheck()) goto done;
     const jsize length = zbjni_GetStringLength(env, str);
-    if (zbjni_hc_ExceptionCheck()) return NULL;
-    char* utf = zbjni_buffer_new('U', bytes);
-    if (utf == NULL) return NULL;
+    if (zbjni_hc_ExceptionCheck()) goto done;
+    utf = zbjni_buffer_new('U', bytes);
+    if (utf == NULL) goto done;
     /* Writes the bytes and a NUL, which the buffer has room for. */
     zbjni_hc_GetStringUTFRegion(U(str), 0, (uint32_t)length, U(utf));
     if (zbjni_hc_ExceptionCheck()) {
         zbjni_buffer_free((struct zbjni_buffer*)((char*)utf - sizeof(struct zbjni_buffer)));
-        return NULL;
+        utf = NULL;
+        goto done;
     }
     if (is_copy != NULL) *is_copy = JNI_TRUE;
+done:
+    zbjni_restore_exception(saved);
     return utf;
 }
 
@@ -683,9 +748,15 @@ ZBJNI_ARRAYS(Float, jfloat, F)
 ZBJNI_ARRAYS(Double, jdouble, D)
 
 static void* zbjni_GetPrimitiveArrayCritical(JNIEnv* env, jarray array, jboolean* is_copy) {
+    if (array == NULL) return NULL;
+    const uint32_t saved = zbjni_save_exception();
+    void* result = NULL;
     const char type = (char)zbjni_hc_GetArrayElementType(U(array));
-    if (zbjni_element_size(type) == 0 || type == 'U') return NULL;
-    return zbjni_get_elements(array, type, is_copy);
+    if (!zbjni_hc_ExceptionCheck() && zbjni_element_size(type) != 0 && type != 'U') {
+        result = zbjni_get_elements(array, type, is_copy);
+    }
+    zbjni_restore_exception(saved);
+    return result;
 }
 
 static void zbjni_ReleasePrimitiveArrayCritical(JNIEnv* env, jarray array, void* data, jint mode) {

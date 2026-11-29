@@ -1,0 +1,24 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: Xstate register-file LDP/STP pairing and unrolled 16-entry RSB
+
+1. Add PrepareA32RegStatePairing(EmitContext&) running right after
+   PrepareFastmemCoalescing(EmitContext&) to pair adjacent non-skipped
+   A32GetRegister / A32SetRegister (unpinned r5..r12),
+   A32GetExtendedRegister32 / A32SetExtendedRegister32 (S0..S31),
+   A32GetExtendedRegister64 / A32SetExtendedRegister64 (D0..D31), and
+   A32GetVector / A32SetVector (D/Q) instructions accessing consecutive
+   Xstate register-file slots into single ARM64 LDP/STP instructions.
+   Pairs cleanly with fastmem LDP/STP coalescing so PUSH/POP/LDM/STM/
+   VPUSH/VPOP/VLDM/VSTM emit pure back-to-back LDP <-> STP pairs.
+2. Tune StackLayout::RSBCount from 32 to 16 (2x original 8) with unrolled
+   STP initialization + rsb_ptr=0 in run_code/step_code to avoid per-Run()
+   loop overhead on frequent SVC/JNI transitions.
+---
+ src/dynarmic/backend/arm64/stack_layout.h        |   2 +-
+ src/dynarmic/backend/arm64/a32_address_space.cpp |  14 +-
+ src/dynarmic/backend/arm64/a64_address_space.cpp |  14 +-
+ src/dynarmic/backend/arm64/emit_context.h        |   4 +
+ src/dynarmic/backend/arm64/emit_arm64.h          |   1 +
+ src/dynarmic/backend/arm64/emit_arm64.cpp        |   3 +-
+ src/dynarmic/backend/arm64/emit_arm64_a32.cpp    | 256 ++++++++++++++++++++++++++++++++
+ 7 files changed, 274 insertions(+), 20 deletions(-)

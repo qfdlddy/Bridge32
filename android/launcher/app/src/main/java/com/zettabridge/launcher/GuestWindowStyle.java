@@ -14,11 +14,13 @@ import android.view.WindowManager;
 /**
  * Applies a plugin activity's window decoration the way the plugin's own theme asks for it.
  *
- * Two things do not happen by themselves for a plugin. The activity's window was created from the
- * launcher's stub theme before the plugin theme was swapped in, so an action bar or title can
- * survive; and a fullscreen guest hides the navigation bar with setSystemUiVisibility, which newer
- * Android releases ignore. Both are read from the plugin theme and applied here, so nothing is
- * hidden that the guest did not ask to hide.
+ * Three things do not happen by themselves for a plugin. The activity's window was created from
+ * the launcher's stub theme before the plugin theme was swapped in, so an action bar or title can
+ * survive; a fullscreen guest hides the navigation bar with setSystemUiVisibility, which newer
+ * Android releases ignore; and a guest that is not fullscreen is drawn behind the system bars,
+ * because the window carries the launcher's targetSdk 35 and Android 15 forces edge-to-edge on it.
+ * All three are handled here, so nothing is hidden that the guest did not ask to hide and no old
+ * layout loses its top row under the status bar.
  */
 final class GuestWindowStyle {
     private static final String TAG = "zb-launcher";
@@ -41,16 +43,98 @@ final class GuestWindowStyle {
      * theme pass is long over, so honour what the window says now.
      */
     static void afterCreate(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                || !isDecorInstalled(activity)) {
+            return;
+        }
+        try {
+            Window window = activity.getWindow();
+            if (window == null) return;
+            if (!wantsFullWindow(activity)) {
+                fitSystemBars(activity);
+                return;
+            }
+            hideActionBar(activity);
+            hideSystemBars(activity);
+            final View decor = window.getDecorView();
+            decor.getViewTreeObserver().addOnWindowFocusChangeListener(focused -> {
+                if (focused && !activity.isFinishing() && !activity.isDestroyed()) {
+                    hideSystemBars(activity);
+                }
+            });
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot apply post-create window style: " + e);
+        }
+    }
+
+    /**
+     * True when the guest asked for the whole panel: the fullscreen window flag, or the legacy
+     * layout-fullscreen system UI bits a game uses instead of the flag. Such a guest keeps the
+     * edge-to-edge window; insetting it would shrink the surface it draws into.
+     */
+    @SuppressWarnings("deprecation")
+    static boolean wantsFullWindow(Activity activity) {
         Window window = activity.getWindow();
-        if (window == null) return;
-        final int flags = window.getAttributes().flags;
-        if ((flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) == 0) return;
-        hideActionBar(activity);
-        hideSystemBars(activity);
-        final View decor = window.getDecorView();
-        decor.getViewTreeObserver().addOnWindowFocusChangeListener(focused -> {
-            if (focused) hideSystemBars(activity);
-        });
+        if (window == null) return false;
+        if ((window.getAttributes().flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0) {
+            return true;
+        }
+        View decor = window.peekDecorView();
+        if (decor == null) return false;
+        final int layoutFullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+        final int hideBars = View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+        return (decor.getSystemUiVisibility() & (layoutFullscreen | hideBars)) != 0;
+    }
+
+    /**
+     * Puts the content back between the system bars, the way a window that targets an old SDK is
+     * laid out. Only the bars are used, never the IME: a plugin that opens the keyboard keeps the
+     * old resize/pan behaviour instead of the list jumping.
+     */
+    private static void fitSystemBars(Activity activity) {
+        View content = activity.findViewById(android.R.id.content);
+        if (content == null || content.getFitsSystemWindows()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            InsetsR.attach(content);
+        } else {
+            InsetsLegacy.attach(content);
+        }
+    }
+
+    /** API 30+: the bars and the display cutout, which is a separate inset there. */
+    private static final class InsetsR {
+        private InsetsR() {}
+
+        static void attach(View content) {
+            content.setOnApplyWindowInsetsListener((view, insets) -> {
+                int mask = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
+                android.graphics.Insets bars = insets.getInsets(mask);
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return new WindowInsets.Builder(insets)
+                        .setInsets(mask, android.graphics.Insets.NONE)
+                        .build();
+            });
+            content.requestApplyInsets();
+        }
+    }
+
+    /** API 26-29: the pre-Type system window insets, which include the cutout. */
+    @SuppressWarnings("deprecation")
+    private static final class InsetsLegacy {
+        private InsetsLegacy() {}
+
+        static void attach(View content) {
+            content.setOnApplyWindowInsetsListener((view, insets) -> {
+                view.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+                return insets.consumeSystemWindowInsets();
+            });
+            content.requestApplyInsets();
+        }
     }
 
     static void apply(Activity activity, boolean translated) {
@@ -74,9 +158,9 @@ final class GuestWindowStyle {
         }
 
         // Requesting it here is the only thing that works: the feature has to be set before the
-        // plugin's onCreate calls setContentView. A translated plugin is an old game, and those
-        // expect no title bar at all; a 64-bit plugin keeps whatever its theme asks for.
-        if (noTitle || !actionBar || translated) {
+        // plugin's onCreate calls setContentView. Honour the plugin's own theme attributes rather
+        // than stripping title/ActionBar unconditionally for translated apps.
+        if (noTitle || !actionBar || fullscreen) {
             try {
                 window.requestFeature(Window.FEATURE_NO_TITLE);
             } catch (RuntimeException e) {
@@ -89,16 +173,6 @@ final class GuestWindowStyle {
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
         hideSystemBars(activity);
-        // The bars come back on every focus change (a dialog, the recents switcher), and the
-        // guest's own setSystemUiVisibility no longer brings them down, so re-apply. This runs
-        // before the plugin's onCreate, where building the decor is not safe (see hideActionBar),
-        // so the listener is only attached if the decor already exists; afterCreate() attaches it
-        // otherwise, once the plugin has created its content view.
-        if (!isDecorInstalled(activity)) return;
-        final View decor = window.getDecorView();
-        decor.getViewTreeObserver().addOnWindowFocusChangeListener(focused -> {
-            if (focused) hideSystemBars(activity);
-        });
     }
 
     /**

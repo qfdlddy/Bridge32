@@ -1,0 +1,38 @@
+From: ZettaBridge Shared Code Cache (Phase 1)
+Subject: [PATCH] backend/arm64: decouple A32 emitted code from per-thread state and make PushRSB CMODX-safe
+
+Prepare Dynarmic ARM64 A32 backend for cross-thread shared code caches by removing
+every per-thread pointer/immediate baked into emitted machine code:
+
+1. Extend A32JitState with per-thread runtime bindings read via Xstate (X28):
+   callbacks, processor_id, fast_dispatch_table, fast_dispatch_epoch,
+   excl_addr_proc_ptr, excl_val_proc_ptr, proc_stripe_ptr, proc_word,
+   proc_bit_mask, and coproc_state[4].
+2. Prelude trampolines (normal/wrapped read/write, exclusive read/write,
+   SVC/exception/ISB/ticks) load callbacks/processor_id from Xstate instead of
+   baking per-thread this_ptr / &conf literals.
+3. Inline ExclusiveMonitor fastmem emission loads per-thread monitor pointers
+   and bitmasks from Xstate (replacing multi-instruction MOVZ/MOVK sequences).
+4. Add Coprocessor::StateSlot and Jit::CoprocState() so stateless CP15 handlers
+   emit single-instruction LDR/STR against Xstate instead of baking raw u32*.
+5. Move A32 fast_dispatch_table ownership into A32::Jit::Impl (loaded via Xstate)
+   with cache_epoch synchronization on ClearCache / FastmemCallback.
+6. Replace PushRSB's 2-instruction self-modifying ADRL (MoveToScratch1, unsafe
+   under ARMv8 CMODX) with an immutable PC-relative LDR from an 8-byte aligned
+   literal slot emitted after the block's trailing BRK(0), updated atomically
+   with __atomic_store_n (requiring no I-cache invalidation on relink).
+---
+ src/dynarmic/backend/arm64/a32_address_space.cpp        | 214 +++++++++++++---------
+ src/dynarmic/backend/arm64/a32_address_space.h          |   4 +-
+ src/dynarmic/backend/arm64/a32_interface.cpp            |  81 ++++++++-
+ src/dynarmic/backend/arm64/a32_jitstate.h               |  14 ++
+ src/dynarmic/backend/arm64/address_space.cpp            |  21 ++-
+ src/dynarmic/backend/arm64/address_space.h              |  24 ++-
+ src/dynarmic/backend/arm64/emit_arm64.cpp               |  32 ++--
+ src/dynarmic/backend/arm64/emit_arm64.h                 |   5 +
+ src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp | 20 +++
+ src/dynarmic/backend/arm64/emit_arm64_memory.cpp        | 114 ++++++------
+ src/dynarmic/backend/arm64/emit_context.h               |   1 +
+ src/dynarmic/interface/A32/a32.h                        |   4 +
+ src/dynarmic/interface/A32/coprocessor.h                |   9 +-
+ 13 files changed, 355 insertions(+), 188 deletions(-)

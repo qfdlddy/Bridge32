@@ -1,0 +1,29 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] frontend/A32 + backend/arm64: 64-bit little-endian VFP load/store, direct FPR fastmem, address folding and LDP/STP coalescing
+
+1. Emit single 64-bit ReadMemory64/WriteMemory64 in little-endian mode for
+   vfp_VPOP, vfp_VPUSH, vfp_VLDR, vfp_VSTR, vfp_VLDM_a1, and vfp_VSTM_a1
+   instead of splitting into 2x 32-bit ops + Pack2x32To1x64/LSW/MSW.
+2. Add direct FPR fastmem loads/stores (LDR/STR S/D) for 32/64-bit non-ordered
+   fastmem accesses whose values live in or are consumed solely by FPR ops,
+   eliminating GPR<->FPR FMOV cross-domain stalls.
+3. Add UserConfig/EmitConfig::fastmem_guard_size (64 KiB PROT_NONE guard above
+   4 GiB) enabling block-local 32-bit fastmem optimization in PrepareFastmemCoalescing:
+   - Fold single-use Add32(base, imm, 0) address adds directly into [Xscratch1, #imm].
+   - Cache Xscratch1 = Xfastmem + UXTW(Wbase) across consecutive same-base
+     accesses (restored in cold SIGSEGV fallback stubs).
+   - Coalesce consecutive same-base 32/64-bit loads into ARM64 LDP (W/X/S/D)
+     and stores into ARM64 STP (W/X/S/D), halving instruction count, memory
+     issue slots, and fastmem_table entries for PUSH/POP/LDM/STM/VPUSH/VPOP.
+---
+ src/dynarmic/frontend/A32/translate/impl/vfp.cpp |  62 ++++-
+ src/dynarmic/interface/A32/config.h              |   5 +
+ src/dynarmic/backend/arm64/a32_address_space.cpp |   1 +
+ src/dynarmic/backend/arm64/emit_arm64.h          |   1 +
+ src/dynarmic/backend/arm64/emit_arm64.cpp        |  36 ++-
+ src/dynarmic/backend/arm64/emit_arm64_memory.h   |   2 +
+ src/dynarmic/backend/arm64/emit_arm64_memory.cpp | 460 ++++++++++++++++++++++++++++++++---
+ src/dynarmic/backend/arm64/emit_context.h        |  31 +++
+ src/dynarmic/backend/arm64/reg_alloc.h           |   3 +
+ src/dynarmic/backend/arm64/reg_alloc.cpp         |  28 ++
+ 10 files changed, 595 insertions(+), 34 deletions(-)

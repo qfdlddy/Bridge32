@@ -503,6 +503,16 @@ std::shared_ptr<const MappedArchive> acquire_mapped_archive(int fd, std::uint64_
     return entry;
 }
 
+struct OwnedFd {
+    int fd = -1;
+    explicit OwnedFd(int f) : fd(f) {}
+    ~OwnedFd() {
+        if (fd >= 0) ::close(fd);
+    }
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+};
+
 struct alignas(64) ApkFdSlot {
     std::mutex mutex;
     std::uint64_t dev = 0;
@@ -513,6 +523,7 @@ struct alignas(64) ApkFdSlot {
     std::uint64_t last_block_plus1 = 0;
     std::int64_t pos = 0;
     std::shared_ptr<const MappedArchive> mapped;
+    std::shared_ptr<const OwnedFd> dup_fd;
     bool active = false;
     bool pos_valid = false;
     bool kernel_pos_dirty = false;
@@ -523,7 +534,8 @@ std::mutex g_overflow_fd_mutex;
 std::unordered_map<int, std::shared_ptr<ApkFdSlot>> g_overflow_fd_slots;
 
 void reset_fd_slot_locked(ApkFdSlot& s, std::uint64_t dev, std::uint64_t ino, std::uint64_t stamp,
-                          std::uint64_t file_size, std::shared_ptr<const MappedArchive> mapped) {
+                          std::uint64_t file_size, std::shared_ptr<const MappedArchive> mapped,
+                          std::shared_ptr<const OwnedFd> dup_fd) {
     s.dev = dev;
     s.ino = ino;
     s.stamp = stamp;
@@ -531,6 +543,7 @@ void reset_fd_slot_locked(ApkFdSlot& s, std::uint64_t dev, std::uint64_t ino, st
     s.last_block_plus1 = 0;
     s.pos = 0;
     s.mapped = std::move(mapped);
+    s.dup_fd = std::move(dup_fd);
     s.active = true;
     s.pos_valid = true;
     s.kernel_pos_dirty = false;
@@ -543,28 +556,42 @@ void deactivate_fd_slot(int fd) {
         std::lock_guard<std::mutex> lock(slot.mutex);
         slot.active = false;
         slot.pos_valid = false;
+        slot.kernel_pos_dirty = false;
         slot.mapped.reset();
+        slot.dup_fd.reset();
         return;
     }
-    std::lock_guard<std::mutex> lock(g_overflow_fd_mutex);
-    g_overflow_fd_slots.erase(fd);
+    std::shared_ptr<ApkFdSlot> over;
+    {
+        std::lock_guard<std::mutex> lock(g_overflow_fd_mutex);
+        const auto it = g_overflow_fd_slots.find(fd);
+        if (it != g_overflow_fd_slots.end()) {
+            over = std::move(it->second);
+            g_overflow_fd_slots.erase(it);
+        }
+    }
+    if (over) {
+        std::lock_guard<std::mutex> lock(over->mutex);
+        over->active = false;
+        over->pos_valid = false;
+        over->kernel_pos_dirty = false;
+        over->mapped.reset();
+        over->dup_fd.reset();
+    }
 }
 
-void activate_fd_slot(int fd, const struct stat& st) {
+void activate_fd_slot_locked(int fd, std::uint64_t dev, std::uint64_t ino, std::uint64_t stamp,
+                             std::uint64_t file_size, std::shared_ptr<const MappedArchive> mapped,
+                             std::shared_ptr<const OwnedFd> dup_fd) {
     if (fd < 0) return;
-    const auto dev = static_cast<std::uint64_t>(st.st_dev);
-    const auto ino = static_cast<std::uint64_t>(st.st_ino);
-    const std::uint64_t stamp = compute_file_stamp(st);
-    const auto file_size = static_cast<std::uint64_t>(st.st_size);
-    auto mapped = acquire_mapped_archive(fd, dev, ino, stamp, file_size);
     if (fd < kFastFdCount) {
         ApkFdSlot& slot = g_fast_fd_slots[static_cast<std::size_t>(fd)];
         std::lock_guard<std::mutex> lock(slot.mutex);
-        reset_fd_slot_locked(slot, dev, ino, stamp, file_size, std::move(mapped));
+        reset_fd_slot_locked(slot, dev, ino, stamp, file_size, std::move(mapped), std::move(dup_fd));
         return;
     }
     auto slot = std::make_shared<ApkFdSlot>();
-    reset_fd_slot_locked(*slot, dev, ino, stamp, file_size, std::move(mapped));
+    reset_fd_slot_locked(*slot, dev, ino, stamp, file_size, std::move(mapped), std::move(dup_fd));
     std::lock_guard<std::mutex> lock(g_overflow_fd_mutex);
     g_overflow_fd_slots[fd] = std::move(slot);
 }
@@ -661,7 +688,7 @@ std::int32_t preadv_two_chunks(int fd, std::uint8_t* d0, std::uint8_t* d1, std::
 }
 
 struct PrefetchJob {
-    int dup_fd = -1;
+    std::shared_ptr<const OwnedFd> owned_fd;
     std::uint64_t dev = 0;
     std::uint64_t ino = 0;
     std::uint64_t stamp = 0;
@@ -684,28 +711,22 @@ struct AsyncPrefetcher {
             leftover.swap(queue);
         }
         cv.notify_all();
-        for (const PrefetchJob& j : leftover) {
-            if (j.dup_fd >= 0) ::close(j.dup_fd);
-        }
+        leftover.clear();
         if (worker.joinable()) worker.join();
     }
 
-    void enqueue(int fd, std::uint64_t dev, std::uint64_t ino, std::uint64_t stamp,
-                 std::uint64_t block_idx) {
+    void enqueue(const std::shared_ptr<const OwnedFd>& owned_fd, std::uint64_t dev, std::uint64_t ino,
+                 std::uint64_t stamp, std::uint64_t block_idx) {
+        if (!owned_fd || owned_fd->fd < 0) return;
         const ApkBlockKey key{dev, ino, stamp, block_idx};
         if (apk_block_cache().shard(key).contains(key)) return;
-        const int dup_fd = ::dup(fd);
-        if (dup_fd < 0) return;
         std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || queue.size() >= 12) {
-            ::close(dup_fd);
-            return;
-        }
+        if (stopping || queue.size() >= 12) return;
         if (!started) {
             started = true;
             worker = std::thread([this] { run(); });
         }
-        queue.push_back(PrefetchJob{dup_fd, dev, ino, stamp, block_idx});
+        queue.push_back(PrefetchJob{owned_fd, dev, ino, stamp, block_idx});
         cv.notify_one();
     }
 
@@ -717,16 +738,17 @@ struct AsyncPrefetcher {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv.wait(lock, [this] { return stopping || !queue.empty(); });
                 if (stopping) return;
-                job = queue.front();
+                job = std::move(queue.front());
                 queue.pop_front();
             }
+            if (!job.owned_fd || job.owned_fd->fd < 0) continue;
             const ApkBlockKey key{job.dev, job.ino, job.stamp, job.block_idx};
             CacheShard& shard = cache.shard(key);
             if (!shard.contains(key)) {
                 auto fresh = shard.acquire_buffer();
                 std::size_t got = 0;
                 const std::int32_t err = pread_exact_into(
-                    job.dup_fd, fresh->data.get(), kApkChunkSize, job.block_idx * kApkChunkSize, got);
+                    job.owned_fd->fd, fresh->data.get(), kApkChunkSize, job.block_idx * kApkChunkSize, got);
                 if (err == 0 && got > 0) {
                     fresh->valid_len = static_cast<std::uint32_t>(got);
                     shard.insert_if_absent(key, std::move(fresh));
@@ -734,7 +756,6 @@ struct AsyncPrefetcher {
                     shard.release_buffer(std::move(fresh));
                 }
             }
-            ::close(job.dup_fd);
         }
     }
 };
@@ -757,10 +778,13 @@ std::int32_t copy_from_mapped(const MappedArchive& map, std::uint64_t offset, st
     return static_cast<std::int32_t>(take);
 }
 
-std::int32_t copy_from_apk_cache(int fd, std::uint64_t dev, std::uint64_t ino, std::uint64_t stamp,
-                                 std::uint64_t file_size, std::uint64_t offset,
-                                 std::uint8_t* dst, std::size_t len, bool seq_hint) {
+std::int32_t copy_from_apk_cache(const std::shared_ptr<const OwnedFd>& owned_fd, std::uint64_t dev,
+                                 std::uint64_t ino, std::uint64_t stamp, std::uint64_t file_size,
+                                 std::uint64_t offset, std::uint8_t* dst, std::size_t len,
+                                 bool seq_hint) {
     if (len == 0 || offset >= file_size) return 0;
+    if (!owned_fd || owned_fd->fd < 0) return -EBADF;
+    const int fd = owned_fd->fd;
     const std::size_t clamped_len = static_cast<std::size_t>(
         std::min<std::uint64_t>(std::min<std::size_t>(len, kMaxRwCount), file_size - offset));
     if (clamped_len > kApkMaxCachedReadBytes) {
@@ -815,7 +839,7 @@ std::int32_t copy_from_apk_cache(int fd, std::uint64_t dev, std::uint64_t ino, s
                     shard1->release_buffer(std::move(fresh1));
                 }
                 if (seq_hint && (block_idx + 2u) < total_blocks) {
-                    async_prefetcher().enqueue(fd, dev, ino, stamp, block_idx + 2u);
+                    async_prefetcher().enqueue(owned_fd, dev, ino, stamp, block_idx + 2u);
                 }
             } else {
                 auto fresh = shard0.acquire_buffer();
@@ -959,35 +983,43 @@ void guest_log_note_connect(int fd, const void* address, std::uint32_t length) {
 void guest_log_note_close(int fd) {
     if (fd < 0) return;
     if (fd < kFastFdCount) {
-        const std::uint8_t cur =
-            g_fd_flags[static_cast<std::size_t>(fd)].load(std::memory_order_acquire);
-        if (cur == 0) return;
-        if ((cur & kFdCache) != 0) deactivate_fd_slot(fd);
+        if (g_fd_flags[static_cast<std::size_t>(fd)].load(std::memory_order_acquire) == 0) return;
     } else {
         if (!g_has_overflow_fds.load(std::memory_order_acquire)) return;
-        deactivate_fd_slot(fd);
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    const bool had_cache = g_cache_fds.erase(fd) != 0;
     g_log_fds.erase(fd);
     g_apk_fds.erase(fd);
     g_obb_fds.erase(fd);
-    g_cache_fds.erase(fd);
     if (fd < kFastFdCount) {
         g_fd_flags[static_cast<std::size_t>(fd)].store(0, std::memory_order_release);
     } else {
         sync_overflow_flag_locked();
     }
+    if (had_cache) deactivate_fd_slot(fd);
 }
 
 void guest_log_note_write(int fd, const void* data, std::size_t size) {
+#if defined(ZB_NO_TELEMETRY)
+    (void)fd;
+    (void)data;
+    (void)size;
+#else
     if (fd < 0 || data == nullptr || size == 0) return;
     const bool logs = has_fd_flag(fd, kFdLog);
     const bool stderr_write = fd == 2;
     if (!logs && !stderr_write) return;
     record(static_cast<const std::uint8_t*>(data), size, !logs);
+#endif
 }
 
 void guest_log_note_writev(int fd, const struct iovec* iov, int count) {
+#if defined(ZB_NO_TELEMETRY)
+    (void)fd;
+    (void)iov;
+    (void)count;
+#else
     if (fd < 0 || iov == nullptr || count <= 0) return;
     const bool logs = has_fd_flag(fd, kFdLog);
     const bool stderr_write = fd == 2;
@@ -1002,6 +1034,7 @@ void guest_log_note_writev(int fd, const struct iovec* iov, int count) {
     }
     if (used == 0) return;
     record(buffer, used, !logs);
+#endif
 }
 
 namespace {
@@ -1031,8 +1064,20 @@ bool init_cached_archive_fd(int fd, bool read_only, const struct stat* pre_st = 
     struct stat local_st {};
     const struct stat* st = pre_st;
     bool cache_ok = (fd >= 0 && read_only);
+    std::shared_ptr<const OwnedFd> owned_fd;
+    if (cache_ok) {
+        // Place hidden host archive fds above normal guest low fd numbers to avoid colliding with
+        // guest dup2/dup3/close sweeps over low descriptors.
+        int dup_raw = ::fcntl(fd, F_DUPFD_CLOEXEC, 512);
+        if (dup_raw < 0) dup_raw = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_raw < 0) {
+            cache_ok = false;
+        } else {
+            owned_fd = std::make_shared<OwnedFd>(dup_raw);
+        }
+    }
     if (cache_ok && st == nullptr) {
-        if (::fstat(fd, &local_st) != 0) {
+        if (::fstat(owned_fd->fd, &local_st) != 0) {
             cache_ok = false;
         } else {
             st = &local_st;
@@ -1041,18 +1086,27 @@ bool init_cached_archive_fd(int fd, bool read_only, const struct stat* pre_st = 
     if (cache_ok && (!S_ISREG(st->st_mode) || st->st_size <= 0)) {
         cache_ok = false;
     }
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t file_size = 0;
+    std::shared_ptr<const MappedArchive> mapped;
     if (cache_ok) {
-        activate_fd_slot(fd, *st);
-    } else {
-        deactivate_fd_slot(fd);
+        dev = static_cast<std::uint64_t>(st->st_dev);
+        ino = static_cast<std::uint64_t>(st->st_ino);
+        stamp = compute_file_stamp(*st);
+        file_size = static_cast<std::uint64_t>(st->st_size);
+        mapped = acquire_mapped_archive(owned_fd->fd, dev, ino, stamp, file_size);
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     if (extra_flag_bit != 0 && extra_flag_set != nullptr) {
         mark_fd_flag_locked(fd, extra_flag_bit, *extra_flag_set);
     }
     if (cache_ok) {
+        activate_fd_slot_locked(fd, dev, ino, stamp, file_size, std::move(mapped), std::move(owned_fd));
         mark_fd_flag_locked(fd, kFdCache, g_cache_fds);
     } else {
+        deactivate_fd_slot(fd);
         clear_fd_cache_flag_locked(fd);
     }
     return cache_ok;
@@ -1065,22 +1119,38 @@ void guest_io_note_apk_fd(int fd, bool read_only) {
     (void)init_cached_archive_fd(fd, read_only, nullptr, kFdApk, &g_apk_fds);
 }
 
-void guest_io_note_dup(int old_fd, int new_fd) {
-    if (old_fd < 0 || new_fd < 0 || old_fd == new_fd) return;
-    // Flush tracked position on old_fd back to the kernel and disable per-fd cursor tracking on
-    // shared open file descriptions so read/lseek through either descriptor remains coherent.
-    if (has_fd_flag(old_fd, kFdCache)) {
-        with_fd_slot(old_fd, [old_fd](ApkFdSlot& s) {
+void guest_io_prepare_dup_target(int fd) {
+    if (fd < 0) return;
+    if (fd < kFastFdCount) {
+        if (g_fd_flags[static_cast<std::size_t>(fd)].load(std::memory_order_acquire) == 0) return;
+    } else {
+        if (!g_has_overflow_fds.load(std::memory_order_acquire)) return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const bool had_cache = g_cache_fds.erase(fd) != 0;
+    if (had_cache) {
+        with_fd_slot(fd, [fd](ApkFdSlot& s) {
             if (!s.active) return;
             if (s.pos_valid && s.kernel_pos_dirty) {
-                (void)::lseek(old_fd, static_cast<off_t>(s.pos), SEEK_SET);
+                const int seek_fd = s.dup_fd ? s.dup_fd->fd : fd;
+                (void)::lseek(seek_fd, static_cast<off_t>(s.pos), SEEK_SET);
                 s.kernel_pos_dirty = false;
             }
-            s.pos_valid = false;
         });
     }
-    // dup2 / dup3 silently closes new_fd first; drop any stale APK fd state on new_fd.
-    deactivate_fd_slot(new_fd);
+    g_log_fds.erase(fd);
+    g_apk_fds.erase(fd);
+    g_obb_fds.erase(fd);
+    if (fd < kFastFdCount) {
+        g_fd_flags[static_cast<std::size_t>(fd)].store(0, std::memory_order_release);
+    } else {
+        sync_overflow_flag_locked();
+    }
+    if (had_cache) deactivate_fd_slot(fd);
+}
+
+void guest_io_note_dup(int old_fd, int new_fd) {
+    if (old_fd < 0 || new_fd < 0 || old_fd == new_fd) return;
     const bool old_zero = old_fd < kFastFdCount &&
                           g_fd_flags[static_cast<std::size_t>(old_fd)].load(std::memory_order_acquire) == 0;
     const bool new_zero = new_fd < kFastFdCount &&
@@ -1089,6 +1159,23 @@ void guest_io_note_dup(int old_fd, int new_fd) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    // Flush tracked position on old_fd back to the kernel and disable per-fd cursor tracking on
+    // shared open file descriptions so read/lseek through either descriptor remains coherent.
+    if (g_cache_fds.count(old_fd) != 0) {
+        with_fd_slot(old_fd, [old_fd](ApkFdSlot& s) {
+            if (!s.active) return;
+            if (s.pos_valid && s.kernel_pos_dirty) {
+                const int seek_fd = s.dup_fd ? s.dup_fd->fd : old_fd;
+                (void)::lseek(seek_fd, static_cast<off_t>(s.pos), SEEK_SET);
+                s.kernel_pos_dirty = false;
+            }
+            s.pos_valid = false;
+        });
+    }
+    // dup2 / dup3 silently closes new_fd first; drop any stale APK fd state on new_fd.
+    if (g_cache_fds.erase(new_fd) != 0) {
+        deactivate_fd_slot(new_fd);
+    }
     std::uint8_t flags = 0;
     if (g_log_fds.count(old_fd) != 0) {
         g_log_fds.insert(new_fd);
@@ -1108,12 +1195,8 @@ void guest_io_note_dup(int old_fd, int new_fd) {
     } else {
         g_obb_fds.erase(new_fd);
     }
-    if (g_cache_fds.count(old_fd) != 0) {
-        g_cache_fds.insert(new_fd);
-        flags |= kFdCache;
-    } else {
-        g_cache_fds.erase(new_fd);
-    }
+    // Do not copy kFdCache onto new_fd: new_fd has no active slot and shares the kernel file
+    // description with old_fd.
     if (new_fd < kFastFdCount) {
         g_fd_flags[static_cast<std::size_t>(new_fd)].store(flags, std::memory_order_release);
     } else {
@@ -1129,6 +1212,7 @@ std::optional<std::int32_t> guest_io_apk_read(int fd, void* buf, std::size_t siz
     std::uint64_t file_size = 0;
     std::uint64_t start_pos = 0;
     std::shared_ptr<const MappedArchive> mapped;
+    std::shared_ptr<const OwnedFd> dup_fd;
     bool seq_hint = false;
     std::size_t planned = 0;
     const std::optional<std::int32_t> early =
@@ -1145,6 +1229,8 @@ std::optional<std::int32_t> guest_io_apk_read(int fd, void* buf, std::size_t siz
             if (s.mapped) {
                 mapped = s.mapped;
             } else {
+                if (!s.dup_fd) return -1;
+                dup_fd = s.dup_fd;
                 dev = s.dev;
                 ino = s.ino;
                 stamp = s.stamp;
@@ -1165,12 +1251,12 @@ std::optional<std::int32_t> guest_io_apk_read(int fd, void* buf, std::size_t siz
     if (mapped) {
         return copy_from_mapped(*mapped, start_pos, static_cast<std::uint8_t*>(buf), planned);
     }
-    const std::int32_t got = copy_from_apk_cache(fd, dev, ino, stamp, file_size, start_pos,
+    const std::int32_t got = copy_from_apk_cache(dup_fd, dev, ino, stamp, file_size, start_pos,
                                                  static_cast<std::uint8_t*>(buf), planned, seq_hint);
     const std::size_t actual = got > 0 ? static_cast<std::size_t>(got) : 0u;
     if (actual != planned) {
         with_fd_slot(fd, [&](ApkFdSlot& s) -> int {
-            if (s.active && s.pos_valid &&
+            if (s.active && s.dup_fd == dup_fd && s.pos_valid &&
                 s.pos == static_cast<std::int64_t>(start_pos + planned)) {
                 s.pos = static_cast<std::int64_t>(start_pos + actual);
                 s.kernel_pos_dirty = true;
@@ -1191,6 +1277,7 @@ std::optional<std::int32_t> guest_io_apk_pread(int fd, void* buf, std::size_t si
     std::uint64_t stamp = 0;
     std::uint64_t file_size = 0;
     std::shared_ptr<const MappedArchive> mapped;
+    std::shared_ptr<const OwnedFd> dup_fd;
     bool seq_hint = false;
     const bool active = with_fd_slot(fd, [&](ApkFdSlot& s) {
         if (!s.active) return false;
@@ -1199,6 +1286,8 @@ std::optional<std::int32_t> guest_io_apk_pread(int fd, void* buf, std::size_t si
             mapped = s.mapped;
             return true;
         }
+        if (!s.dup_fd) return false;
+        dup_fd = s.dup_fd;
         dev = s.dev;
         ino = s.ino;
         stamp = s.stamp;
@@ -1219,7 +1308,7 @@ std::optional<std::int32_t> guest_io_apk_pread(int fd, void* buf, std::size_t si
         return copy_from_mapped(*mapped, static_cast<std::uint64_t>(offset),
                                 static_cast<std::uint8_t*>(buf), size);
     }
-    return copy_from_apk_cache(fd, dev, ino, stamp, file_size, static_cast<std::uint64_t>(offset),
+    return copy_from_apk_cache(dup_fd, dev, ino, stamp, file_size, static_cast<std::uint64_t>(offset),
                                static_cast<std::uint8_t*>(buf), size, seq_hint);
 }
 
@@ -1228,6 +1317,7 @@ std::optional<std::int32_t> guest_io_apk_readv(int fd, const struct iovec* iov, 
     if (count < 0) return -EINVAL;
     return with_fd_slot(fd, [&](ApkFdSlot& s) -> std::optional<std::int32_t> {
         if (!s.active || !s.pos_valid) return std::nullopt;
+        if (!s.mapped && !s.dup_fd) return std::nullopt;
         if (count == 0) return 0;
         if (iov == nullptr) return -EFAULT;
         std::int64_t total = 0;
@@ -1245,7 +1335,7 @@ std::optional<std::int32_t> guest_io_apk_readv(int fd, const struct iovec* iov, 
                 ? copy_from_mapped(*s.mapped, static_cast<std::uint64_t>(s.pos),
                                    static_cast<std::uint8_t*>(iov[i].iov_base), want)
                 : copy_from_apk_cache(
-                      fd, s.dev, s.ino, s.stamp, s.file_size, static_cast<std::uint64_t>(s.pos),
+                      s.dup_fd, s.dev, s.ino, s.stamp, s.file_size, static_cast<std::uint64_t>(s.pos),
                       static_cast<std::uint8_t*>(iov[i].iov_base), want, true);
             if (res < 0) {
                 return total > 0 ? static_cast<std::int32_t>(total) : res;
@@ -1277,7 +1367,8 @@ std::optional<std::int64_t> guest_io_apk_lseek(int fd, std::int64_t offset, int 
             base = static_cast<std::int64_t>(s.file_size);
         } else {
             if (s.kernel_pos_dirty) {
-                (void)::lseek(fd, static_cast<off_t>(s.pos), SEEK_SET);
+                const int seek_fd = s.dup_fd ? s.dup_fd->fd : fd;
+                (void)::lseek(seek_fd, static_cast<off_t>(s.pos), SEEK_SET);
                 s.kernel_pos_dirty = false;
             }
             s.pos_valid = false;

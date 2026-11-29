@@ -30,5 +30,6 @@ javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d "$OUT" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginFiles.java" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginClassLoader.java" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginRecord.java" \
+    "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/XapkArchive.java" \
     "$ROOT/tests/launcher/LauncherContractsTest.java"
 java -ea -cp "$OUT_CP$CP_SEP$ANDROID_JAR" com.zettabridge.launcher.LauncherContractsTest

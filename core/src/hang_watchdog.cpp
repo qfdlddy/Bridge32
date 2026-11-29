@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -32,6 +34,7 @@ namespace {
 constexpr unsigned kMaxStacks = 14;
 
 // Last distinct PCs per thread, so "same place every sample" is visible in one line.
+std::mutex g_recent_pcs_mutex;
 std::map<std::int32_t, std::deque<std::string>> g_recent_pcs;
 
 // Fixed-size, never-grows table of per-thread activity slots. A guest thread claims a slot the
@@ -44,7 +47,14 @@ struct Slot {
     std::atomic<std::int32_t> tid{0};
     std::atomic<std::uint8_t> kind{static_cast<std::uint8_t>(ThreadActivityKind::kNone)};
     std::atomic<std::uint32_t> id{0};
+    std::atomic<std::uint32_t> pc{0};
+    std::atomic<std::uint32_t> caller{0};
     std::atomic<std::uint64_t> counter{0};
+    // The GuestThread that recorded this slot. Its `tid` is cleared only after that thread has
+    // been unlisted and before it is freed, so a slot with a non-zero tid names a live object.
+    // The activity record itself does not depend on this; only a sampler that cannot find the
+    // thread in the registered lists uses it.
+    std::atomic<GuestThread*> thread{nullptr};
 };
 
 Slot g_slots[kMaxSlots];
@@ -129,14 +139,17 @@ GuestVmCounters snapshot_guest_vm_counters() {
 
 namespace {
 
+constexpr std::int32_t kSlotClaiming = -1;
+
 thread_local Slot* t_activity_slot = nullptr;
 thread_local std::int32_t t_activity_tid = 0;
 
 Slot* find_or_claim_slot(std::int32_t tid) {
+    if (tid <= 0) return nullptr;
     if (t_activity_slot != nullptr && t_activity_tid == tid) return t_activity_slot;
     Slot* free_slot = nullptr;
     for (Slot& slot : g_slots) {
-        const std::int32_t current = slot.tid.load(std::memory_order_relaxed);
+        const std::int32_t current = slot.tid.load(std::memory_order_acquire);
         if (current == tid) {
             t_activity_slot = &slot;
             t_activity_tid = tid;
@@ -146,10 +159,20 @@ Slot* find_or_claim_slot(std::int32_t tid) {
     }
     if (free_slot == nullptr) return nullptr;  // table full; diagnostics only, never blocks the guest
     std::int32_t expected = 0;
-    if (!free_slot->tid.compare_exchange_strong(expected, tid, std::memory_order_relaxed)) {
+    if (!free_slot->tid.compare_exchange_strong(expected, kSlotClaiming,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
         return nullptr;
     }
+    free_slot->kind.store(static_cast<std::uint8_t>(ThreadActivityKind::kNone),
+                          std::memory_order_relaxed);
+    free_slot->id.store(0, std::memory_order_relaxed);
     free_slot->counter.store(0, std::memory_order_relaxed);
+    free_slot->in_progress.store(false, std::memory_order_relaxed);
+    free_slot->pc.store(0, std::memory_order_relaxed);
+    free_slot->caller.store(0, std::memory_order_relaxed);
+    free_slot->thread.store(nullptr, std::memory_order_relaxed);
+    free_slot->tid.store(tid, std::memory_order_release);
     t_activity_slot = free_slot;
     t_activity_tid = tid;
     return free_slot;
@@ -158,12 +181,18 @@ Slot* find_or_claim_slot(std::int32_t tid) {
 }  // namespace
 
 #if !defined(ZB_NO_TELEMETRY)
-void record_thread_activity(std::int32_t tid, ThreadActivityKind kind, std::uint32_t id) {
-    if (tid == 0) return;
+void record_thread_activity(std::int32_t tid, ThreadActivityKind kind, std::uint32_t id,
+                            std::uint32_t pc, std::uint32_t caller) {
+    if (tid <= 0) return;
     Slot* slot = find_or_claim_slot(tid);
     if (slot == nullptr) return;
     slot->kind.store(static_cast<std::uint8_t>(kind), std::memory_order_relaxed);
     slot->id.store(id, std::memory_order_relaxed);
+    if (pc != 0) slot->pc.store(pc, std::memory_order_relaxed);
+    if (caller != 0) slot->caller.store(caller, std::memory_order_relaxed);
+    if (GuestThread* thread = Process::current_thread(); thread != nullptr) {
+        slot->thread.store(thread, std::memory_order_release);
+    }
     // Single producer per slot tid, so a plain load+store avoids an atomic RMW on every syscall/host call.
     const std::uint64_t next = slot->counter.load(std::memory_order_relaxed) + 1;
     slot->counter.store(next, std::memory_order_relaxed);
@@ -171,13 +200,13 @@ void record_thread_activity(std::int32_t tid, ThreadActivityKind kind, std::uint
 }
 
 void record_thread_activity_done(std::int32_t tid) {
-    if (tid == 0) return;
+    if (tid <= 0) return;
     if (t_activity_slot != nullptr && t_activity_tid == tid) {
         t_activity_slot->in_progress.store(false, std::memory_order_relaxed);
         return;
     }
     for (Slot& slot : g_slots) {
-        if (slot.tid.load(std::memory_order_relaxed) == tid) {
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
             slot.in_progress.store(false, std::memory_order_relaxed);
             return;
         }
@@ -189,18 +218,33 @@ void record_render_thread(std::int32_t host_tid) {
 }
 
 void release_thread_activity(std::int32_t tid) {
-    if (tid == 0) return;
+    if (tid <= 0) return;
+    {
+        std::lock_guard<std::mutex> lock(g_recent_pcs_mutex);
+        g_recent_pcs.erase(tid);
+    }
     if (t_activity_slot != nullptr && t_activity_tid == tid) {
-        t_activity_slot->in_progress.store(false, std::memory_order_relaxed);
-        t_activity_slot->tid.store(0, std::memory_order_release);
+        Slot* slot = t_activity_slot;
         t_activity_slot = nullptr;
         t_activity_tid = 0;
+        std::int32_t expected = tid;
+        if (slot->tid.compare_exchange_strong(expected, kSlotClaiming,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+            slot->in_progress.store(false, std::memory_order_release);
+            slot->thread.store(nullptr, std::memory_order_release);
+            slot->tid.store(0, std::memory_order_release);
+        }
         return;
     }
     for (Slot& slot : g_slots) {
         std::int32_t expected = tid;
-        if (slot.tid.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-            slot.in_progress.store(false, std::memory_order_relaxed);
+        if (slot.tid.compare_exchange_strong(expected, kSlotClaiming,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+            slot.in_progress.store(false, std::memory_order_release);
+            slot.thread.store(nullptr, std::memory_order_release);
+            slot.tid.store(0, std::memory_order_release);
             return;
         }
     }
@@ -210,28 +254,44 @@ void release_thread_activity(std::int32_t tid) {
 std::vector<ThreadActivitySample> snapshot_thread_activity() {
     std::vector<ThreadActivitySample> out;
     for (Slot& slot : g_slots) {
-        const std::int32_t tid = slot.tid.load(std::memory_order_relaxed);
-        if (tid == 0) continue;
+        const std::int32_t tid = slot.tid.load(std::memory_order_acquire);
+        if (tid <= 0) continue;
         ThreadActivitySample sample;
         sample.tid = tid;
         sample.kind = static_cast<ThreadActivityKind>(slot.kind.load(std::memory_order_relaxed));
         sample.id = slot.id.load(std::memory_order_relaxed);
         sample.counter = slot.counter.load(std::memory_order_relaxed);
         sample.in_progress = slot.in_progress.load(std::memory_order_relaxed);
+        sample.pc = slot.pc.load(std::memory_order_relaxed);
+        sample.caller = slot.caller.load(std::memory_order_relaxed);
         out.push_back(sample);
     }
     return out;
+}
+
+GuestThread* activity_thread(std::int32_t tid) {
+    if (tid <= 0) return nullptr;
+    for (Slot& slot : g_slots) {
+        if (slot.tid.load(std::memory_order_acquire) != tid) continue;
+        GuestThread* ptr = slot.thread.load(std::memory_order_acquire);
+        if (slot.tid.load(std::memory_order_acquire) != tid) return nullptr;
+        return ptr;
+    }
+    return nullptr;
 }
 
 std::vector<ThreadActivitySample> snapshot_thread_activity_with_pc(Process& process) {
     std::vector<ThreadActivitySample> out = snapshot_thread_activity();
     for (ThreadActivitySample& sample : out) {
         Process::ThreadStateSample state;
-        if (!process.sample_thread_state(sample.tid, state)) continue;
-        sample.pc = state.pc;
-        if (state.pc != 0) {
-            sample.where = process.describe_code_address(state.pc);
-            if (sample.where.empty()) sample.where = process.describe_address(state.pc);
+        const bool sampled = process.sample_thread_state(sample.tid, state);
+        // A guest that never leaves translated code has a stale register snapshot (often all
+        // zero); fall back to the PC recorded at its last syscall or host call so the line still
+        // names where it is spinning.
+        if (sampled && state.pc != 0) sample.pc = state.pc;
+        if (sample.pc != 0) {
+            sample.where = process.describe_code_address(sample.pc);
+            if (sample.where.empty()) sample.where = process.describe_address(sample.pc);
             // The full-path form is long and would push the rest of the line out of the report;
             // the compact image label is what identifies the code.
             const std::size_t slash = sample.where.find_last_of('/');
@@ -401,6 +461,18 @@ std::string describe_thread_activity(const ThreadActivitySample& sample) {
     }
 }
 
+// The PC of the last syscall or host call this thread made. Unlike the register snapshot, it
+// stays meaningful for a guest spinning inside one translated block.
+std::uint32_t last_activity_pc(std::int32_t tid) {
+    if (tid <= 0) return 0;
+    for (Slot& slot : g_slots) {
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return slot.pc.load(std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
 // One "stack-<tid>: <name> pc=.. lr=.. sp=.. fp=.. r0.. chain=.." note per guest thread. A thread
 // blocked in futex is described by every other source as "sys:futex"; its registers and the return
 // addresses saved on its stack are the only thing that says which library called into the wait.
@@ -438,7 +510,15 @@ void write_thread_stacks(Process& process) {
     for (const Candidate& candidate : candidates) {
         if (written >= kMaxStacks) break;
         Process::ThreadStateSample state;
-        if (!process.sample_thread_state(candidate.tid, state)) continue;
+        if (!process.sample_thread_state(candidate.tid, state)) {
+            // A thread running guest code the registry cannot name - the shape of a Java thread
+            // inside a borrowed carrier - is exactly the one whose registers matter most.
+            runtime_report().note_watch_detail("stack-miss-" + std::to_string(candidate.tid),
+                                               candidate.name + " (no guest thread) " +
+                                                   process.describe_thread_registry());
+            continue;
+        }
+        if (state.pc == 0) state.pc = last_activity_pc(candidate.tid);
         char text[192];
         std::snprintf(text, sizeof text, "%s pc=0x%08x lr=0x%08x sp=0x%08x fp=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x",
                       candidate.name.c_str(), state.pc, state.lr, state.sp, state.fp, state.arg[0],
@@ -451,17 +531,22 @@ void write_thread_stacks(Process& process) {
         }
         // A thread that keeps returning to the same few PCs is spinning, not running a frame loop.
         if (!state.chain.empty()) value += " lr-in=" + state.chain.front();
-        std::deque<std::string>& recent = g_recent_pcs[candidate.tid];
         const std::string here = process.describe_code_address(state.pc);
-        if (!here.empty() && (recent.empty() || recent.back() != here)) {
-            recent.push_back(here);
-            if (recent.size() > 24) recent.pop_front();
+        std::deque<std::string> recent_copy;
+        {
+            std::lock_guard<std::mutex> lock(g_recent_pcs_mutex);
+            std::deque<std::string>& recent = g_recent_pcs[candidate.tid];
+            if (!here.empty() && (recent.empty() || recent.back() != here)) {
+                recent.push_back(here);
+                if (recent.size() > 24) recent.pop_front();
+            }
+            recent_copy = recent;
         }
-        if (!recent.empty()) {
+        if (!recent_copy.empty()) {
             value += " recent=";
-            for (std::size_t i = 0; i < recent.size(); ++i) {
+            for (std::size_t i = 0; i < recent_copy.size(); ++i) {
                 if (i != 0) value += ',';
-                value += recent[i];
+                value += recent_copy[i];
             }
         }
         if (!state.chain.empty()) {
@@ -474,6 +559,167 @@ void write_thread_stacks(Process& process) {
         runtime_report().note_watch_detail("stack-" + std::to_string(candidate.tid), value);
         ++written;
     }
+}
+
+// Names the image a stalled guest thread is executing in, and the code bytes when no mapping
+// covers its PC. A thread whose activity counter has not moved for one sampling interval is
+// stalled; resolving only those keeps the file-mapping lookup off the path of every running
+// thread, which would rewrite the report on every tick.
+void note_stalled_activity_pc(Process& process) {
+    struct Seen {
+        std::int32_t tid;
+        std::uint64_t counter;
+    };
+    static std::vector<Seen> previous;
+    static std::map<std::int32_t, std::uint64_t> last_run_entries;
+    static const char kDigits[] = "0123456789abcdef";
+    std::vector<Seen> current;
+    for (const ThreadActivitySample& sample : snapshot_thread_activity()) {
+        current.push_back({sample.tid, sample.counter});
+        if (sample.pc == 0) continue;
+        bool stalled = false;
+        for (const Seen& old : previous) {
+            if (old.tid == sample.tid && old.counter == sample.counter) {
+                stalled = true;
+                break;
+            }
+        }
+        if (!stalled) continue;
+        // The activity slot only holds the site of the last syscall or host call. A thread that
+        // spins inside translated code never enters one again, so the live registers are the only
+        // thing that names the loop; the slot is the fallback when the registry cannot sample it.
+        std::uint32_t pc = sample.pc;
+        std::uint32_t lr = 0;
+        bool live = false;
+        bool thumb = false;
+        bool sample_timeout = false;
+        bool sample_in_jit = false;
+        int host_phase = 0;
+        std::uint32_t host_phase_tag = 0;
+        std::uint64_t run_entries = 0;
+        bool phase_valid = false;
+        Process::ThreadStateSample state;
+        // Cached registers are stale for a thread that has not left translated code since the
+        // recorded call; ask its JIT for a live sample first.
+        const bool sampled_live = process.sample_live_guest_pc(sample.tid, state) && state.pc != 0;
+        if (sampled_live) {
+            pc = state.pc;
+            lr = state.lr;
+            thumb = (state.cpsr & 0x20u) != 0;
+            live = true;
+        }
+        // The live attempt always reports the host phase it found, even when the request timed
+        // out; sample_thread_state overwrites `state`, so keep these first.
+        host_phase = state.host_phase;
+        host_phase_tag = state.host_phase_tag;
+        run_entries = state.run_entries;
+        phase_valid = state.phase_valid;
+        if (!sampled_live) {
+            sample_timeout = state.sample_timeout;
+            sample_in_jit = state.in_jit;
+            if (process.sample_thread_state(sample.tid, state) && state.pc != 0) {
+                pc = state.pc;
+                lr = state.lr;
+                thumb = (state.cpsr & 0x20u) != 0;
+            }
+            if (!phase_valid && state.phase_valid) {
+                host_phase = state.host_phase;
+                host_phase_tag = state.host_phase_tag;
+                run_entries = state.run_entries;
+                phase_valid = true;
+            }
+        }
+        // The change in translated-code entries since the previous report of this same stalled
+        // thread. A fault or stop loop re-enters the JIT continuously; a thread parked inside one
+        // host call never does.
+        const std::uint64_t previous_runs = last_run_entries[sample.tid];
+        const std::uint64_t run_delta = run_entries >= previous_runs ? run_entries - previous_runs : 0;
+        last_run_entries[sample.tid] = run_entries;
+        // Name the host-side phase: a thread that never re-enters translated code is stuck in one
+        // of our own handlers, which is a completely different bug from a guest-side spin.
+        char phase_text[120] = "";
+        if (phase_valid) {
+            switch (static_cast<GuestThread::HostPhase>(host_phase)) {
+            case GuestThread::HostPhase::kRun:
+                std::snprintf(phase_text, sizeof phase_text, " phase=jit");
+                break;
+            case GuestThread::HostPhase::kDispatch:
+                std::snprintf(phase_text, sizeof phase_text, " phase=dispatch kind=%u svc=0x%x",
+                              host_phase_tag & 0xfu, host_phase_tag >> 4);
+                break;
+            case GuestThread::HostPhase::kHostCall:
+                std::snprintf(phase_text, sizeof phase_text, " phase=hostcall index=0x%x",
+                              host_phase_tag);
+                break;
+            case GuestThread::HostPhase::kCallGuest:
+                std::snprintf(phase_text, sizeof phase_text, " phase=entry");
+                break;
+            case GuestThread::HostPhase::kSyscall:
+                std::snprintf(phase_text, sizeof phase_text, " phase=syscall nr=%u", host_phase_tag);
+                break;
+            case GuestThread::HostPhase::kFault:
+                std::snprintf(phase_text, sizeof phase_text, " phase=fault kind=%u",
+                              host_phase_tag);
+                break;
+            case GuestThread::HostPhase::kNone:
+                std::snprintf(phase_text, sizeof phase_text, " phase=none");
+                break;
+            default:
+                std::snprintf(phase_text, sizeof phase_text, " phase=?%d", host_phase);
+                break;
+            }
+            const std::size_t used = std::strlen(phase_text);
+            std::snprintf(phase_text + used, sizeof phase_text - used, " runs=+%llu",
+                          static_cast<unsigned long long>(run_delta));
+        }
+        const std::string where = process.describe_code_address(pc);
+        const std::string lr_where = lr != 0 ? process.describe_code_address(lr) : std::string();
+        const std::string call_where = process.describe_code_address(sample.pc);
+        const std::string caller_where =
+            sample.caller != 0 ? process.describe_code_address(sample.caller) : std::string();
+        char label[520];
+        std::snprintf(label, sizeof label,
+                      "%s pc 0x%08x in %s lr 0x%08x in %s %s%s%s | last 0x%08x in %s caller "
+                      "0x%08x in %s",
+                      live ? "live" : "stale", pc, where.empty() ? "?" : where.c_str(), lr,
+                      lr_where.empty() ? "?" : lr_where.c_str(), thumb ? "thumb" : "arm",
+                      sample_timeout
+                          ? (sample_in_jit ? " sample-timeout in-jit=yes"
+                                           : " sample-timeout in-jit=no")
+                          : "",
+                      phase_text,
+                      sample.pc, call_where.empty() ? "?" : call_where.c_str(), sample.caller,
+                      caller_where.empty() ? "?" : caller_where.c_str());
+        runtime_report().note_watch_detail("pc-where-" + std::to_string(sample.tid), label);
+        if (!where.empty()) continue;
+        const std::uint32_t aligned = pc & ~3u;
+        for (int delta = 0; delta >= -8; delta -= 4) {
+            if (aligned < static_cast<std::uint32_t>(-delta)) break;
+            const std::uint32_t start = aligned + static_cast<std::uint32_t>(delta);
+            const std::uint8_t* bytes = process.memory().host_ptr(start, 24, kPageRead);
+            if (bytes == nullptr) continue;
+            char text[96];
+            int at = std::snprintf(text, sizeof text, "0x%08x ", start);
+            for (std::size_t i = 0; i < 24 && at + 2 < static_cast<int>(sizeof text); ++i) {
+                text[at++] = kDigits[bytes[i] >> 4];
+                text[at++] = kDigits[bytes[i] & 0x0f];
+            }
+            text[at] = '\0';
+            runtime_report().note_watch_detail("pc-code-" + std::to_string(sample.tid), text);
+            break;
+        }
+    }
+    for (auto it = last_run_entries.begin(); it != last_run_entries.end();) {
+        const std::int32_t tid = it->first;
+        const bool alive = std::any_of(current.begin(), current.end(),
+                                       [tid](const Seen& seen) { return seen.tid == tid; });
+        if (!alive) {
+            it = last_run_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    previous.swap(current);
 }
 
 namespace {
@@ -861,6 +1107,7 @@ bool HangWatchdog::sample(Clock::time_point now) {
         if (!state.kernel.present) continue;
         if (state.unchanged_samples >= kStuckThreshold) stuck.push_back(&state);
     }
+    stuck_now_ = !stuck.empty();
 
     // A spinner never leaves translated code, so its recorded activity stands still exactly like
     // an idle futex waiter's; the kernel tells them apart. Order by "running now", then by CPU
@@ -991,11 +1238,55 @@ void HangWatchdog::run_forever() {
 }
 
 #if !defined(ZB_NO_TELEMETRY)
+namespace {
+
+struct WatchdogControl {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool running = false;
+    bool stop = false;
+    Process* process = nullptr;
+    std::thread thread;
+
+    void shutdown(Process* filter) {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!running) return;
+            if (filter != nullptr && process != filter) return;
+            stop = true;
+            running = false;
+            process = nullptr;
+            to_join = std::move(thread);
+        }
+        cv.notify_all();
+        if (to_join.joinable()) {
+            if (to_join.get_id() == std::this_thread::get_id()) {
+                to_join.detach();
+            } else {
+                to_join.join();
+            }
+        }
+    }
+
+    ~WatchdogControl() { shutdown(nullptr); }
+};
+
+WatchdogControl& watchdog_control() {
+    static WatchdogControl control;
+    return control;
+}
+
+}  // namespace
+
 void start_hang_watchdog(Process* process) {
-    static std::atomic<bool> started{false};
-    bool expected = false;
-    if (!started.compare_exchange_strong(expected, true, std::memory_order_relaxed)) return;
-    std::thread([process]() {
+    WatchdogControl& ctl = watchdog_control();
+    std::lock_guard<std::mutex> lock(ctl.mutex);
+    if (ctl.running) return;
+    ctl.running = true;
+    ctl.stop = false;
+    ctl.process = process;
+    ctl.thread = std::thread([&ctl, process]() {
         // Lightweight activity snapshots on normal ticks avoid taking Process mutexes and walking
         // 8KB guest stacks every 3s during smooth rendering; full stack inspection only runs
         // when a frame stall or new stuck thread is actually detected.
@@ -1006,20 +1297,39 @@ void start_hang_watchdog(Process* process) {
                 : HangWatchdog::DetailFn{}};
         FrameStallSampler stall_sampler;
         unsigned tick = 0;
+        unsigned stack_dumps = 0;
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            {
+                std::unique_lock<std::mutex> wait_lock(ctl.mutex);
+                if (ctl.cv.wait_for(wait_lock, std::chrono::seconds(1),
+                                    [&ctl] { return ctl.stop; })) {
+                    return;
+                }
+            }
             if (process != nullptr) {
                 stall_sampler.sample(*process, frame_probe_now_ns(), frame_probe_total_swaps(),
                                      frame_probe_last_swap_ns());
             }
             if (++tick % 3 == 0) {
                 const bool stuck_note = watchdog.sample(HangWatchdog::Clock::now());
-                if (process != nullptr && (stuck_note || stall_sampler.is_stalled())) {
+                if (process != nullptr) note_stalled_activity_pc(*process);
+                // A run whose history budget is already spent (a long idle waiter set) still gets
+                // its guest registers and stack chains, bounded so a permanent hang cannot rewrite
+                // the report forever.
+                const bool first_stuck_stacks =
+                    watchdog.has_stuck() && stack_dumps < 3;
+                if (process != nullptr &&
+                    (stuck_note || stall_sampler.is_stalled() || first_stuck_stacks)) {
                     write_thread_stacks(*process);
+                    if (first_stuck_stacks) ++stack_dumps;
                 }
             }
         }
-    }).detach();
+    });
+}
+
+void stop_hang_watchdog(Process* process) {
+    watchdog_control().shutdown(process);
 }
 #endif
 

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,9 +28,11 @@ struct JniThread {
     JniBackend::Env env = 0;      // host JNIEnv of this thread while it has one
     std::uint32_t guest_env = 0;  // guest JNIEnv*, allocated on first use
     bool attached = false;        // attached through the guest AttachCurrentThread
+    bool attached_to_jvm = false; // true when AttachCurrentThread acquired the backend attachment
     int native_depth = 0;         // open call_native frames
     int user_frames = 0;          // guest PushLocalFrame frames of the innermost native call
     LocalHandles locals;
+    std::vector<std::shared_ptr<RetiredLocals::Entry>> pinned_retired;
     std::unique_ptr<LibraryRuntime::Carrier> carrier;
 
     ~JniThread();
@@ -41,10 +44,13 @@ public:
     // Captures r0-r3 and clears r0/r1, the result of a call that sets nothing.
     JniCall(HostJni::Impl& jni, GuestThread& thread, JniThread& state, std::uint32_t index)
         : jni_(jni), thread_(thread), state_(state), index_(index),
+          pinned_mark_(state.pinned_retired.size()),
           regs_{thread.regs()[0], thread.regs()[1], thread.regs()[2], thread.regs()[3]} {
         thread.regs()[0] = 0;
         thread.regs()[1] = 0;
     }
+
+    ~JniCall();
 
     std::uint32_t index() const { return index_; }
     std::uint32_t arg(unsigned position) const;
@@ -62,6 +68,7 @@ private:
     GuestThread& thread_;
     JniThread& state_;
     std::uint32_t index_;
+    std::size_t pinned_mark_;
     std::uint32_t regs_[4];
 };
 
@@ -121,6 +128,11 @@ struct HostJni::Impl {
 
     GlobalHandles globals{HandleKind::Global};
     GlobalHandles weaks{HandleKind::WeakGlobal};
+    // Argument references of a finished native call, kept answerable for a guest that stored one
+    // and uses it later (release ART tolerates that; a checked table otherwise has to abort).
+    RetiredLocals retired;
+    std::mutex pending_retired_deletes_mutex_;
+    std::vector<JniBackend::Ref> pending_retired_deletes_;
     IdTable methods;
     IdTable fields;
     std::mutex shorty_mutex;
@@ -130,27 +142,55 @@ struct HostJni::Impl {
     std::vector<MethodRecord> method_overflow_;  // index >= kMethodPages * kMethodPageSize
     NativeSlots slots;
     std::atomic<bool> logged_foreign_buffer{false};
+    std::atomic<bool> readonly_buffer_noted{false};
+    std::atomic<bool> retired_local_noted{false};
     std::atomic<bool> audio_bt_shield_noted{false};
 
     // Mirrors of direct buffers whose memory Java owns, which lies outside the guest's 4 GiB
     // space and so has no guest address of its own (host_jni_data.cpp). One mirror per host
     // address, allocated in guest memory and refreshed from Java on every
     // GetDirectBufferAddress; flushed back guest -> host at the end of every Java -> guest
-    // native call.
+    // native call, unless the host memory cannot be written.
     struct BufferMirror {
         std::uint32_t guest = 0;   // guest address of the copy
         std::uint64_t size = 0;    // bytes of the copy
+        // Java can hand the guest a direct buffer over memory it may not write: a READ_ONLY
+        // MappedByteBuffer over the plugin's own APK is the common shape (Cyberon's dictionary
+        // maps its APK and passes it down for the guest to read ZIP entries from). Writing that
+        // back faults, and the fault arrives inside translated code, where the translator retries
+        // the same store forever instead of reporting a JNI error: the guest then looks hung with
+        // no syscalls. The decision is therefore made once, from the host mapping's own
+        // permissions, when the mirror is created.
+        bool writable = true;
         // A global reference keeps the Java buffer, and with it the host memory we write back
         // into, alive. Without it the collector frees that memory and the write-back lands in
         // whatever ART put there next (a crash inside the collector's own root scan).
         JniBackend::Ref global = 0;
+        // Serializes host <-> guest memcpy operations for this mirror without holding mirror_mutex
+        // (and never held across guest malloc/free or JNI calls).
+        std::mutex io_mutex;
+        // Protected by mirror_mutex (retired is also read atomically under io_mutex): prevents
+        // deleting `global` or quarantining `guest` while another thread is using this mirror
+        // outside mirror_mutex, and prevents a retired mirror from flushing stale guest bytes.
+        std::size_t in_use = 0;
+        std::atomic<bool> retired{false};
+    };
+    struct QuarantinedGuest {
+        std::uint32_t guest = 0;
+        std::uint64_t size = 0;
     };
     // Total mirrored bytes are capped so a runaway guest cannot exhaust guest memory.
     static constexpr std::uint64_t kMirrorCapBytes = 64u * 1024u * 1024u;
+    // Retired published mirrors keep their guest addresses in a bounded quarantine so another
+    // guest thread still holding the pointer does not immediately hit a freed allocation.
+    static constexpr std::size_t kMirrorQuarantineMax = 32;
+    static constexpr std::uint64_t kMirrorQuarantineCapBytes = 8u * 1024u * 1024u;
     std::atomic<bool> has_mirrors{false};
     std::mutex mirror_mutex;
-    std::unordered_map<const void*, BufferMirror> mirrors;
+    std::unordered_map<const void*, std::shared_ptr<BufferMirror>> mirrors;
     std::uint64_t mirrored_bytes = 0;
+    std::deque<QuarantinedGuest> mirror_quarantine;
+    std::uint64_t mirror_quarantine_bytes = 0;
     unsigned mirror_failures = 0;
 
     // The JniThread of the calling host thread.
@@ -159,7 +199,12 @@ struct HostJni::Impl {
     [[noreturn]] void fatal(JniBackend::Env env, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 
     // Host reference of a handle of any kind (0 for null); an invalid handle is fatal.
-    JniBackend::Ref resolve(JniThread& state, std::uint32_t handle, const char* function);
+    // When pin_retired is true, retired-local hits are pinned in state.pinned_retired and the
+    // caller must call unpin_retired(); pass false for standalone callers without an unpin scope.
+    JniBackend::Ref resolve(JniThread& state, std::uint32_t handle, const char* function,
+                            bool pin_retired = true);
+    // Releases retired-local pins acquired since `mark` and deletes any deferred global refs.
+    void unpin_retired(JniThread& state, std::size_t mark);
     // A host local reference as a handle of the calling thread's top frame.
     std::uint32_t local(JniThread& state, JniBackend::Ref ref) { return state.locals.add(ref); }
 
@@ -237,5 +282,11 @@ struct HostJni::Impl {
 std::string jni_recent_calls();
 // Makes jni the target of the process-wide native thunk dispatcher (host_jni_natives.cpp).
 void install_native_dispatcher(HostJni::Impl* jni);
+
+inline JniCall::~JniCall() {
+    if (__builtin_expect(state_.pinned_retired.size() > pinned_mark_, 0)) {
+        jni_.unpin_retired(state_, pinned_mark_);
+    }
+}
 
 }  // namespace zb

@@ -35,13 +35,14 @@ glBindBuffer:
     bx lr
 .size glBindBuffer, . - glBindBuffer
 
-.global glBindTexture
-.type glBindTexture, %function
+.global __zb_svc_glBindTexture
+.hidden __zb_svc_glBindTexture
+.type __zb_svc_glBindTexture, %function
 .p2align 2
-glBindTexture:
+__zb_svc_glBindTexture:
     svc #0x5a0006
     bx lr
-.size glBindTexture, . - glBindTexture
+.size __zb_svc_glBindTexture, . - __zb_svc_glBindTexture
 
 .global glBlendFunc
 .type glBlendFunc, %function
@@ -67,13 +68,14 @@ glBufferSubData:
     bx lr
 .size glBufferSubData, . - glBufferSubData
 
-.global glClear
-.type glClear, %function
+.global __zb_svc_glClear
+.hidden __zb_svc_glClear
+.type __zb_svc_glClear, %function
 .p2align 2
-glClear:
+__zb_svc_glClear:
     svc #0x5a000f
     bx lr
-.size glClear, . - glClear
+.size __zb_svc_glClear, . - __zb_svc_glClear
 
 .global glClearColor
 .type glClearColor, %function
@@ -115,13 +117,14 @@ glClearStencil:
     bx lr
 .size glClearStencil, . - glClearStencil
 
-.global glClientActiveTexture
-.type glClientActiveTexture, %function
+.global __zb_svc_glClientActiveTexture
+.hidden __zb_svc_glClientActiveTexture
+.type __zb_svc_glClientActiveTexture, %function
 .p2align 2
-glClientActiveTexture:
+__zb_svc_glClientActiveTexture:
     svc #0x5a01f0
     bx lr
-.size glClientActiveTexture, . - glClientActiveTexture
+.size __zb_svc_glClientActiveTexture, . - __zb_svc_glClientActiveTexture
 
 .global glClipPlanef
 .type glClipPlanef, %function
@@ -139,21 +142,23 @@ glClipPlanex:
     bx lr
 .size glClipPlanex, . - glClipPlanex
 
-.global glColor4f
-.type glColor4f, %function
+.global __zb_svc_glColor4f
+.hidden __zb_svc_glColor4f
+.type __zb_svc_glColor4f, %function
 .p2align 2
-glColor4f:
+__zb_svc_glColor4f:
     svc #0x5a01f3
     bx lr
-.size glColor4f, . - glColor4f
+.size __zb_svc_glColor4f, . - __zb_svc_glColor4f
 
-.global glColor4ub
-.type glColor4ub, %function
+.global __zb_svc_glColor4ub
+.hidden __zb_svc_glColor4ub
+.type __zb_svc_glColor4ub, %function
 .p2align 2
-glColor4ub:
+__zb_svc_glColor4ub:
     svc #0x5a01f4
     bx lr
-.size glColor4ub, . - glColor4ub
+.size __zb_svc_glColor4ub, . - __zb_svc_glColor4ub
 
 .global glColor4x
 .type glColor4x, %function
@@ -171,13 +176,14 @@ glColorMask:
     bx lr
 .size glColorMask, . - glColorMask
 
-.global glColorPointer
-.type glColorPointer, %function
+.global __zb_svc_glColorPointer
+.hidden __zb_svc_glColorPointer
+.type __zb_svc_glColorPointer, %function
 .p2align 2
-glColorPointer:
+__zb_svc_glColorPointer:
     svc #0x5a01f6
     bx lr
-.size glColorPointer, . - glColorPointer
+.size __zb_svc_glColorPointer, . - __zb_svc_glColorPointer
 
 .global glCompressedTexImage2D
 .type glCompressedTexImage2D, %function
@@ -267,21 +273,23 @@ glDepthRangex:
     bx lr
 .size glDepthRangex, . - glDepthRangex
 
-.global glDisable
-.type glDisable, %function
+.global __zb_svc_glDisable
+.hidden __zb_svc_glDisable
+.type __zb_svc_glDisable, %function
 .p2align 2
-glDisable:
+__zb_svc_glDisable:
     svc #0x5a0026
     bx lr
-.size glDisable, . - glDisable
+.size __zb_svc_glDisable, . - __zb_svc_glDisable
 
-.global glDisableClientState
-.type glDisableClientState, %function
+.global __zb_svc_glDisableClientState
+.hidden __zb_svc_glDisableClientState
+.type __zb_svc_glDisableClientState, %function
 .p2align 2
-glDisableClientState:
+__zb_svc_glDisableClientState:
     svc #0x5a01f8
     bx lr
-.size glDisableClientState, . - glDisableClientState
+.size __zb_svc_glDisableClientState, . - __zb_svc_glDisableClientState
 
 .global glDrawArrays
 .type glDrawArrays, %function
@@ -299,21 +307,23 @@ glDrawElements:
     bx lr
 .size glDrawElements, . - glDrawElements
 
-.global glEnable
-.type glEnable, %function
+.global __zb_svc_glEnable
+.hidden __zb_svc_glEnable
+.type __zb_svc_glEnable, %function
 .p2align 2
-glEnable:
+__zb_svc_glEnable:
     svc #0x5a002a
     bx lr
-.size glEnable, . - glEnable
+.size __zb_svc_glEnable, . - __zb_svc_glEnable
 
-.global glEnableClientState
-.type glEnableClientState, %function
+.global __zb_svc_glEnableClientState
+.hidden __zb_svc_glEnableClientState
+.type __zb_svc_glEnableClientState, %function
 .p2align 2
-glEnableClientState:
+__zb_svc_glEnableClientState:
     svc #0x5a01f9
     bx lr
-.size glEnableClientState, . - glEnableClientState
+.size __zb_svc_glEnableClientState, . - __zb_svc_glEnableClientState
 
 .global glFinish
 .type glFinish, %function
@@ -675,21 +685,23 @@ glLineWidthx:
     bx lr
 .size glLineWidthx, . - glLineWidthx
 
-.global glLoadIdentity
-.type glLoadIdentity, %function
+.global __zb_svc_glLoadIdentity
+.hidden __zb_svc_glLoadIdentity
+.type __zb_svc_glLoadIdentity, %function
 .p2align 2
-glLoadIdentity:
+__zb_svc_glLoadIdentity:
     svc #0x5a0215
     bx lr
-.size glLoadIdentity, . - glLoadIdentity
+.size __zb_svc_glLoadIdentity, . - __zb_svc_glLoadIdentity
 
-.global glLoadMatrixf
-.type glLoadMatrixf, %function
+.global __zb_svc_glLoadMatrixf
+.hidden __zb_svc_glLoadMatrixf
+.type __zb_svc_glLoadMatrixf, %function
 .p2align 2
-glLoadMatrixf:
+__zb_svc_glLoadMatrixf:
     svc #0x5a0216
     bx lr
-.size glLoadMatrixf, . - glLoadMatrixf
+.size __zb_svc_glLoadMatrixf, . - __zb_svc_glLoadMatrixf
 
 .global glLoadMatrixx
 .type glLoadMatrixx, %function
@@ -739,21 +751,23 @@ glMaterialxv:
     bx lr
 .size glMaterialxv, . - glMaterialxv
 
-.global glMatrixMode
-.type glMatrixMode, %function
+.global __zb_svc_glMatrixMode
+.hidden __zb_svc_glMatrixMode
+.type __zb_svc_glMatrixMode, %function
 .p2align 2
-glMatrixMode:
+__zb_svc_glMatrixMode:
     svc #0x5a021d
     bx lr
-.size glMatrixMode, . - glMatrixMode
+.size __zb_svc_glMatrixMode, . - __zb_svc_glMatrixMode
 
-.global glMultMatrixf
-.type glMultMatrixf, %function
+.global __zb_svc_glMultMatrixf
+.hidden __zb_svc_glMultMatrixf
+.type __zb_svc_glMultMatrixf, %function
 .p2align 2
-glMultMatrixf:
+__zb_svc_glMultMatrixf:
     svc #0x5a021e
     bx lr
-.size glMultMatrixf, . - glMultMatrixf
+.size __zb_svc_glMultMatrixf, . - __zb_svc_glMultMatrixf
 
 .global glMultMatrixx
 .type glMultMatrixx, %function
@@ -795,13 +809,14 @@ glNormal3x:
     bx lr
 .size glNormal3x, . - glNormal3x
 
-.global glNormalPointer
-.type glNormalPointer, %function
+.global __zb_svc_glNormalPointer
+.hidden __zb_svc_glNormalPointer
+.type __zb_svc_glNormalPointer, %function
 .p2align 2
-glNormalPointer:
+__zb_svc_glNormalPointer:
     svc #0x5a0224
     bx lr
-.size glNormalPointer, . - glNormalPointer
+.size __zb_svc_glNormalPointer, . - __zb_svc_glNormalPointer
 
 .global glOrthof
 .type glOrthof, %function
@@ -899,21 +914,23 @@ glPolygonOffsetx:
     bx lr
 .size glPolygonOffsetx, . - glPolygonOffsetx
 
-.global glPopMatrix
-.type glPopMatrix, %function
+.global __zb_svc_glPopMatrix
+.hidden __zb_svc_glPopMatrix
+.type __zb_svc_glPopMatrix, %function
 .p2align 2
-glPopMatrix:
+__zb_svc_glPopMatrix:
     svc #0x5a022f
     bx lr
-.size glPopMatrix, . - glPopMatrix
+.size __zb_svc_glPopMatrix, . - __zb_svc_glPopMatrix
 
-.global glPushMatrix
-.type glPushMatrix, %function
+.global __zb_svc_glPushMatrix
+.hidden __zb_svc_glPushMatrix
+.type __zb_svc_glPushMatrix, %function
 .p2align 2
-glPushMatrix:
+__zb_svc_glPushMatrix:
     svc #0x5a0230
     bx lr
-.size glPushMatrix, . - glPushMatrix
+.size __zb_svc_glPushMatrix, . - __zb_svc_glPushMatrix
 
 .global glReadPixels
 .type glReadPixels, %function
@@ -923,13 +940,14 @@ glReadPixels:
     bx lr
 .size glReadPixels, . - glReadPixels
 
-.global glRotatef
-.type glRotatef, %function
+.global __zb_svc_glRotatef
+.hidden __zb_svc_glRotatef
+.type __zb_svc_glRotatef, %function
 .p2align 2
-glRotatef:
+__zb_svc_glRotatef:
     svc #0x5a0231
     bx lr
-.size glRotatef, . - glRotatef
+.size __zb_svc_glRotatef, . - __zb_svc_glRotatef
 
 .global glRotatex
 .type glRotatex, %function
@@ -955,13 +973,14 @@ glSampleCoveragex:
     bx lr
 .size glSampleCoveragex, . - glSampleCoveragex
 
-.global glScalef
-.type glScalef, %function
+.global __zb_svc_glScalef
+.hidden __zb_svc_glScalef
+.type __zb_svc_glScalef, %function
 .p2align 2
-glScalef:
+__zb_svc_glScalef:
     svc #0x5a0234
     bx lr
-.size glScalef, . - glScalef
+.size __zb_svc_glScalef, . - __zb_svc_glScalef
 
 .global glScalex
 .type glScalex, %function
@@ -1011,13 +1030,14 @@ glStencilOp:
     bx lr
 .size glStencilOp, . - glStencilOp
 
-.global glTexCoordPointer
-.type glTexCoordPointer, %function
+.global __zb_svc_glTexCoordPointer
+.hidden __zb_svc_glTexCoordPointer
+.type __zb_svc_glTexCoordPointer, %function
 .p2align 2
-glTexCoordPointer:
+__zb_svc_glTexCoordPointer:
     svc #0x5a0237
     bx lr
-.size glTexCoordPointer, . - glTexCoordPointer
+.size __zb_svc_glTexCoordPointer, . - __zb_svc_glTexCoordPointer
 
 .global glTexEnvf
 .type glTexEnvf, %function
@@ -1131,13 +1151,14 @@ glTexSubImage2D:
     bx lr
 .size glTexSubImage2D, . - glTexSubImage2D
 
-.global glTranslatef
-.type glTranslatef, %function
+.global __zb_svc_glTranslatef
+.hidden __zb_svc_glTranslatef
+.type __zb_svc_glTranslatef, %function
 .p2align 2
-glTranslatef:
+__zb_svc_glTranslatef:
     svc #0x5a0240
     bx lr
-.size glTranslatef, . - glTranslatef
+.size __zb_svc_glTranslatef, . - __zb_svc_glTranslatef
 
 .global glTranslatex
 .type glTranslatex, %function
@@ -1147,13 +1168,14 @@ glTranslatex:
     bx lr
 .size glTranslatex, . - glTranslatex
 
-.global glVertexPointer
-.type glVertexPointer, %function
+.global __zb_svc_glVertexPointer
+.hidden __zb_svc_glVertexPointer
+.type __zb_svc_glVertexPointer, %function
 .p2align 2
-glVertexPointer:
+__zb_svc_glVertexPointer:
     svc #0x5a0242
     bx lr
-.size glVertexPointer, . - glVertexPointer
+.size __zb_svc_glVertexPointer, . - __zb_svc_glVertexPointer
 
 .global glViewport
 .type glViewport, %function

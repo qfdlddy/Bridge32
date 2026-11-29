@@ -1,0 +1,334 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index de26f8e..abe228f 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -419,6 +419,7 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         Optimization::DeadCodeElimination(ir_block);
+     }
+     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
++        Optimization::ConstantPropagation(ir_block);
+         Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+         Optimization::ConstantPropagation(ir_block);
+         Optimization::DeadCodeElimination(ir_block);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp b/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
+index d87cfcf..290992c 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
+@@ -11,13 +11,23 @@ namespace Dynarmic::A32 {
+ 
+ // B <label>
+ bool TranslatorVisitor::arm_B(Cond cond, Imm<24> imm24) {
++    if (cond == Cond::NV) {
++        return UnpredictableInstruction();
++    }
++
++    const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
++    const auto then_location = ir.current_location.AdvancePC(imm32);
++    if (cond != Cond::AL && cond_state == ConditionalState::None) {
++        const auto else_location = ir.current_location.AdvancePC(4);
++        ir.SetTerm(IR::Term::If{cond, IR::Term::LinkBlock{then_location}, IR::Term::LinkBlock{else_location}});
++        return false;
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+-    const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
+-    const auto new_location = ir.current_location.AdvancePC(imm32);
+-    ir.SetTerm(IR::Term::LinkBlock{new_location});
++    ir.SetTerm(IR::Term::LinkBlock{then_location});
+     return false;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp b/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+index 9d7ea6a..56c4903 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+@@ -22,7 +22,7 @@ bool TranslatorVisitor::arm_ADC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -48,7 +48,7 @@ bool TranslatorVisitor::arm_ADC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -98,7 +98,7 @@ bool TranslatorVisitor::arm_ADD_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -125,7 +125,7 @@ bool TranslatorVisitor::arm_ADD_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -175,7 +175,7 @@ bool TranslatorVisitor::arm_AND_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -203,7 +203,7 @@ bool TranslatorVisitor::arm_AND_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+     ir.SetRegister(d, result);
+@@ -252,7 +252,7 @@ bool TranslatorVisitor::arm_BIC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -280,7 +280,7 @@ bool TranslatorVisitor::arm_BIC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -420,7 +420,7 @@ bool TranslatorVisitor::arm_EOR_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -448,7 +448,7 @@ bool TranslatorVisitor::arm_EOR_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -498,7 +498,7 @@ bool TranslatorVisitor::arm_MOV_imm(Cond cond, bool S, Reg d, int rotate, Imm<8>
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -526,7 +526,11 @@ bool TranslatorVisitor::arm_MOV_reg(Cond cond, bool S, Reg d, Imm<5> imm5, Shift
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        if (m == Reg::R14 && shift == ShiftType::LSL && imm5 == 0) {
++            ir.SetTerm(IR::Term::PopRSBHint{});
++        } else {
++            ir.SetTerm(IR::Term::FastDispatchHint{});
++        }
+         return false;
+     }
+ 
+@@ -574,7 +578,7 @@ bool TranslatorVisitor::arm_MVN_imm(Cond cond, bool S, Reg d, int rotate, Imm<8>
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -602,7 +606,7 @@ bool TranslatorVisitor::arm_MVN_reg(Cond cond, bool S, Reg d, Imm<5> imm5, Shift
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -652,7 +656,7 @@ bool TranslatorVisitor::arm_ORR_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -680,7 +684,7 @@ bool TranslatorVisitor::arm_ORR_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -730,7 +734,7 @@ bool TranslatorVisitor::arm_RSB_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -757,7 +761,7 @@ bool TranslatorVisitor::arm_RSB_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -807,7 +811,7 @@ bool TranslatorVisitor::arm_RSC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -833,7 +837,7 @@ bool TranslatorVisitor::arm_RSC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -883,7 +887,7 @@ bool TranslatorVisitor::arm_SBC_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -910,7 +914,7 @@ bool TranslatorVisitor::arm_SBC_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -960,7 +964,7 @@ bool TranslatorVisitor::arm_SUB_imm(Cond cond, bool S, Reg n, Reg d, int rotate,
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+@@ -987,7 +991,7 @@ bool TranslatorVisitor::arm_SUB_reg(Cond cond, bool S, Reg n, Reg d, Imm<5> imm5
+         }
+ 
+         ir.ALUWritePC(result);
+-        ir.SetTerm(IR::Term::ReturnToDispatch{});
++        ir.SetTerm(IR::Term::FastDispatchHint{});
+         return false;
+     }
+ 
+diff --git a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+index 4b743bf..97dec4b 100644
+--- a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+@@ -37,6 +37,13 @@ void FlagsPass(IR::Block& block) {
+     ValuelessFlagInfo nz;
+     FlagInfo c_flag;
+     FlagInfo ge;
++    // Tracks an active `A32SetCpsrNZCVRaw(A32GetFpscrNZCV())` (from `VMRS APSR_nzcv, FPSCR`)
++    // scanning backwards so a preceding `A32SetFpscrNZCV(nzcv)` (from `VCMP`) can rewrite it
++    // directly into `A32SetCpsrNZCV(nzcv)` and avoid the FPSCR->CPSR memory round-trip and
++    // serializing `MSR NZCV`.
++    bool has_cpsr_from_fpscr = false;
++    Iterator cpsr_from_fpscr_inst = {};
++    bool fpscr_nzcv_set_not_required = false;
+ 
+     auto do_set = [&](FlagInfo& info, IR::Value value, Iterator inst) {
+         if (info.has_value_request) {
+@@ -92,12 +99,18 @@ void FlagsPass(IR::Block& block) {
+             if (c_flag.has_value_request) {
+                 nzcv.set_not_required = false;
+             }
++            const bool needed = !nzcv.set_not_required;
+ 
+             do_set_valueless(nzcv, inst);
+ 
+             nzcvq = {};
+             nz = {.set_not_required = true};
+             c_flag = {.set_not_required = true};
++            if (needed && !inst->GetArg(0).IsImmediate() &&
++                inst->GetArg(0).GetInstRecursive()->GetOpcode() == IR::Opcode::A32GetFpscrNZCV) {
++                has_cpsr_from_fpscr = true;
++                cpsr_from_fpscr_inst = inst;
++            }
+             break;
+         }
+         case IR::Opcode::A32SetCpsrNZCVQ: {
+@@ -166,6 +179,29 @@ void FlagsPass(IR::Block& block) {
+         case IR::Opcode::A32OrQFlag: {
+             break;
+         }
++        case IR::Opcode::A32GetFpscrNZCV:
++        case IR::Opcode::A32GetFpscr: {
++            fpscr_nzcv_set_not_required = false;
++            break;
++        }
++        case IR::Opcode::A32SetFpscr: {
++            has_cpsr_from_fpscr = false;
++            fpscr_nzcv_set_not_required = true;
++            break;
++        }
++        case IR::Opcode::A32SetFpscrNZCV: {
++            if (has_cpsr_from_fpscr) {
++                ir.SetInsertionPointBefore(cpsr_from_fpscr_inst.base());
++                ir.SetCpsrNZCV(IR::NZCV{inst->GetArg(0)});
++                cpsr_from_fpscr_inst->Invalidate();
++                has_cpsr_from_fpscr = false;
++            }
++            if (fpscr_nzcv_set_not_required) {
++                inst->Invalidate();
++            }
++            fpscr_nzcv_set_not_required = true;
++            break;
++        }
+         default: {
+             if (inst->ReadsFromCPSR() || inst->WritesToCPSR()) {
+                 nzcvq = {};

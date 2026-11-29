@@ -48,10 +48,32 @@ final class PluginContext extends ContextWrapper {
         this.resources = resources;
     }
 
+    /** Creates an isolated AssetManager for derived contexts so config updates never mutate plugin.resources. */
+    private AssetManager createDerivedAssetManager() {
+        String sourceDir = plugin.appInfo != null ? plugin.appInfo.sourceDir : null;
+        if (sourceDir != null) {
+            try {
+                java.lang.reflect.Constructor<AssetManager> ctor =
+                        AssetManager.class.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                AssetManager am = ctor.newInstance();
+                Object cookie = Reflect.method(AssetManager.class, "addAssetPath", String.class)
+                        .invoke(am, sourceDir);
+                if (cookie instanceof Integer && (Integer) cookie != 0) {
+                    return am;
+                }
+                am.close();
+            } catch (Throwable ignored) {
+                // Fall back to the shared plugin AssetManager when reflection is unavailable.
+            }
+        }
+        return plugin.resources.getAssets();
+    }
+
     /** Wraps a context derived by the framework, with plugin resources in its configuration. */
     private PluginContext derived(Context frameworkContext) {
         Resources host = frameworkContext.getResources();
-        Resources pluginResources = new PluginResources(plugin.resources.getAssets(), host.getDisplayMetrics(),
+        Resources pluginResources = new PluginResources(createDerivedAssetManager(), host.getDisplayMetrics(),
                 host.getConfiguration(), plugin.packageName, frameworkContext.getPackageName());
         return new PluginContext(frameworkContext, plugin, pluginResources);
     }
@@ -88,6 +110,55 @@ final class PluginContext extends ContextWrapper {
     public void unbindService(ServiceConnection connection) {
         if (PlayLicensingShim.forget(connection)) return;
         super.unbindService(connection);
+    }
+
+    /**
+     * Guest code creates a service intent with {@code new Intent(context, MyService.class)}. Because
+     * the context's package name is the launcher's, the component names this APK with the plugin
+     * class, which no manifest declares. Such an intent is rewritten to the single
+     * {@link Stubs.GuestService} stub, which runs the plugin service in :guest; everything else
+     * passes through unchanged.
+     */
+    @Override
+    public android.content.ComponentName startService(Intent service) {
+        return super.startService(serviceIntent(service));
+    }
+
+    @Override
+    public android.content.ComponentName startForegroundService(Intent service) {
+        return super.startForegroundService(serviceIntent(service));
+    }
+
+    @Override
+    public boolean stopService(Intent service) {
+        if (!isPluginService(service)) return super.stopService(service);
+        String className = service.getComponent().getClassName();
+        if (!Stubs.GuestService.isRunning(className)) return false;
+        Intent stop = new Intent(getBaseContext(), Stubs.GuestService.class);
+        stop.setAction(Stubs.GuestService.ACTION_STOP_GUEST_SERVICE);
+        stop.putExtra(GuestRuntime.EXTRA_PLUGIN, plugin.packageName);
+        stop.putExtra(GuestRuntime.EXTRA_SERVICE, className);
+        super.startService(stop);
+        return true;
+    }
+
+    private boolean isPluginService(Intent intent) {
+        if (intent == null || intent.getComponent() == null) return false;
+        String pkg = intent.getComponent().getPackageName();
+        if (!plugin.packageName.equals(pkg) && !getBaseContext().getPackageName().equals(pkg)) {
+            return false;
+        }
+        return plugin.services.containsKey(intent.getComponent().getClassName());
+    }
+
+    private Intent serviceIntent(Intent intent) {
+        if (!isPluginService(intent)) return intent;
+        String className = intent.getComponent().getClassName();
+        Intent stub = new Intent(getBaseContext(), Stubs.GuestService.class);
+        stub.putExtra(GuestRuntime.EXTRA_PLUGIN, plugin.packageName);
+        stub.putExtra(GuestRuntime.EXTRA_SERVICE, className);
+        stub.putExtra(GuestRuntime.EXTRA_INTENT, new Intent(intent));
+        return stub;
     }
 
     @Override
@@ -159,7 +230,8 @@ final class PluginContext extends ContextWrapper {
     /** "Our own package" is the plugin, whether it is named by the plugin or the launcher package. */
     @Override
     public Context createPackageContext(String packageName, int flags) throws PackageManager.NameNotFoundException {
-        if (packageName.equals(plugin.packageName) || packageName.equals(getBaseContext().getPackageName())) {
+        if (packageName != null
+                && (packageName.equals(plugin.packageName) || packageName.equals(getBaseContext().getPackageName()))) {
             return derived(super.createPackageContext(getBaseContext().getPackageName(), flags));
         }
         return super.createPackageContext(packageName, flags);
@@ -187,6 +259,14 @@ final class PluginContext extends ContextWrapper {
         if (LAYOUT_INFLATER_SERVICE.equals(name)) {
             if (inflater == null) inflater = LayoutInflater.from(getBaseContext()).cloneInContext(this);
             return inflater;
+        }
+        if (NOTIFICATION_SERVICE.equals(name)) {
+            // The guest gets the platform's manager, but its legacy notifications (no channel, a
+            // plugin icon, a plugin content intent) are completed on the way out. See
+            // GuestNotificationRelay for why this has to happen at the binder.
+            Object service = super.getSystemService(name);
+            GuestNotificationRelay.install(getBaseContext(), plugin.packageName);
+            return service;
         }
         return super.getSystemService(name);
     }
@@ -374,7 +454,13 @@ final class PluginContext extends ContextWrapper {
 
     @Override
     public File getObbDir() {
-        File dir = external(super.getObbDir(), plugin.packageName);
+        // The framework names this directory after the package, and a guest derives the same path
+        // on its own: Unity 5's Java code builds
+        // Environment.getExternalStorageDirectory() + "/Android/obb/" + getPackageName() and then
+        // checks that the file exists before handing it to its native code. Answering with a
+        // per-plugin subdirectory leaves every expansion file where nothing looks for it.
+        File dir = super.getObbDir();
+        if (dir != null && !dir.isDirectory()) dir.mkdirs();
         if (!BuildConfig.DISABLE_DIAGNOSTICS) android.util.Log.i("zb-launcher", "obb dir: " + dir);
         return dir;
     }

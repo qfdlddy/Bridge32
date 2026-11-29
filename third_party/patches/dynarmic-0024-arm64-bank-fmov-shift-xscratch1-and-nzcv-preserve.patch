@@ -1,0 +1,778 @@
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -113,6 +113,7 @@
+     // Block-local Xstate register-file LDP/STP pairing (unpinned GPRs + VFP/NEON S/D/Q).
+     tsl::robin_map<const IR::Inst*, IR::Inst*> paired_reg_ops;
+     tsl::robin_set<const IR::Inst*> skipped_paired_reg_ops;
++    tsl::robin_set<const IR::Inst*> gpr_only_ext_reads;
+ 
+     // Block-local shifted-operand ALU fusion, MADD/MSUB fusion, and UBFX/SBFX bitfield fusion.
+     tsl::robin_set<const IR::Inst*> skipped_fused_alu;
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -235,14 +235,132 @@
+         code.l(pass);
+     }
+ 
+-    auto preserves_host_nzcv = [](IR::Opcode op) -> bool {
+-        switch (op) {
++    auto preserves_host_nzcv = [](const IR::Inst* inst) -> bool {
++        switch (inst->GetOpcode()) {
+         case IR::Opcode::Void:
+         case IR::Opcode::Identity:
+         case IR::Opcode::PushRSB:
++        case IR::Opcode::GetCarryFromOp:
++        case IR::Opcode::GetOverflowFromOp:
++        case IR::Opcode::GetGEFromOp:
++        case IR::Opcode::GetUpperFromOp:
++        case IR::Opcode::GetLowerFromOp:
++        case IR::Opcode::GetCFlagFromNZCV:
++        case IR::Opcode::NZCVFromPackedFlags:
++        case IR::Opcode::Pack2x32To1x64:
++        case IR::Opcode::Pack2x64To1x128:
++        case IR::Opcode::LeastSignificantWord:
++        case IR::Opcode::LeastSignificantHalf:
++        case IR::Opcode::LeastSignificantByte:
++        case IR::Opcode::MostSignificantWord:
++        case IR::Opcode::MostSignificantBit:
++        case IR::Opcode::TestBit:
+         case IR::Opcode::ConditionalSelect32:
+         case IR::Opcode::ConditionalSelect64:
+         case IR::Opcode::ConditionalSelectNZCV:
++        case IR::Opcode::ArithmeticShiftRight64:
++        case IR::Opcode::RotateRight64:
++        case IR::Opcode::RotateRightExtended:
++        case IR::Opcode::LogicalShiftLeftMasked32:
++        case IR::Opcode::LogicalShiftLeftMasked64:
++        case IR::Opcode::LogicalShiftRightMasked32:
++        case IR::Opcode::LogicalShiftRightMasked64:
++        case IR::Opcode::ArithmeticShiftRightMasked32:
++        case IR::Opcode::ArithmeticShiftRightMasked64:
++        case IR::Opcode::RotateRightMasked32:
++        case IR::Opcode::RotateRightMasked64:
++        case IR::Opcode::Mul32:
++        case IR::Opcode::Mul64:
++        case IR::Opcode::SignedMultiplyHigh64:
++        case IR::Opcode::UnsignedMultiplyHigh64:
++        case IR::Opcode::UnsignedDiv32:
++        case IR::Opcode::UnsignedDiv64:
++        case IR::Opcode::SignedDiv32:
++        case IR::Opcode::SignedDiv64:
++        case IR::Opcode::Eor32:
++        case IR::Opcode::Eor64:
++        case IR::Opcode::Or32:
++        case IR::Opcode::Or64:
++        case IR::Opcode::Not32:
++        case IR::Opcode::Not64:
++        case IR::Opcode::SignExtendByteToWord:
++        case IR::Opcode::SignExtendHalfToWord:
++        case IR::Opcode::SignExtendByteToLong:
++        case IR::Opcode::SignExtendHalfToLong:
++        case IR::Opcode::SignExtendWordToLong:
++        case IR::Opcode::ZeroExtendByteToWord:
++        case IR::Opcode::ZeroExtendHalfToWord:
++        case IR::Opcode::ZeroExtendByteToLong:
++        case IR::Opcode::ZeroExtendHalfToLong:
++        case IR::Opcode::ZeroExtendWordToLong:
++        case IR::Opcode::ZeroExtendLongToQuad:
++        case IR::Opcode::ByteReverseWord:
++        case IR::Opcode::ByteReverseHalf:
++        case IR::Opcode::ByteReverseDual:
++        case IR::Opcode::CountLeadingZeros32:
++        case IR::Opcode::CountLeadingZeros64:
++        case IR::Opcode::ExtractRegister32:
++        case IR::Opcode::ExtractRegister64:
++        case IR::Opcode::ReplicateBit32:
++        case IR::Opcode::ReplicateBit64:
++        case IR::Opcode::FPAbs32:
++        case IR::Opcode::FPAbs64:
++        case IR::Opcode::FPAdd32:
++        case IR::Opcode::FPAdd64:
++        case IR::Opcode::FPDiv32:
++        case IR::Opcode::FPDiv64:
++        case IR::Opcode::FPMax32:
++        case IR::Opcode::FPMax64:
++        case IR::Opcode::FPMaxNumeric32:
++        case IR::Opcode::FPMaxNumeric64:
++        case IR::Opcode::FPMin32:
++        case IR::Opcode::FPMin64:
++        case IR::Opcode::FPMinNumeric32:
++        case IR::Opcode::FPMinNumeric64:
++        case IR::Opcode::FPMul32:
++        case IR::Opcode::FPMul64:
++        case IR::Opcode::FPMulAdd32:
++        case IR::Opcode::FPMulAdd64:
++        case IR::Opcode::FPMulSub32:
++        case IR::Opcode::FPMulSub64:
++        case IR::Opcode::FPMulX32:
++        case IR::Opcode::FPMulX64:
++        case IR::Opcode::FPNeg32:
++        case IR::Opcode::FPNeg64:
++        case IR::Opcode::FPRoundInt32:
++        case IR::Opcode::FPRoundInt64:
++        case IR::Opcode::FPSqrt32:
++        case IR::Opcode::FPSqrt64:
++        case IR::Opcode::FPSub32:
++        case IR::Opcode::FPSub64:
++        case IR::Opcode::FPHalfToSingle:
++        case IR::Opcode::FPSingleToDouble:
++        case IR::Opcode::FPSingleToHalf:
++        case IR::Opcode::FPDoubleToSingle:
++        case IR::Opcode::FPDoubleToFixedS16:
++        case IR::Opcode::FPDoubleToFixedS32:
++        case IR::Opcode::FPDoubleToFixedS64:
++        case IR::Opcode::FPDoubleToFixedU16:
++        case IR::Opcode::FPDoubleToFixedU32:
++        case IR::Opcode::FPDoubleToFixedU64:
++        case IR::Opcode::FPSingleToFixedS16:
++        case IR::Opcode::FPSingleToFixedS32:
++        case IR::Opcode::FPSingleToFixedS64:
++        case IR::Opcode::FPSingleToFixedU16:
++        case IR::Opcode::FPSingleToFixedU32:
++        case IR::Opcode::FPSingleToFixedU64:
++        case IR::Opcode::FPFixedU16ToSingle:
++        case IR::Opcode::FPFixedS16ToSingle:
++        case IR::Opcode::FPFixedU16ToDouble:
++        case IR::Opcode::FPFixedS16ToDouble:
++        case IR::Opcode::FPFixedU32ToSingle:
++        case IR::Opcode::FPFixedS32ToSingle:
++        case IR::Opcode::FPFixedU32ToDouble:
++        case IR::Opcode::FPFixedS32ToDouble:
++        case IR::Opcode::FPFixedU64ToDouble:
++        case IR::Opcode::FPFixedU64ToSingle:
++        case IR::Opcode::FPFixedS64ToDouble:
++        case IR::Opcode::FPFixedS64ToSingle:
+         case IR::Opcode::A32GetRegister:
+         case IR::Opcode::A32SetRegister:
+         case IR::Opcode::A32GetExtendedRegister32:
+@@ -270,6 +388,23 @@
+         case IR::Opcode::A32WriteMemory32:
+         case IR::Opcode::A32WriteMemory64:
+             return true;
++        case IR::Opcode::Add32:
++        case IR::Opcode::Add64:
++        case IR::Opcode::Sub32:
++        case IR::Opcode::Sub64:
++            return !inst->HasAssociatedPseudoOperation() && inst->GetArg(2).IsImmediate();
++        case IR::Opcode::And32:
++        case IR::Opcode::And64:
++        case IR::Opcode::AndNot32:
++        case IR::Opcode::AndNot64:
++            return !inst->HasAssociatedPseudoOperation();
++        case IR::Opcode::LogicalShiftLeft32:
++        case IR::Opcode::LogicalShiftLeft64:
++        case IR::Opcode::LogicalShiftRight32:
++        case IR::Opcode::LogicalShiftRight64:
++        case IR::Opcode::ArithmeticShiftRight32:
++        case IR::Opcode::RotateRight32:
++            return inst->GetArg(1).IsImmediate();
+         default:
+             return false;
+         }
+@@ -301,6 +436,15 @@
+         case IR::Opcode::ConditionalSelect32:
+         case IR::Opcode::ConditionalSelect64:
+         case IR::Opcode::ConditionalSelectNZCV:
++        case IR::Opcode::LogicalShiftLeft32:
++        case IR::Opcode::LogicalShiftLeft64:
++        case IR::Opcode::LogicalShiftRight32:
++        case IR::Opcode::LogicalShiftRight64:
++        case IR::Opcode::ArithmeticShiftRight32:
++        case IR::Opcode::ArithmeticShiftRight64:
++        case IR::Opcode::RotateRight32:
++        case IR::Opcode::RotateRight64:
++        case IR::Opcode::RotateRightExtended:
+         case IR::Opcode::LogicalShiftLeftMasked32:
+         case IR::Opcode::LogicalShiftLeftMasked64:
+         case IR::Opcode::LogicalShiftRightMasked32:
+@@ -672,7 +816,7 @@
+             ctx.skipped_signed_extends.count(inst) != 0) {
+             continue;
+         }
+-        if (!preserves_host_nzcv(inst->GetOpcode())) {
++        if (!preserves_host_nzcv(inst)) {
+             ctx.host_nzcv_valid_mask = 0;
+         }
+         if (inst->GetOpcode() != IR::Opcode::A32SetCpsrNZCV &&
+@@ -712,6 +856,8 @@
+ 
+         if (conf.very_verbose_debugging_output) {
+             EmitVerboseDebuggingOutput(code, ctx);
++            ctx.host_nzcv_valid_mask = 0;
++            ctx.cached_fastmem_base_inst = nullptr;
+         }
+     }
+ 
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -57,6 +57,83 @@
+ void PrepareA32RegStatePairing(EmitContext& ctx) {
+     if (ctx.conf.very_verbose_debugging_output) {
+         return;
++    }
++
++    auto is_gpr_only_ext_consumer = [](IR::Opcode op) -> bool {
++        switch (op) {
++        case IR::Opcode::A32SetRegister:
++        case IR::Opcode::A32BXWritePC:
++        case IR::Opcode::A32SetCheckBit:
++        case IR::Opcode::LeastSignificantWord:
++        case IR::Opcode::MostSignificantWord:
++        case IR::Opcode::Pack2x32To1x64:
++        case IR::Opcode::Add32:
++        case IR::Opcode::Add64:
++        case IR::Opcode::Sub32:
++        case IR::Opcode::Sub64:
++        case IR::Opcode::Mul32:
++        case IR::Opcode::Mul64:
++        case IR::Opcode::And32:
++        case IR::Opcode::And64:
++        case IR::Opcode::AndNot32:
++        case IR::Opcode::AndNot64:
++        case IR::Opcode::Or32:
++        case IR::Opcode::Or64:
++        case IR::Opcode::Eor32:
++        case IR::Opcode::Eor64:
++        case IR::Opcode::Not32:
++        case IR::Opcode::Not64:
++        case IR::Opcode::LogicalShiftLeft32:
++        case IR::Opcode::LogicalShiftRight32:
++        case IR::Opcode::ArithmeticShiftRight32:
++        case IR::Opcode::RotateRight32:
++        case IR::Opcode::SignExtendByteToWord:
++        case IR::Opcode::SignExtendHalfToWord:
++        case IR::Opcode::ZeroExtendByteToWord:
++        case IR::Opcode::ZeroExtendHalfToWord:
++        case IR::Opcode::IsZero32:
++        case IR::Opcode::IsZero64:
++        case IR::Opcode::TestBit:
++        case IR::Opcode::MostSignificantBit:
++        case IR::Opcode::CountLeadingZeros32:
++        case IR::Opcode::ByteReverseWord:
++        case IR::Opcode::ByteReverseHalf:
++            return true;
++        default:
++            return false;
++        }
++    };
++
++    for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
++        const IR::Inst* inst = &*it;
++        const IR::Opcode op = inst->GetOpcode();
++        if ((op != IR::Opcode::A32GetExtendedRegister32 && op != IR::Opcode::A32GetExtendedRegister64) ||
++            inst->UseCount() == 0) {
++            continue;
++        }
++        size_t remaining = inst->UseCount();
++        bool all_gpr = true;
++        size_t scanned = 0;
++        for (auto u = std::next(it); u != ctx.block.end() && remaining > 0 && scanned < 16; ++u, ++scanned) {
++            const IR::Inst* user = &*u;
++            size_t count_in_user = 0;
++            for (size_t a = 0; a < user->NumArgs(); ++a) {
++                const IR::Value arg = user->GetArg(a);
++                if (!arg.IsImmediate() && arg.GetInst() == inst) {
++                    ++count_in_user;
++                }
++            }
++            if (count_in_user > 0) {
++                if (!is_gpr_only_ext_consumer(user->GetOpcode())) {
++                    all_gpr = false;
++                    break;
++                }
++                remaining -= count_in_user;
++            }
++        }
++        if (all_gpr && remaining == 0) {
++            ctx.gpr_only_ext_reads.insert(inst);
++        }
+     }
+ 
+     auto is_pairable_op = [](IR::Opcode op) -> bool {
+@@ -113,6 +190,9 @@
+             if (rb != ra + 1 && ra != rb + 1) {
+                 return false;
+             }
++            if (a->GetOpcode() == IR::Opcode::A32GetExtendedRegister32) {
++                return (ctx.gpr_only_ext_reads.count(a) != 0) == (ctx.gpr_only_ext_reads.count(b) != 0);
++            }
+             if (a->GetOpcode() == IR::Opcode::A32SetExtendedRegister32) {
+                 const IR::Value vb = b->GetArg(1);
+                 if (!vb.IsImmediate() && ctx.skipped_folded_adds.count(vb.GetInst()) != 0) {
+@@ -125,7 +205,13 @@
+         case IR::Opcode::A32SetExtendedRegister64: {
+             const size_t ra = static_cast<size_t>(a->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+             const size_t rb = static_cast<size_t>(b->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+-            return rb == ra + 1 || ra == rb + 1;
++            if (rb != ra + 1 && ra != rb + 1) {
++                return false;
++            }
++            if (a->GetOpcode() == IR::Opcode::A32GetExtendedRegister64) {
++                return (ctx.gpr_only_ext_reads.count(a) != 0) == (ctx.gpr_only_ext_reads.count(b) != 0);
++            }
++            return true;
+         }
+         case IR::Opcode::A32GetVector:
+         case IR::Opcode::A32SetVector: {
+@@ -529,10 +615,22 @@
+     const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
+     ASSERT(A32::IsSingleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
++    const bool load_gpr = ctx.gpr_only_ext_reads.count(inst) != 0;
+ 
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
++        if (load_gpr) {
++            auto Wa = ctx.reg_alloc.WriteW(inst);
++            auto Wb = ctx.reg_alloc.WriteW(second);
++            RegAlloc::Realize(Wa, Wb);
++            if (index < index_b) {
++                code.LDP(Wa, Wb, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++            } else {
++                code.LDP(Wb, Wa, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index_b);
++            }
++            return;
++        }
+         auto Sa = ctx.reg_alloc.WriteS(inst);
+         auto Sb = ctx.reg_alloc.WriteS(second);
+         RegAlloc::Realize(Sa, Sb);
+@@ -544,10 +642,15 @@
+         return;
+     }
+ 
++    if (load_gpr) {
++        auto Wresult = ctx.reg_alloc.WriteW(inst);
++        RegAlloc::Realize(Wresult);
++        code.LDR(Wresult, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++        return;
++    }
++
+     auto Sresult = ctx.reg_alloc.WriteS(inst);
+     RegAlloc::Realize(Sresult);
+-
+-    // TODO: Detect if Gpr vs Fpr is more appropriate
+ 
+     code.LDR(Sresult, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
+ }
+@@ -601,10 +704,22 @@
+     const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
+     ASSERT(A32::IsDoubleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++    const bool load_gpr = ctx.gpr_only_ext_reads.count(inst) != 0;
+ 
+     if (const auto it = ctx.paired_reg_ops.find(inst); it != ctx.paired_reg_ops.end()) {
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
++        if (load_gpr) {
++            auto Xa = ctx.reg_alloc.WriteX(inst);
++            auto Xb = ctx.reg_alloc.WriteX(second);
++            RegAlloc::Realize(Xa, Xb);
++            if (index < index_b) {
++                code.LDP(Xa, Xb, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++            } else {
++                code.LDP(Xb, Xa, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index_b);
++            }
++            return;
++        }
+         auto Da = ctx.reg_alloc.WriteD(inst);
+         auto Db = ctx.reg_alloc.WriteD(second);
+         RegAlloc::Realize(Da, Db);
+@@ -616,10 +731,15 @@
+         return;
+     }
+ 
++    if (load_gpr) {
++        auto Xresult = ctx.reg_alloc.WriteX(inst);
++        RegAlloc::Realize(Xresult);
++        code.LDR(Xresult, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++        return;
++    }
++
+     auto Dresult = ctx.reg_alloc.WriteD(inst);
+     RegAlloc::Realize(Dresult);
+-
+-    // TODO: Detect if Gpr vs Fpr is more appropriate
+ 
+     code.LDR(Dresult, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
+ }
+@@ -640,6 +760,13 @@
+         if (ctx.reg_alloc.IsInGpr(args[1], host_reg)) {
+             return;
+         }
++        if (args[1].IsInFpr()) {
++            auto Svalue = ctx.reg_alloc.ReadS(args[1]);
++            RegAlloc::Realize(Svalue);
++            ctx.reg_alloc.EvictPinnedGpr(host_reg);
++            code.FMOV(oaknut::WReg{host_reg}, Svalue);
++            return;
++        }
+         auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
+         RegAlloc::Realize(Wvalue);
+         ctx.reg_alloc.EvictPinnedGpr(host_reg);
+@@ -651,6 +778,17 @@
+         IR::Inst* second = it->second;
+         const size_t rb = static_cast<size_t>(second->GetArg(0).GetA32RegRef());
+         auto arg_b = ctx.reg_alloc.MakeReadArg(second->GetArg(1));
++        if (args[1].IsInFpr() && arg_b.IsInFpr()) {
++            auto Sa = ctx.reg_alloc.ReadS(args[1]);
++            auto Sb = ctx.reg_alloc.ReadS(arg_b);
++            RegAlloc::Realize(Sa, Sb);
++            if (reg_idx < rb) {
++                code.STP(Sa, Sb, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * reg_idx);
++            } else {
++                code.STP(Sb, Sa, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * rb);
++            }
++            return;
++        }
+         std::optional<RAReg<oaknut::WReg>> Wa;
+         std::optional<RAReg<oaknut::WReg>> Wb;
+         if (!args[1].IsImmediate()) {
+@@ -698,10 +836,15 @@
+         return;
+     }
+ 
++    if (args[1].IsInFpr()) {
++        auto Svalue = ctx.reg_alloc.ReadS(args[1]);
++        RegAlloc::Realize(Svalue);
++        code.STR(Svalue, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * reg_idx);
++        return;
++    }
++
+     auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
+     RegAlloc::Realize(Wvalue);
+-
+-    // TODO: Detect if Gpr vs Fpr is more appropriate
+ 
+     code.STR(Wvalue, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * reg_idx);
+ }
+@@ -717,6 +860,46 @@
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0);
+         auto arg_b = ctx.reg_alloc.MakeReadArg(second->GetArg(1));
++        const bool a_gpr_or_imm = args[1].IsInGpr() || args[1].IsImmediate();
++        const bool b_gpr_or_imm = arg_b.IsInGpr() || arg_b.IsImmediate();
++        const bool a_nz_imm = args[1].IsImmediate() && args[1].GetImmediateU32() != 0;
++        const bool b_nz_imm = arg_b.IsImmediate() && arg_b.GetImmediateU32() != 0;
++        if (a_gpr_or_imm && b_gpr_or_imm && !(a_nz_imm && b_nz_imm)) {
++            std::optional<RAReg<oaknut::WReg>> Wa;
++            std::optional<RAReg<oaknut::WReg>> Wb;
++            if (!args[1].IsImmediate()) {
++                Wa.emplace(ctx.reg_alloc.ReadW(args[1]));
++            }
++            if (!arg_b.IsImmediate()) {
++                Wb.emplace(ctx.reg_alloc.ReadW(arg_b));
++            }
++            if (Wa && Wb) {
++                RegAlloc::Realize(*Wa, *Wb);
++            } else if (Wa) {
++                RegAlloc::Realize(*Wa);
++            } else if (Wb) {
++                RegAlloc::Realize(*Wb);
++            }
++            auto resolve_w = [&](Argument& arg, std::optional<RAReg<oaknut::WReg>>& ra_reg) -> oaknut::WReg {
++                if (arg.IsImmediate()) {
++                    const u32 imm = arg.GetImmediateU32();
++                    if (imm == 0) {
++                        return WZR;
++                    }
++                    code.MOV(Wscratch0, imm);
++                    return Wscratch0;
++                }
++                return *ra_reg.value();
++            };
++            const oaknut::WReg reg_a = resolve_w(args[1], Wa);
++            const oaknut::WReg reg_b = resolve_w(arg_b, Wb);
++            if (index < index_b) {
++                code.STP(reg_a, reg_b, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++            } else {
++                code.STP(reg_b, reg_a, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index_b);
++            }
++            return;
++        }
+         auto Sa = ctx.reg_alloc.ReadS(args[1]);
+         auto Sb = ctx.reg_alloc.ReadS(arg_b);
+         RegAlloc::Realize(Sa, Sb);
+@@ -728,10 +911,26 @@
+         return;
+     }
+ 
++    if (args[1].IsImmediate()) {
++        const u32 imm = args[1].GetImmediateU32();
++        if (imm == 0) {
++            code.STR(WZR, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++        } else {
++            code.MOV(Wscratch0, imm);
++            code.STR(Wscratch0, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++        }
++        return;
++    }
++
++    if (args[1].IsInGpr()) {
++        auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
++        RegAlloc::Realize(Wvalue);
++        code.STR(Wvalue, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
++        return;
++    }
++
+     auto Svalue = ctx.reg_alloc.ReadS(args[1]);
+     RegAlloc::Realize(Svalue);
+-
+-    // TODO: Detect if Gpr vs Fpr is more appropriate
+ 
+     code.STR(Svalue, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * index);
+ }
+@@ -747,6 +946,46 @@
+         IR::Inst* second = it->second;
+         const size_t index_b = static_cast<size_t>(second->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::D0);
+         auto arg_b = ctx.reg_alloc.MakeReadArg(second->GetArg(1));
++        const bool a_gpr_or_imm = args[1].IsInGpr() || args[1].IsImmediate();
++        const bool b_gpr_or_imm = arg_b.IsInGpr() || arg_b.IsImmediate();
++        const bool a_nz_imm = args[1].IsImmediate() && args[1].GetImmediateU64() != 0;
++        const bool b_nz_imm = arg_b.IsImmediate() && arg_b.GetImmediateU64() != 0;
++        if (a_gpr_or_imm && b_gpr_or_imm && !(a_nz_imm && b_nz_imm)) {
++            std::optional<RAReg<oaknut::XReg>> Xa;
++            std::optional<RAReg<oaknut::XReg>> Xb;
++            if (!args[1].IsImmediate()) {
++                Xa.emplace(ctx.reg_alloc.ReadX(args[1]));
++            }
++            if (!arg_b.IsImmediate()) {
++                Xb.emplace(ctx.reg_alloc.ReadX(arg_b));
++            }
++            if (Xa && Xb) {
++                RegAlloc::Realize(*Xa, *Xb);
++            } else if (Xa) {
++                RegAlloc::Realize(*Xa);
++            } else if (Xb) {
++                RegAlloc::Realize(*Xb);
++            }
++            auto resolve_x = [&](Argument& arg, std::optional<RAReg<oaknut::XReg>>& ra_reg) -> oaknut::XReg {
++                if (arg.IsImmediate()) {
++                    const u64 imm = arg.GetImmediateU64();
++                    if (imm == 0) {
++                        return XZR;
++                    }
++                    code.MOV(Xscratch0, imm);
++                    return Xscratch0;
++                }
++                return *ra_reg.value();
++            };
++            const oaknut::XReg reg_a = resolve_x(args[1], Xa);
++            const oaknut::XReg reg_b = resolve_x(arg_b, Xb);
++            if (index < index_b) {
++                code.STP(reg_a, reg_b, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++            } else {
++                code.STP(reg_b, reg_a, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index_b);
++            }
++            return;
++        }
+         auto Da = ctx.reg_alloc.ReadD(args[1]);
+         auto Db = ctx.reg_alloc.ReadD(arg_b);
+         RegAlloc::Realize(Da, Db);
+@@ -758,10 +997,26 @@
+         return;
+     }
+ 
++    if (args[1].IsImmediate()) {
++        const u64 imm = args[1].GetImmediateU64();
++        if (imm == 0) {
++            code.STR(XZR, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++        } else {
++            code.MOV(Xscratch0, imm);
++            code.STR(Xscratch0, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++        }
++        return;
++    }
++
++    if (args[1].IsInGpr()) {
++        auto Xvalue = ctx.reg_alloc.ReadX(args[1]);
++        RegAlloc::Realize(Xvalue);
++        code.STR(Xvalue, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
++        return;
++    }
++
+     auto Dvalue = ctx.reg_alloc.ReadD(args[1]);
+     RegAlloc::Realize(Dvalue);
+-
+-    // TODO: Detect if Gpr vs Fpr is more appropriate
+ 
+     code.STR(Dvalue, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u32) * index);
+ }
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -394,6 +394,14 @@
+ template<>
+ void EmitIR<IR::Opcode::LeastSignificantWord>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (args[0].IsInFpr()) {
++        auto Wresult = ctx.reg_alloc.WriteW(inst);
++        auto Doperand = ctx.reg_alloc.ReadD(args[0]);
++        RegAlloc::Realize(Wresult, Doperand);
++
++        code.FMOV(Wresult, oaknut::SReg{Doperand->index()});
++        return;
++    }
+ 
+     auto Wresult = ctx.reg_alloc.WriteW(inst);
+     auto Xoperand = ctx.reg_alloc.ReadX(args[0]);
+@@ -429,6 +437,14 @@
+     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (!carry_inst && args[0].IsInFpr()) {
++        auto Wresult = ctx.reg_alloc.WriteW(inst);
++        auto Doperand = ctx.reg_alloc.ReadD(args[0]);
++        RegAlloc::Realize(Wresult, Doperand);
++
++        code.UMOV(Wresult, oaknut::QReg{Doperand->index()}.Selem()[1]);
++        return;
++    }
+ 
+     auto Wresult = ctx.reg_alloc.WriteW(inst);
+     auto Xoperand = ctx.reg_alloc.ReadX(args[0]);
+@@ -592,6 +608,17 @@
+     EmitConditionalSelect<32, false>(code, ctx, inst);
+ }
+ 
++static void EmitExtractCarryBit29(oaknut::CodeGenerator& code, oaknut::WReg dst, oaknut::WReg src, u8 bit) {
++    if (bit == 0) {
++        code.UBFIZ(dst, src, 29, 1);
++    } else if (bit == 29) {
++        code.AND(dst, src, 1u << 29);
++    } else {
++        code.UBFX(dst, src, bit, 1);
++        code.LSL(dst, dst, 29);
++    }
++}
++
+ template<>
+ void EmitIR<IR::Opcode::LogicalShiftLeft32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
+@@ -639,8 +666,7 @@
+                 auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
+                 RegAlloc::Realize(Wresult, Wcarry_out, Woperand);
+ 
+-                code.UBFX(Wcarry_out, Woperand, 32 - shift, 1);
+-                code.LSL(Wcarry_out, Wcarry_out, 29);
++                EmitExtractCarryBit29(code, *Wcarry_out, *Woperand, static_cast<u8>(32 - shift));
+                 code.LSL(Wresult, Woperand, shift);
+             } else if (shift > 32) {
+                 auto Wresult = ctx.reg_alloc.WriteW(inst);
+@@ -675,14 +701,14 @@
+ 
+             oaknut::Label zero, end;
+ 
+-            code.ANDS(Wscratch1, Wshift, 0xff);
++            code.ANDS(Wscratch2, Wshift, 0xff);
+             code.B(EQ, zero);
+ 
+             code.NEG(Wscratch0, Wshift);
+             code.LSR(Wcarry_out, Woperand, Wscratch0);
+             code.LSL(Wresult, Woperand, Wshift);
+             code.UBFIZ(Wcarry_out, Wcarry_out, 29, 1);
+-            code.CMP(Wscratch1, 32);
++            code.CMP(Wscratch2, 32);
+             code.CSEL(Wresult, Wresult, WZR, LT);
+             code.CSEL(Wcarry_out, Wcarry_out, WZR, LE);
+             code.B(end);
+@@ -792,8 +818,7 @@
+                 auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
+                 RegAlloc::Realize(Wresult, Wcarry_out, Woperand);
+ 
+-                code.UBFX(Wcarry_out, Woperand, shift - 1, 1);
+-                code.LSL(Wcarry_out, Wcarry_out, 29);
++                EmitExtractCarryBit29(code, *Wcarry_out, *Woperand, static_cast<u8>(shift - 1));
+                 code.LSR(Wresult, Woperand, shift);
+             } else if (shift > 32) {
+                 auto Wresult = ctx.reg_alloc.WriteW(inst);
+@@ -829,14 +854,14 @@
+ 
+             oaknut::Label zero, end;
+ 
+-            code.ANDS(Wscratch1, Wshift, 0xff);
++            code.ANDS(Wscratch2, Wshift, 0xff);
+             code.B(EQ, zero);
+ 
+             code.SUB(Wscratch0, Wshift, 1);
+             code.LSR(Wcarry_out, Woperand, Wscratch0);
+             code.LSR(Wresult, Woperand, Wshift);
+             code.UBFIZ(Wcarry_out, Wcarry_out, 29, 1);
+-            code.CMP(Wscratch1, 32);
++            code.CMP(Wscratch2, 32);
+             code.CSEL(Wresult, Wresult, WZR, LT);
+             code.CSEL(Wcarry_out, Wcarry_out, WZR, LE);
+             code.B(end);
+@@ -924,9 +949,9 @@
+             ctx.reg_alloc.SpillFlags();
+ 
+             code.AND(Wscratch0, Wshift, 0xff);
+-            code.MOV(Wscratch1, 31);
++            code.MOV(Wscratch2, 31);
+             code.CMP(Wscratch0, 31);
+-            code.CSEL(Wscratch0, Wscratch0, Wscratch1, LS);
++            code.CSEL(Wscratch0, Wscratch0, Wscratch2, LS);
+             code.ASR(Wresult, Woperand, Wscratch0);
+         }
+     } else {
+@@ -944,8 +969,7 @@
+                 auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
+                 RegAlloc::Realize(Wresult, Wcarry_out, Woperand);
+ 
+-                code.UBFX(Wcarry_out, Woperand, shift - 1, 1);
+-                code.LSL(Wcarry_out, Wcarry_out, 29);
++                EmitExtractCarryBit29(code, *Wcarry_out, *Woperand, static_cast<u8>(shift - 1));
+                 code.ASR(Wresult, Woperand, shift);
+             } else {
+                 auto Wresult = ctx.reg_alloc.WriteW(inst);
+@@ -976,14 +1000,14 @@
+             code.ANDS(Wscratch0, Wshift, 0xff);
+             code.B(EQ, zero);
+ 
+-            code.MOV(Wscratch1, 63);
++            code.MOV(Wscratch2, 63);
+             code.CMP(Wscratch0, 63);
+-            code.CSEL(Wscratch0, Wscratch0, Wscratch1, LS);
++            code.CSEL(Wscratch0, Wscratch0, Wscratch2, LS);
+ 
+             code.SXTW(Wresult->toX(), Woperand);
+-            code.SUB(Wscratch1, Wscratch0, 1);
+-
+-            code.ASR(Wcarry_out->toX(), Wresult->toX(), Xscratch1);
++            code.SUB(Wscratch2, Wscratch0, 1);
++
++            code.ASR(Wcarry_out->toX(), Wresult->toX(), Xscratch2);
+             code.ASR(Wresult->toX(), Wresult->toX(), Xscratch0);
+ 
+             code.UBFIZ(Wcarry_out, Wcarry_out, 29, 1);
+@@ -1041,18 +1065,21 @@
+         ctx.reg_alloc.DefineAsExisting(inst, operand_arg);
+     } else if (shift_arg.IsImmediate()) {
+         const u8 shift = shift_arg.GetImmediateU8() % 32;
+-        auto Wresult = ctx.reg_alloc.WriteW(inst);
+-        auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
+-        RegAlloc::Realize(Wresult, Woperand);
+-
+-        code.ROR(Wresult, Woperand, shift);
+-
+         if (carry_inst) {
++            auto Wresult = ctx.reg_alloc.WriteW(inst);
+             auto Wcarry_out = ctx.reg_alloc.WriteW(carry_inst);
+-            RegAlloc::Realize(Wcarry_out);
+-
+-            code.ROR(Wcarry_out, Woperand, ((shift + 31) - 29) % 32);
+-            code.AND(Wcarry_out, Wcarry_out, 1 << 29);
++            auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
++            RegAlloc::Realize(Wresult, Wcarry_out, Woperand);
++
++            const u8 carry_bit = static_cast<u8>((shift + 31u) % 32u);
++            EmitExtractCarryBit29(code, *Wcarry_out, *Woperand, carry_bit);
++            code.ROR(Wresult, Woperand, shift);
++        } else {
++            auto Wresult = ctx.reg_alloc.WriteW(inst);
++            auto Woperand = ctx.reg_alloc.ReadW(operand_arg);
++            RegAlloc::Realize(Wresult, Woperand);
++
++            code.ROR(Wresult, Woperand, shift);
+         }
+     } else {
+         auto Wresult = ctx.reg_alloc.WriteW(inst);

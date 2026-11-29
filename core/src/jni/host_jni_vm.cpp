@@ -53,13 +53,15 @@ bool HostJni::Impl::serve_vm(JniCall& call) {
             }
             state.env = env;
             state.attached = true;
+            state.attached_to_jvm = true;
             freshly_attached = true;
         }
         if (!ensure_guest_env(state)) {
             if (freshly_attached) {
-                (void)backend.detach_current_thread();
+                if (state.attached_to_jvm) (void)backend.detach_current_thread();
                 state.env = 0;
                 state.attached = false;
+                state.attached_to_jvm = false;
             }
             call.set(kJniErr);
             return true;
@@ -75,18 +77,36 @@ bool HostJni::Impl::serve_vm(JniCall& call) {
             call.set(kJniErr);
             return true;
         }
-        const std::int32_t rc = backend.detach_current_thread();
+        const JniBackend::Env old_env = state.env;
+        if (old_env != 0) {
+            // Release guest-created local references before detaching so a host thread that was
+            // already attached to Android's JVM (and is therefore not JVM-detached below) does
+            // not leak ART local references across guest attach/detach cycles.
+            while (state.user_frames > 0) {
+                state.locals.pop_frame();
+                (void)backend.pop_local_frame(old_env, 0);
+                --state.user_frames;
+            }
+            while (state.locals.frame_count() > 0) {
+                for (const JniBackend::Ref ref : state.locals.pop_frame()) {
+                    if (ref != 0) backend.delete_local_ref(old_env, ref);
+                }
+            }
+        }
+        const std::int32_t rc = state.attached_to_jvm ? backend.detach_current_thread() : 0;
         if (rc == 0) {
+            const std::uint32_t old_guest_env = state.guest_env;
             state.locals = LocalHandles();
             state.user_frames = 0;
-            if (state.guest_env != 0) {
-                GuestCall args;
-                args.regs = {state.guest_env, 0, 0, 0};
-                (void)invoke(state, api.free_env_fn, args);
-            }
             state.guest_env = 0;
             state.env = 0;
             state.attached = false;
+            state.attached_to_jvm = false;
+            if (old_guest_env != 0) {
+                GuestCall args;
+                args.regs = {old_guest_env, 0, 0, 0};
+                (void)invoke(state, api.free_env_fn, args);
+            }
         }
         call.set(static_cast<std::uint32_t>(rc));
         return true;

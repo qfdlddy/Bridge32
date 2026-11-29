@@ -1,0 +1,26 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: skip Unprotect/ProtectCodeMemory when InvalidateBasicBlocks is empty
+
+When a range invalidation affects no compiled blocks in a given thread's
+AddressSpace (the common case across unrelated worker/audio threads during
+Mono JIT cacheflush), return immediately without calling UnprotectCodeMemory()
+and ProtectCodeMemory().
+---
+ src/dynarmic/backend/arm64/address_space.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 0000000..0000000 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -71,6 +71,10 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+ }
+ 
+ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
++    if (descriptors.empty()) {
++        return;
++    }
++
+     UnprotectCodeMemory();
+ 
+     for (const auto& descriptor : descriptors) {

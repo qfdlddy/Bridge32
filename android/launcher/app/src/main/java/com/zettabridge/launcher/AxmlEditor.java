@@ -31,6 +31,8 @@ final class AxmlEditor {
     private static final int ATTR_LABEL = 0x01010001;
     private static final int ATTR_NAME = 0x01010003;
     private static final int ATTR_ENABLED = 0x0101000e;
+    private static final int ATTR_DEBUGGABLE = 0x0101000f;
+    private static final int ATTR_EXPORTED = 0x01010010;
     private static final int ATTR_TASK_AFFINITY = 0x01010012;
     private static final int ATTR_VERSION_CODE = 0x0101021b;
     private static final int ATTR_VERSION_NAME = 0x0101021c;
@@ -255,13 +257,20 @@ final class AxmlEditor {
                     } else if ("application".equals(elemName)) {
                         if (resId == ATTR_LABEL) {
                             writeStringAttr(buf, a, labelIdx);
+                        } else if (resId == ATTR_DEBUGGABLE) {
+                            writeBoolAttr(buf, a, false);
                         }
                     } else if ("activity".equals(elemName)) {
                         if (resId == ATTR_ENABLED && activityName != null) {
                             if (activityName.endsWith(".LibraryActivity")) {
                                 writeBoolAttr(buf, a, false);
-                            } else if (activityName.endsWith(".StandaloneLaunchActivity")) {
+                            } else if (activityName.endsWith(".StandaloneLaunchActivity")
+                                    || activityName.endsWith(".PluginSwitchActivity")) {
                                 writeBoolAttr(buf, a, true);
+                            }
+                        } else if (resId == ATTR_EXPORTED && activityName != null) {
+                            if (activityName.endsWith(".PluginSwitchActivity")) {
+                                writeBoolAttr(buf, a, false);
                             }
                         } else if (resId == ATTR_TASK_AFFINITY) {
                             String cur = getString(origStrings, buf.getInt(a + 16));
@@ -374,7 +383,11 @@ final class AxmlEditor {
                 int b2 = data[i++] & 0xFF;
                 int b3 = data[i++] & 0xFF;
                 int cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
-                sb.appendCodePoint(cp);
+                if (Character.isValidCodePoint(cp)) {
+                    sb.appendCodePoint(cp);
+                } else {
+                    sb.append('\uFFFD');
+                }
             } else {
                 sb.append('\uFFFD');
             }

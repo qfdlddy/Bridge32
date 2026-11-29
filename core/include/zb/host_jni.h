@@ -73,12 +73,33 @@ public:
     JniBackend::Env current_env();
     // Resolves a guest JNI local/global/weak-global reference handle to a host reference on the
     // calling thread; 0 for the null handle. Fatal for an invalid handle, like every JNI reference
-    // operation. function names the caller for the error message.
+    // operation. function names the caller for the error message. Does not leave a pin in
+    // thread-local retired state (use ScopedRef when a retired ref must remain pinned across a
+    // host backend call outside a JNI dispatch frame).
     JniBackend::Ref resolve_ref(std::uint32_t handle, const char* function);
+    // RAII variant of resolve_ref that pins a retired-local reference for the lifetime of the
+    // scope and unpins it on destruction.
+    class ScopedRef {
+    public:
+        ScopedRef(HostJni& jni, std::uint32_t handle, const char* function);
+        ~ScopedRef();
+        ScopedRef(const ScopedRef&) = delete;
+        ScopedRef& operator=(const ScopedRef&) = delete;
+        JniBackend::Ref get() const { return ref_; }
+
+    private:
+        HostJni* jni_ = nullptr;
+        std::size_t pinned_mark_ = 0;
+        JniBackend::Ref ref_ = 0;
+    };
     // The reverse of resolve_ref: wraps a host reference as a guest JNI local handle of the
     // calling thread's current frame. 0 for a null ref. Lets another host-call dispatcher
     // (HostNativeWindow) hand a Java object back to the guest as a jobject.
     std::uint32_t new_local_handle(JniBackend::Ref ref);
+    // Creates a fresh host JNI local reference from an existing host reference (e.g. a retained
+    // global ref) via JniBackend::new_local_ref and wraps it as a guest JNI local handle in the
+    // calling thread's current frame. Returns 0 if env == 0, ref == 0, or new_local_ref fails.
+    std::uint32_t new_local_handle_from_ref(JniBackend::Env env, JniBackend::Ref ref);
     // The same for a reference that must outlive the call and cross threads: a NativeActivity
     // keeps the activity object in its own structure and uses it from its own threads, where a
     // local handle is long gone (ART ends the process for using one: "invalid JNI reference").

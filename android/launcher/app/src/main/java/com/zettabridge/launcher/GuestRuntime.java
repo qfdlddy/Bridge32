@@ -14,24 +14,31 @@ import android.util.Log;
 import android.view.ContextThemeWrapper;
 import android.view.Window;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Plugin runtime of the :guest process: loaded plugins, intent routing and activity fixups. */
 final class GuestRuntime {
     private static final String TAG = "zb-launcher";
     static final String EXTRA_PLUGIN = "com.zettabridge.launcher.PLUGIN";
     static final String EXTRA_ACTIVITY = "com.zettabridge.launcher.ACTIVITY";
+    static final String EXTRA_SERVICE = "com.zettabridge.launcher.SERVICE";
     static final String EXTRA_INTENT = "com.zettabridge.launcher.INTENT";
 
     private static final GuestRuntime INSTANCE = new GuestRuntime();
 
-    private final Map<String, LoadedPlugin> plugins = new HashMap<>();
+    private final ConcurrentHashMap<String, LoadedPlugin> plugins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> loadLocks = new ConcurrentHashMap<>();
     private final Map<ComponentName, Class<? extends Activity>> singleTaskStubs = new HashMap<>();
-    private final Map<String, java.util.Set<Activity>> liveActivities = new HashMap<>();
+    private final ConcurrentHashMap<String, Set<Activity>> liveActivities = new ConcurrentHashMap<>();
+    private final Map<Activity, LoadedPlugin> activityPlugins = Collections.synchronizedMap(new IdentityHashMap<>());
     private Application host;
     private boolean installed;
     private volatile LoadedPlugin current;
@@ -49,7 +56,7 @@ final class GuestRuntime {
         try {
             RuntimeBundle.install(app);
         } catch (IOException e) {
-            Diagnostics.report(app, "cannot install the ZettaBridge runtime bundle", e, false);
+            Diagnostics.report(app, "cannot install the Bridge32 runtime bundle", e, false);
             return;
         }
         HiddenApi.exemptAll();
@@ -72,32 +79,43 @@ final class GuestRuntime {
             installed = true;
             if (!BuildConfig.DISABLE_DIAGNOSTICS) Log.i(TAG, "guest Instrumentation installed");
             PackageManagerHook.install(app, this);
+            GuestCompat.install(app);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.e(TAG, "cannot install the guest Instrumentation; plugins will not launch", e);
         }
     }
 
-    synchronized LoadedPlugin load(String packageName) throws Exception {
-        LoadedPlugin p = plugins.get(packageName);
-        if (p != null) {
-            current = p;
+    LoadedPlugin load(String packageName) throws Exception {
+        LoadedPlugin existing = plugins.get(packageName);
+        if (existing != null) {
+            current = existing;
+            return existing;
+        }
+        // Synchronize per package rather than on GuestRuntime so ContentProvider.onCreate() /
+        // Application.onCreate() cannot deadlock background threads calling findComponent()/route().
+        Object lock = loadLocks.computeIfAbsent(packageName, k -> new Object());
+        synchronized (lock) {
+            LoadedPlugin p = plugins.get(packageName);
+            if (p != null) {
+                current = p;
+                return p;
+            }
+            PluginRecord record = PluginStore.find(host, packageName);
+            if (record == null) throw new IllegalStateException(packageName + " is not imported");
+            // current is set inside LoadedPlugin.load before the plugin Application runs, so its
+            // package manager queries already see the plugin's meta-data. Roll back on failure so a
+            // partially initialized plugin never remains published as current.
+            LoadedPlugin previous = current;
+            try {
+                p = LoadedPlugin.load(host, record, loaded -> current = loaded);
+            } catch (Throwable t) {
+                current = previous;
+                throw t;
+            }
+            plugins.put(packageName, p);
+            ActivePlugin.record(host, packageName);
             return p;
         }
-        PluginRecord record = PluginStore.find(host, packageName);
-        if (record == null) throw new IllegalStateException(packageName + " is not imported");
-        // current is set inside LoadedPlugin.load before the plugin Application runs, so its
-        // package manager queries already see the plugin's meta-data. Roll back on failure so a
-        // partially initialized plugin never remains published as current.
-        LoadedPlugin previous = current;
-        try {
-            p = LoadedPlugin.load(host, record, loaded -> current = loaded);
-        } catch (Throwable t) {
-            current = previous;
-            throw t;
-        }
-        plugins.put(packageName, p);
-        ActivePlugin.record(host, packageName);
-        return p;
     }
 
     /** The plugin launched most recently; all plugins share the :guest process. */
@@ -106,7 +124,7 @@ final class GuestRuntime {
     }
 
     /** A plugin component by class name, for the IPackageManager method that asks for it. */
-    synchronized android.content.pm.ComponentInfo findComponent(String method, String className) {
+    android.content.pm.ComponentInfo findComponent(String method, String className) {
         LoadedPlugin cur = current;
         if (cur != null) {
             android.content.pm.ComponentInfo info = componentOf(cur, method, className);
@@ -134,9 +152,15 @@ final class GuestRuntime {
         }
     }
 
-    synchronized boolean isRunning(String packageName) {
-        java.util.Set<Activity> set = liveActivities.get(packageName);
-        return set != null && !set.isEmpty();
+    boolean isRunning(String packageName) {
+        Set<Activity> set = liveActivities.get(packageName);
+        if (set == null) return false;
+        set.removeIf(a -> a == null || a.isFinishing() || a.isDestroyed());
+        if (set.isEmpty()) {
+            liveActivities.computeIfPresent(packageName, (k, s) -> s.isEmpty() ? null : s);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -144,7 +168,7 @@ final class GuestRuntime {
      * from cold, so nothing is loaded yet: the manifest of every imported plugin is consulted,
      * from its cached parse, and the owner is then loaded normally.
      */
-    synchronized LoadedPlugin pluginForReceiver(String className) throws Exception {
+    LoadedPlugin pluginForReceiver(String className) throws Exception {
         for (LoadedPlugin p : plugins.values()) {
             if (p.receivers.containsKey(className)) return p;
         }
@@ -161,16 +185,22 @@ final class GuestRuntime {
     /** Rewrites an intent that names a plugin activity to the matching stub; others pass through. */
     Intent route(Intent intent) {
         if (intent == null || intent.getComponent() == null) return intent;
-        if (host.getPackageName().equals(intent.getComponent().getPackageName())
-                && intent.getComponent().getClassName().startsWith(Stubs.class.getName())) {
+        ComponentName c = intent.getComponent();
+        String targetPackage = c.getPackageName();
+        String className = c.getClassName();
+        String hostPackage = host.getPackageName();
+        if (hostPackage.equals(targetPackage) && className.startsWith(Stubs.class.getName())) {
             return intent;  // already a stub intent
         }
-        String className = intent.getComponent().getClassName();
-        synchronized (this) {
-            for (LoadedPlugin p : plugins.values()) {
-                ActivityInfo ai = p.activities.get(className);
-                if (ai != null) return stubIntent(p, ai, intent);
-            }
+        LoadedPlugin cur = current;
+        if (cur != null && (hostPackage.equals(targetPackage) || cur.packageName.equals(targetPackage))) {
+            ActivityInfo ai = cur.activities.get(className);
+            if (ai != null) return stubIntent(cur, ai, intent);
+        }
+        for (LoadedPlugin p : plugins.values()) {
+            if (!hostPackage.equals(targetPackage) && !p.packageName.equals(targetPackage)) continue;
+            ActivityInfo ai = p.activities.get(className);
+            if (ai != null) return stubIntent(p, ai, intent);
         }
         return intent;
     }
@@ -193,14 +223,16 @@ final class GuestRuntime {
                 // classes sharing one stub would receive each other's intents. A guest component
                 // keeps its slot for the lifetime of the guest process.
                 ComponentName guest = new ComponentName(p.packageName, ai.name);
-                return singleTaskStubs.computeIfAbsent(guest, component -> {
-                    int index = singleTaskStubs.size();
-                    if (index >= Stubs.SINGLE_TASK.size()) {
-                        Log.w(TAG, "No singleTask slot for " + component + "; launching as standard");
-                        return Stubs.Standard.class;
-                    }
-                    return Stubs.SINGLE_TASK.get(index);
-                });
+                synchronized (singleTaskStubs) {
+                    return singleTaskStubs.computeIfAbsent(guest, component -> {
+                        int index = singleTaskStubs.size();
+                        if (index >= Stubs.SINGLE_TASK.size()) {
+                            Log.w(TAG, "No singleTask slot for " + component + "; launching as standard");
+                            return Stubs.Standard.class;
+                        }
+                        return Stubs.SINGLE_TASK.get(index);
+                    });
+                }
             case ActivityInfo.LAUNCH_SINGLE_INSTANCE:
                 return Stubs.SingleInstance.class;
             default:
@@ -237,19 +269,60 @@ final class GuestRuntime {
         if (packageName == null || activity == null) return null;
         try {
             LoadedPlugin p = load(packageName);
-            return (Activity) p.classLoader.loadClass(activity).getDeclaredConstructor().newInstance();
+            Activity instance = (Activity) p.classLoader.loadClass(activity).getDeclaredConstructor().newInstance();
+            activityPlugins.put(instance, p);
+            return instance;
         } catch (Throwable t) {
             Diagnostics.report(host, "cannot instantiate " + packageName + "/" + activity, t, true);
             return null;
         }
     }
 
-    private synchronized LoadedPlugin pluginOf(Activity activity) {
+    private LoadedPlugin pluginOf(Activity activity) {
+        if (activity == null || activity instanceof Stubs.Base) return null;
+        LoadedPlugin tracked = activityPlugins.get(activity);
+        if (tracked != null) return tracked;
         ClassLoader cl = activity.getClass().getClassLoader();
         for (LoadedPlugin p : plugins.values()) {
             if (p.classLoader == cl) return p;
         }
+        // Framework-loaded activities such as android.app.NativeActivity have BootClassLoader;
+        // fall back to EXTRA_PLUGIN on the stub intent if the instance map was not populated.
+        Intent intent = activity.getIntent();
+        if (intent != null) {
+            try {
+                intent.setExtrasClassLoader(GuestRuntime.class.getClassLoader());
+                String pkg = intent.getStringExtra(EXTRA_PLUGIN);
+                if (pkg != null) {
+                    LoadedPlugin p = plugins.get(pkg);
+                    if (p != null) {
+                        activityPlugins.put(activity, p);
+                        return p;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Already unwrapped or contains guest Parcelables.
+            }
+        }
         return null;
+    }
+
+    /** Unwraps a routed stub intent before delivering it to a reused plugin activity's onNewIntent. */
+    Intent unwrapNewIntent(Activity activity, Intent intent) {
+        if (intent == null) return null;
+        LoadedPlugin p = pluginOf(activity);
+        if (p == null) return intent;
+        intent.setExtrasClassLoader(p.classLoader);
+        try {
+            Intent original = intent.getParcelableExtra(EXTRA_INTENT);
+            if (original != null) {
+                original.setExtrasClassLoader(p.classLoader);
+                return original;
+            }
+        } catch (RuntimeException ignored) {
+            // Keep intent with plugin classLoader if EXTRA_INTENT is absent or non-Intent.
+        }
+        return intent;
     }
 
     /**
@@ -260,11 +333,11 @@ final class GuestRuntime {
     void prepareActivity(Activity activity, Bundle icicle) {
         LoadedPlugin p = pluginOf(activity);
         if (p == null) return;
-        synchronized (this) {
-            liveActivities.computeIfAbsent(p.packageName,
-                    k -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))
-                    .add(activity);
-        }
+        liveActivities.compute(p.packageName, (k, set) -> {
+            if (set == null) set = Collections.newSetFromMap(new ConcurrentHashMap<>());
+            set.add(activity);
+            return set;
+        });
         ActivityInfo ai = p.activities.get(activity.getClass().getName());
 
         Reflect.trySet(ContextWrapper.class, activity, "mBase", new PluginContext(activity.getBaseContext(), p));
@@ -279,10 +352,21 @@ final class GuestRuntime {
 
         GuestWindowStyle.apply(activity, p.record != null && p.record.isTranslated());
 
-        Intent original = activity.getIntent().getParcelableExtra(EXTRA_INTENT);
-        if (original != null) {
-            original.setExtrasClassLoader(p.classLoader);
-            activity.setIntent(original);
+        Intent stubIntent = activity.getIntent();
+        if (stubIntent != null) {
+            Intent original = null;
+            try {
+                stubIntent.setExtrasClassLoader(GuestRuntime.class.getClassLoader());
+                original = stubIntent.getParcelableExtra(EXTRA_INTENT);
+            } catch (RuntimeException ignored) {
+                // Already unwrapped or contains custom guest Parcelables.
+            }
+            if (original != null) {
+                original.setExtrasClassLoader(p.classLoader);
+                activity.setIntent(original);
+            } else {
+                stubIntent.setExtrasClassLoader(p.classLoader);
+            }
         }
         if (icicle != null) icicle.setClassLoader(p.classLoader);
 
@@ -310,18 +394,19 @@ final class GuestRuntime {
     void prepareActivityContent(Activity activity) {
         LoadedPlugin p = pluginOf(activity);
         if (p == null) return;
+        GuestWindowStyle.afterCreate(activity);
         if (p.record != null && p.record.hideAds) AdHider.attach(activity);
+        GuestUiCompat.afterContent(activity, p);
+        GuestMenuCompat.afterContent(activity, p);
     }
 
     void onActivityDestroyed(Activity activity) {
-        LoadedPlugin p = pluginOf(activity);
+        LoadedPlugin p = activityPlugins.remove(activity);
+        if (p == null) p = pluginOf(activity);
         if (p == null) return;
-        synchronized (this) {
-            java.util.Set<Activity> set = liveActivities.get(p.packageName);
-            if (set != null) {
-                set.remove(activity);
-                if (set.isEmpty()) liveActivities.remove(p.packageName);
-            }
-        }
+        liveActivities.computeIfPresent(p.packageName, (k, set) -> {
+            set.remove(activity);
+            return set.isEmpty() ? null : set;
+        });
     }
 }

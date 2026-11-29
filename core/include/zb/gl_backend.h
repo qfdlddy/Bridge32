@@ -822,6 +822,15 @@ public:
     virtual void glTexStorage3DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
         (void)invoke("glTexStorage3DEXT", {gl_backend_word(target), gl_backend_word(levels), gl_backend_word(internalformat), gl_backend_word(width), gl_backend_word(height), gl_backend_word(depth)});
     }
+    virtual void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pname, GLint *params) {
+        (void)invoke("glGetProgramInterfaceiv", {gl_backend_word(program), gl_backend_word(programInterface), gl_backend_word(pname), gl_backend_word(params)});
+    }
+    virtual void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei *length, GLchar *name) {
+        (void)invoke("glGetProgramResourceName", {gl_backend_word(program), gl_backend_word(programInterface), gl_backend_word(index), gl_backend_word(bufSize), gl_backend_word(length), gl_backend_word(name)});
+    }
+    virtual void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint index, GLsizei propCount, const GLenum *props, GLsizei count, GLsizei *length, GLint *params) {
+        (void)invoke("glGetProgramResourceiv", {gl_backend_word(program), gl_backend_word(programInterface), gl_backend_word(index), gl_backend_word(propCount), gl_backend_word(props), gl_backend_word(count), gl_backend_word(length), gl_backend_word(params)});
+    }
 
 protected:
     virtual std::uint64_t invoke(const char* name,

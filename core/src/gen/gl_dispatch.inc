@@ -90,6 +90,7 @@ bool HostGl::dispatch(Call& call) {
         const GLenum usage = call.scalar<GLenum>(3);
         const void * data = call.pointer<const void>(2, call.length(size, 1u), kPageRead);
         if (!call.valid()) return true;
+        note_buffer_data(target, size, data);
         backend_.glBufferData(target, size, data, usage);
         return true;
     }
@@ -99,6 +100,7 @@ bool HostGl::dispatch(Call& call) {
         const GLsizeiptr size = call.scalar<GLsizeiptr>(2);
         const void * data = call.pointer<const void>(3, call.length(size, 1u), kPageRead);
         if (!call.valid()) return true;
+        note_buffer_sub_data(target, offset, size, data);
         backend_.glBufferSubData(target, offset, size, data);
         return true;
     }
@@ -501,7 +503,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glGetTexParameterfv: {
         const GLenum target = call.scalar<GLenum>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        GLfloat * params = call.pointer<GLfloat>(2, 1u, kPageRead | kPageWrite);
+        GLfloat * params = call.pointer<GLfloat>(2, ((pname == 0x1004u || pname == 0x8B9Du) ? 4u : 1u), kPageRead | kPageWrite);
         if (!call.valid()) return true;
         backend_.glGetTexParameterfv(target, pname, params);
         return true;
@@ -509,7 +511,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glGetTexParameteriv: {
         const GLenum target = call.scalar<GLenum>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        GLint * params = call.pointer<GLint>(2, 1u, kPageRead | kPageWrite);
+        GLint * params = call.pointer<GLint>(2, ((pname == 0x1004u || pname == 0x8B9Du) ? 4u : 1u), kPageRead | kPageWrite);
         if (!call.valid()) return true;
         backend_.glGetTexParameteriv(target, pname, params);
         return true;
@@ -529,7 +531,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glGetVertexAttribfv: {
         const GLuint index = call.scalar<GLuint>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        GLfloat * params = call.pointer<GLfloat>(2, 4u, kPageRead | kPageWrite);
+        GLfloat * params = call.pointer<GLfloat>(2, (pname == 0x8626u ? 4u : 1u), kPageRead | kPageWrite);
         if (!call.valid()) return true;
         backend_.glGetVertexAttribfv(index, pname, params);
         return true;
@@ -537,7 +539,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glGetVertexAttribiv: {
         const GLuint index = call.scalar<GLuint>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        GLint * params = call.pointer<GLint>(2, 4u, kPageRead | kPageWrite);
+        GLint * params = call.pointer<GLint>(2, (pname == 0x8626u ? 4u : 1u), kPageRead | kPageWrite);
         if (!call.valid()) return true;
         backend_.glGetVertexAttribiv(index, pname, params);
         return true;
@@ -726,7 +728,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glTexParameterfv: {
         const GLenum target = call.scalar<GLenum>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        const GLfloat * params = call.pointer<const GLfloat>(2, 1u, kPageRead);
+        const GLfloat * params = call.pointer<const GLfloat>(2, ((pname == 0x1004u || pname == 0x8B9Du) ? 4u : 1u), kPageRead);
         if (!call.valid()) return true;
         backend_.glTexParameterfv(target, pname, params);
         return true;
@@ -742,7 +744,7 @@ bool HostGl::dispatch(Call& call) {
     case ZB_GL_HC_glTexParameteriv: {
         const GLenum target = call.scalar<GLenum>(0);
         const GLenum pname = call.scalar<GLenum>(1);
-        const GLint * params = call.pointer<const GLint>(2, 1u, kPageRead);
+        const GLint * params = call.pointer<const GLint>(2, ((pname == 0x1004u || pname == 0x8B9Du) ? 4u : 1u), kPageRead);
         if (!call.valid()) return true;
         backend_.glTexParameteriv(target, pname, params);
         return true;
@@ -1098,6 +1100,7 @@ bool HostGl::dispatch(Call& call) {
         const GLintptr writeOffset = call.scalar<GLintptr>(3);
         const GLsizeiptr size = call.scalar<GLsizeiptr>(4);
         if (!call.valid()) return true;
+        note_copy_buffer_sub_data(readTarget, writeTarget, readOffset, writeOffset, size);
         backend_.glCopyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
         return true;
     }
@@ -1424,6 +1427,7 @@ bool HostGl::dispatch(Call& call) {
         const void * binary = call.pointer<const void>(2, call.length(length, 1u), kPageRead);
         if (!call.valid()) return true;
         backend_.glProgramBinary(program, binaryFormat, binary, length);
+        invalidate_uniforms(program);
         return true;
     }
     case ZB_GL_HC_glProgramParameteri: {
@@ -1653,6 +1657,7 @@ bool HostGl::dispatch(Call& call) {
         const GLuint divisor = call.scalar<GLuint>(1);
         if (!call.valid()) return true;
         backend_.glVertexAttribDivisor(index, divisor);
+        note_vertex_attrib_divisor(index, divisor);
         return true;
     }
     case ZB_GL_HC_glVertexAttribI4i: {
@@ -1780,6 +1785,39 @@ bool HostGl::dispatch(Call& call) {
         const GLsizei depth = call.scalar<GLsizei>(5);
         if (!call.valid()) return true;
         backend_.glTexStorage3DEXT(target, levels, internalformat, width, height, depth);
+        return true;
+    }
+    case ZB_GL_HC_glGetProgramInterfaceiv: {
+        const GLuint program = call.scalar<GLuint>(0);
+        const GLenum programInterface = call.scalar<GLenum>(1);
+        const GLenum pname = call.scalar<GLenum>(2);
+        GLint * params = call.pointer<GLint>(3, 1u, kPageRead | kPageWrite);
+        if (!call.valid()) return true;
+        backend_.glGetProgramInterfaceiv(program, programInterface, pname, params);
+        return true;
+    }
+    case ZB_GL_HC_glGetProgramResourceName: {
+        const GLuint program = call.scalar<GLuint>(0);
+        const GLenum programInterface = call.scalar<GLenum>(1);
+        const GLuint index = call.scalar<GLuint>(2);
+        const GLsizei bufSize = call.scalar<GLsizei>(3);
+        GLsizei * length = call.pointer<GLsizei>(4, 1u, kPageRead | kPageWrite);
+        GLchar * name = call.pointer<GLchar>(5, call.length(bufSize, 1u), kPageRead | kPageWrite);
+        if (!call.valid()) return true;
+        backend_.glGetProgramResourceName(program, programInterface, index, bufSize, length, name);
+        return true;
+    }
+    case ZB_GL_HC_glGetProgramResourceiv: {
+        const GLuint program = call.scalar<GLuint>(0);
+        const GLenum programInterface = call.scalar<GLenum>(1);
+        const GLuint index = call.scalar<GLuint>(2);
+        const GLsizei propCount = call.scalar<GLsizei>(3);
+        const GLsizei count = call.scalar<GLsizei>(5);
+        const GLenum * props = call.pointer<const GLenum>(4, call.length(propCount, 1u), kPageRead);
+        GLsizei * length = call.pointer<GLsizei>(6, 1u, kPageRead | kPageWrite);
+        GLint * params = call.pointer<GLint>(7, call.length(count, 1u), kPageRead | kPageWrite);
+        if (!call.valid()) return true;
+        backend_.glGetProgramResourceiv(program, programInterface, index, propCount, props, count, length, params);
         return true;
     }
     default:

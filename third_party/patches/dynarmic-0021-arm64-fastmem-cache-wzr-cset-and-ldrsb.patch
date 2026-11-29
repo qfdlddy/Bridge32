@@ -1,0 +1,533 @@
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -103,6 +103,8 @@
+     tsl::robin_set<const IR::Inst*> skipped_paired_loads;
+     tsl::robin_set<const IR::Inst*> deferred_paired_stores;
+     tsl::robin_map<const IR::Inst*, PairedFastmemStore> paired_stores;
++    tsl::robin_map<const IR::Inst*, std::pair<IR::Inst*, u8>> fused_signed_loads;
++    tsl::robin_set<const IR::Inst*> skipped_signed_extends;
+ 
+     // Block-local Xstate register-file LDP/STP pairing (unpinned GPRs + VFP/NEON S/D/Q).
+     tsl::robin_map<const IR::Inst*, IR::Inst*> paired_reg_ops;
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -278,6 +278,143 @@
+         switch (op) {
+         case IR::Opcode::Void:
+         case IR::Opcode::Identity:
++        case IR::Opcode::GetCarryFromOp:
++        case IR::Opcode::GetOverflowFromOp:
++        case IR::Opcode::GetGEFromOp:
++        case IR::Opcode::GetNZCVFromOp:
++        case IR::Opcode::Pack2x32To1x64:
++        case IR::Opcode::Pack2x64To1x128:
++        case IR::Opcode::LeastSignificantWord:
++        case IR::Opcode::LeastSignificantHalf:
++        case IR::Opcode::LeastSignificantByte:
++        case IR::Opcode::MostSignificantWord:
++        case IR::Opcode::MostSignificantBit:
++        case IR::Opcode::IsZero32:
++        case IR::Opcode::IsZero64:
++        case IR::Opcode::TestBit:
++        case IR::Opcode::ConditionalSelect32:
++        case IR::Opcode::ConditionalSelect64:
++        case IR::Opcode::ConditionalSelectNZCV:
++        case IR::Opcode::LogicalShiftLeftMasked32:
++        case IR::Opcode::LogicalShiftLeftMasked64:
++        case IR::Opcode::LogicalShiftRightMasked32:
++        case IR::Opcode::LogicalShiftRightMasked64:
++        case IR::Opcode::ArithmeticShiftRightMasked32:
++        case IR::Opcode::ArithmeticShiftRightMasked64:
++        case IR::Opcode::RotateRightMasked32:
++        case IR::Opcode::RotateRightMasked64:
++        case IR::Opcode::Add32:
++        case IR::Opcode::Add64:
++        case IR::Opcode::Sub32:
++        case IR::Opcode::Sub64:
++        case IR::Opcode::Mul32:
++        case IR::Opcode::Mul64:
++        case IR::Opcode::SignedMultiplyHigh64:
++        case IR::Opcode::UnsignedMultiplyHigh64:
++        case IR::Opcode::UnsignedDiv32:
++        case IR::Opcode::UnsignedDiv64:
++        case IR::Opcode::SignedDiv32:
++        case IR::Opcode::SignedDiv64:
++        case IR::Opcode::And32:
++        case IR::Opcode::And64:
++        case IR::Opcode::AndNot32:
++        case IR::Opcode::AndNot64:
++        case IR::Opcode::Eor32:
++        case IR::Opcode::Eor64:
++        case IR::Opcode::Or32:
++        case IR::Opcode::Or64:
++        case IR::Opcode::Not32:
++        case IR::Opcode::Not64:
++        case IR::Opcode::SignExtendByteToWord:
++        case IR::Opcode::SignExtendHalfToWord:
++        case IR::Opcode::SignExtendByteToLong:
++        case IR::Opcode::SignExtendHalfToLong:
++        case IR::Opcode::SignExtendWordToLong:
++        case IR::Opcode::ZeroExtendByteToWord:
++        case IR::Opcode::ZeroExtendHalfToWord:
++        case IR::Opcode::ZeroExtendByteToLong:
++        case IR::Opcode::ZeroExtendHalfToLong:
++        case IR::Opcode::ZeroExtendWordToLong:
++        case IR::Opcode::ZeroExtendLongToQuad:
++        case IR::Opcode::ByteReverseWord:
++        case IR::Opcode::ByteReverseHalf:
++        case IR::Opcode::ByteReverseDual:
++        case IR::Opcode::CountLeadingZeros32:
++        case IR::Opcode::CountLeadingZeros64:
++        case IR::Opcode::ExtractRegister32:
++        case IR::Opcode::ExtractRegister64:
++        case IR::Opcode::FPAbs32:
++        case IR::Opcode::FPAbs64:
++        case IR::Opcode::FPAdd32:
++        case IR::Opcode::FPAdd64:
++        case IR::Opcode::FPCompare32:
++        case IR::Opcode::FPCompare64:
++        case IR::Opcode::FPDiv32:
++        case IR::Opcode::FPDiv64:
++        case IR::Opcode::FPMax32:
++        case IR::Opcode::FPMax64:
++        case IR::Opcode::FPMaxNumeric32:
++        case IR::Opcode::FPMaxNumeric64:
++        case IR::Opcode::FPMin32:
++        case IR::Opcode::FPMin64:
++        case IR::Opcode::FPMinNumeric32:
++        case IR::Opcode::FPMinNumeric64:
++        case IR::Opcode::FPMul32:
++        case IR::Opcode::FPMul64:
++        case IR::Opcode::FPMulAdd32:
++        case IR::Opcode::FPMulAdd64:
++        case IR::Opcode::FPMulSub32:
++        case IR::Opcode::FPMulSub64:
++        case IR::Opcode::FPMulX32:
++        case IR::Opcode::FPMulX64:
++        case IR::Opcode::FPNeg32:
++        case IR::Opcode::FPNeg64:
++        case IR::Opcode::FPRecipEstimate32:
++        case IR::Opcode::FPRecipEstimate64:
++        case IR::Opcode::FPRecipExponent32:
++        case IR::Opcode::FPRecipExponent64:
++        case IR::Opcode::FPRecipStepFused32:
++        case IR::Opcode::FPRecipStepFused64:
++        case IR::Opcode::FPRoundInt32:
++        case IR::Opcode::FPRoundInt64:
++        case IR::Opcode::FPRSqrtEstimate32:
++        case IR::Opcode::FPRSqrtEstimate64:
++        case IR::Opcode::FPRSqrtStepFused32:
++        case IR::Opcode::FPRSqrtStepFused64:
++        case IR::Opcode::FPSqrt32:
++        case IR::Opcode::FPSqrt64:
++        case IR::Opcode::FPSub32:
++        case IR::Opcode::FPSub64:
++        case IR::Opcode::FPHalfToDouble:
++        case IR::Opcode::FPHalfToSingle:
++        case IR::Opcode::FPSingleToDouble:
++        case IR::Opcode::FPSingleToHalf:
++        case IR::Opcode::FPDoubleToHalf:
++        case IR::Opcode::FPDoubleToSingle:
++        case IR::Opcode::FPDoubleToFixedS16:
++        case IR::Opcode::FPDoubleToFixedS32:
++        case IR::Opcode::FPDoubleToFixedS64:
++        case IR::Opcode::FPDoubleToFixedU16:
++        case IR::Opcode::FPDoubleToFixedU32:
++        case IR::Opcode::FPDoubleToFixedU64:
++        case IR::Opcode::FPSingleToFixedS16:
++        case IR::Opcode::FPSingleToFixedS32:
++        case IR::Opcode::FPSingleToFixedS64:
++        case IR::Opcode::FPSingleToFixedU16:
++        case IR::Opcode::FPSingleToFixedU32:
++        case IR::Opcode::FPSingleToFixedU64:
++        case IR::Opcode::FPFixedU16ToSingle:
++        case IR::Opcode::FPFixedS16ToSingle:
++        case IR::Opcode::FPFixedU16ToDouble:
++        case IR::Opcode::FPFixedS16ToDouble:
++        case IR::Opcode::FPFixedU32ToSingle:
++        case IR::Opcode::FPFixedS32ToSingle:
++        case IR::Opcode::FPFixedU32ToDouble:
++        case IR::Opcode::FPFixedS32ToDouble:
++        case IR::Opcode::FPFixedU64ToDouble:
++        case IR::Opcode::FPFixedU64ToSingle:
++        case IR::Opcode::FPFixedS64ToDouble:
++        case IR::Opcode::FPFixedS64ToSingle:
+         case IR::Opcode::A32GetRegister:
+         case IR::Opcode::A32SetRegister:
+         case IR::Opcode::A32GetExtendedRegister32:
+@@ -286,6 +423,13 @@
+         case IR::Opcode::A32SetExtendedRegister64:
+         case IR::Opcode::A32GetVector:
+         case IR::Opcode::A32SetVector:
++        case IR::Opcode::A32SetCheckBit:
++        case IR::Opcode::A32ClearExclusive:
++        case IR::Opcode::A32SetCpsrNZCV:
++        case IR::Opcode::A32SetCpsrNZCVRaw:
++        case IR::Opcode::A32GetCFlag:
++        case IR::Opcode::A32GetGEFlags:
++        case IR::Opcode::A32SetGEFlags:
+         case IR::Opcode::A32ReadMemory8:
+         case IR::Opcode::A32ReadMemory16:
+         case IR::Opcode::A32ReadMemory32:
+@@ -306,7 +450,8 @@
+             ctx.skipped_paired_loads.count(inst) != 0 ||
+             ctx.deferred_paired_stores.count(inst) != 0 ||
+             ctx.skipped_paired_reg_ops.count(inst) != 0 ||
+-            ctx.skipped_fused_alu.count(inst) != 0) {
++            ctx.skipped_fused_alu.count(inst) != 0 ||
++            ctx.skipped_signed_extends.count(inst) != 0) {
+             continue;
+         }
+         if (!preserves_host_nzcv(inst->GetOpcode())) {
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -883,15 +883,42 @@
+             code.B(*end);
+         });
+     } else {
++        using ValReg = std::conditional_t<bitsize == 32, oaknut::WReg, oaknut::XReg>;
++        constexpr ValReg zero_reg = [] {
++            if constexpr (bitsize == 32) {
++                return WZR;
++            } else {
++                return XZR;
++            }
++        }();
++        const bool val1_is_zero = val1_arg.IsImmediate() && val1_arg.GetImmediateU64() == 0;
++        const bool val2_is_zero = val2_arg.IsImmediate() && val2_arg.GetImmediateU64() == 0;
++
+         auto Xbase = ctx.reg_alloc.ReadX(base_arg);
+-        auto Rval1 = ctx.reg_alloc.ReadReg<bitsize>(val1_arg);
+-        auto Rval2 = ctx.reg_alloc.ReadReg<bitsize>(val2_arg);
+-        RegAlloc::Realize(Xbase, Rval1, Rval2);
++        std::optional<RAReg<ValReg>> Rval1;
++        std::optional<RAReg<ValReg>> Rval2;
++        if (!val1_is_zero) {
++            Rval1.emplace(ctx.reg_alloc.ReadReg<bitsize>(val1_arg));
++        }
++        if (!val2_is_zero) {
++            Rval2.emplace(ctx.reg_alloc.ReadReg<bitsize>(val2_arg));
++        }
++        if (Rval1 && Rval2) {
++            RegAlloc::Realize(Xbase, *Rval1, *Rval2);
++        } else if (Rval1) {
++            RegAlloc::Realize(Xbase, *Rval1);
++        } else if (Rval2) {
++            RegAlloc::Realize(Xbase, *Rval2);
++        } else {
++            RegAlloc::Realize(Xbase);
++        }
+ 
+         EnsureCachedFastmemBase(code, ctx, pair.base, Xbase);
+         const CodePtr fastmem_location = code.xptr<CodePtr>();
+-        const auto Rlow = pair.swap_order ? *Rval2 : *Rval1;
+-        const auto Rhigh = pair.swap_order ? *Rval1 : *Rval2;
++        const ValReg reg1 = val1_is_zero ? zero_reg : *Rval1.value();
++        const ValReg reg2 = val2_is_zero ? zero_reg : *Rval2.value();
++        const ValReg Rlow = pair.swap_order ? reg2 : reg1;
++        const ValReg Rhigh = pair.swap_order ? reg1 : reg2;
+         code.STP(Rlow, Rhigh, Xscratch1, static_cast<s32>(pair.offset));
+ 
+         ctx.deferred_emits.emplace_back([&code, &ctx, marker, Xbase = *Xbase, Rlow, Rhigh,
+@@ -1005,6 +1032,80 @@
+         }
+     }
+ 
++    if constexpr (bitsize == 8 || bitsize == 16) {
++        if (const auto sign_it = ctx.fused_signed_loads.find(inst); sign_it != ctx.fused_signed_loads.end()) {
++            IR::Inst* ext_inst = sign_it->second.first;
++            const u8 dst_bits = sign_it->second.second;
++            auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++            SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
++
++            auto emit_signed = [&](auto& Rvalue) {
++                RegAlloc::Realize(Xaddr, Rvalue);
++                CodePtr fastmem_location;
++                if (can_use_cached_base) {
++                    EnsureCachedFastmemBase(code, ctx, base_inst, Xaddr);
++                    fastmem_location = code.xptr<CodePtr>();
++                    if constexpr (bitsize == 8) {
++                        code.LDRSB(*Rvalue, Xscratch1, imm_offset);
++                    } else {
++                        code.LDRSH(*Rvalue, Xscratch1, imm_offset);
++                    }
++                } else {
++                    ctx.cached_fastmem_base_inst = nullptr;
++                    const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
++                    const auto index_ext = ShouldExt32(ctx) ? oaknut::IndexExt::UXTW : oaknut::IndexExt::LSL;
++                    const auto Roffset = ShouldExt32(ctx) ? oaknut::RReg{Xoffset.toW()} : oaknut::RReg{Xoffset};
++                    fastmem_location = code.xptr<CodePtr>();
++                    if constexpr (bitsize == 8) {
++                        code.LDRSB(*Rvalue, Xbase, Roffset, index_ext);
++                    } else {
++                        code.LDRSH(*Rvalue, Xbase, Roffset, index_ext);
++                    }
++                }
++
++                ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue,
++                                                 can_use_cached_base, imm_offset, fallback, end, fastmem_location] {
++                    ctx.ebi.fastmem_patch_info.emplace(
++                        fastmem_location - ctx.ebi.entry_point,
++                        FastmemPatchInfo{
++                            .marker = marker,
++                            .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(code.xptr<void*>())},
++                            .recompile = ctx.conf.recompile_on_fastmem_failure,
++                        });
++
++                    code.l(*fallback);
++                    if (can_use_cached_base) {
++                        EmitGuestAddrToScratch0(code, Xaddr, imm_offset);
++                    } else {
++                        code.MOV(Xscratch0, Xaddr);
++                    }
++                    EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
++                    if constexpr (bitsize == 8) {
++                        code.SXTB(Rvalue, Wscratch0);
++                    } else {
++                        code.SXTH(Rvalue, Wscratch0);
++                    }
++                    if (can_use_cached_base) {
++                        code.ADD(Xscratch1, Xfastmem, Xaddr.toW(), oaknut::AddSubExt::UXTW);
++                    }
++                    ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
++                    code.B(*end);
++                });
++            };
++
++            if (dst_bits == 64) {
++                auto Xval = ctx.reg_alloc.WriteX(ext_inst);
++                emit_signed(Xval);
++            } else {
++                auto Wval = ctx.reg_alloc.WriteW(ext_inst);
++                emit_signed(Wval);
++            }
++
++            code.l(*end);
++            return;
++        }
++    }
++
+     auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+     auto Rvalue = [&] {
+         if constexpr (bitsize == 128) {
+@@ -1150,6 +1251,58 @@
+         }
+     }
+ 
++    if constexpr (bitsize != 128) {
++        if (args[2].IsImmediate() && args[2].GetImmediateU64() == 0) {
++            auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++            RegAlloc::Realize(Xaddr);
++
++            SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
++            CodePtr fastmem_location;
++            if (can_use_cached_base) {
++                EnsureCachedFastmemBase(code, ctx, base_inst, Xaddr);
++                fastmem_location = EmitMemoryStrImm<bitsize>(code, WZR.index(), Xscratch1, imm_offset, false);
++            } else {
++                ctx.cached_fastmem_base_inst = nullptr;
++                const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
++                fastmem_location = EmitMemoryStr<bitsize>(code, WZR.index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++            }
++
++            ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, ordered,
++                                             can_use_cached_base, imm_offset, fallback, end, fastmem_location] {
++                ctx.ebi.fastmem_patch_info.emplace(
++                    fastmem_location - ctx.ebi.entry_point,
++                    FastmemPatchInfo{
++                        .marker = marker,
++                        .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(code.xptr<void*>())},
++                        .recompile = ctx.conf.recompile_on_fastmem_failure,
++                    });
++
++                code.l(*fallback);
++                if (can_use_cached_base) {
++                    EmitGuestAddrToScratch0(code, Xaddr, imm_offset);
++                } else {
++                    code.MOV(Xscratch0, Xaddr);
++                }
++                code.MOV(Xscratch1, XZR);
++                if (ordered) {
++                    code.DMB(oaknut::BarrierOp::ISH);
++                }
++                EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
++                if (ordered) {
++                    code.DMB(oaknut::BarrierOp::ISH);
++                }
++                if (can_use_cached_base) {
++                    code.ADD(Xscratch1, Xfastmem, Xaddr.toW(), oaknut::AddSubExt::UXTW);
++                }
++                ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
++                code.B(*end);
++            });
++
++            code.l(*end);
++            return;
++        }
++    }
++
+     auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+     auto Rvalue = [&] {
+         if constexpr (bitsize == 128) {
+@@ -1871,6 +2024,52 @@
+         }
+     }
+ 
++    // Pass 0b: Fuse single-use 8/16-bit fastmem reads followed by SignExtend* into LDRSB/LDRSH.
++    for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
++        IR::Inst* inst = &*it;
++        const size_t bitsize = GetA32ReadMemBitsize(inst->GetOpcode());
++        if ((bitsize != 8 && bitsize != 16) || inst->UseCount() != 1) {
++            continue;
++        }
++        if (IsOrdered(inst->GetArg(2).GetAccType()) || !ShouldFastmem(ctx, inst).has_value()) {
++            continue;
++        }
++        size_t scanned = 0;
++        for (auto u = std::next(it); u != ctx.block.end() && scanned < 16; ++u, ++scanned) {
++            IR::Inst* user = &*u;
++            bool uses_inst = false;
++            for (size_t a = 0; a < user->NumArgs(); ++a) {
++                const IR::Value arg = user->GetArg(a);
++                if (!arg.IsImmediate() && arg.GetInst() == inst) {
++                    uses_inst = true;
++                    break;
++                }
++            }
++            if (!uses_inst) {
++                continue;
++            }
++            u8 dst_bits = 0;
++            if (bitsize == 8) {
++                if (user->GetOpcode() == IR::Opcode::SignExtendByteToWord) {
++                    dst_bits = 32;
++                } else if (user->GetOpcode() == IR::Opcode::SignExtendByteToLong) {
++                    dst_bits = 64;
++                }
++            } else {
++                if (user->GetOpcode() == IR::Opcode::SignExtendHalfToWord) {
++                    dst_bits = 32;
++                } else if (user->GetOpcode() == IR::Opcode::SignExtendHalfToLong) {
++                    dst_bits = 64;
++                }
++            }
++            if (dst_bits != 0 && user->UseCount() > 0 && ctx.skipped_signed_extends.count(user) == 0) {
++                ctx.fused_signed_loads.emplace(inst, std::pair<IR::Inst*, u8>{user, dst_bits});
++                ctx.skipped_signed_extends.insert(user);
++            }
++            break;
++        }
++    }
++
+     if (!ShouldExt32(ctx) || ctx.conf.check_halt_on_memory_access || ctx.conf.fastmem_guard_size < 64 * 1024) {
+         return;
+     }
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -468,50 +468,77 @@
+     }
+ }
+ 
+-template<>
+-void EmitIR<IR::Opcode::ConditionalSelect32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++template<size_t bitsize>
++static void EmitConditionalSelect(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     const IR::Cond cond = args[0].GetImmediateCond();
++    const auto host_cond = static_cast<oaknut::Cond>(cond);
+ 
+     if (args[1].IsInFpr() && args[2].IsInFpr()) {
+-        auto Sresult = ctx.reg_alloc.WriteS(inst);
+-        auto Sthen = ctx.reg_alloc.ReadS(args[1]);
+-        auto Selse = ctx.reg_alloc.ReadS(args[2]);
+-        RegAlloc::Realize(Sresult, Sthen, Selse);
++        auto Vresult = ctx.reg_alloc.WriteVec<bitsize>(inst);
++        auto Vthen = ctx.reg_alloc.ReadVec<bitsize>(args[1]);
++        auto Velse = ctx.reg_alloc.ReadVec<bitsize>(args[2]);
++        RegAlloc::Realize(Vresult, Vthen, Velse);
+         EnsureHostNzcvForCond(code, ctx, cond);
+-        code.FCSEL(Sresult, Sthen, Selse, static_cast<oaknut::Cond>(cond));
++        code.FCSEL(Vresult, Vthen, Velse, host_cond);
+         return;
+     }
+ 
+-    auto Wresult = ctx.reg_alloc.WriteW(inst);
+-    auto Wthen = ctx.reg_alloc.ReadW(args[1]);
+-    auto Welse = ctx.reg_alloc.ReadW(args[2]);
+-    RegAlloc::Realize(Wresult, Wthen, Welse);
+-    EnsureHostNzcvForCond(code, ctx, cond);
+-    code.CSEL(Wresult, Wthen, Welse, static_cast<oaknut::Cond>(cond));
+-}
++    constexpr u64 all_ones = (bitsize == 32) ? 0xFFFF'FFFFull : ~u64{0};
++    if (cond != IR::Cond::AL && cond != IR::Cond::NV && args[1].IsImmediate() && args[2].IsImmediate()) {
++        const u64 t = (bitsize == 32) ? static_cast<u32>(args[1].GetImmediateU64()) : args[1].GetImmediateU64();
++        const u64 e = (bitsize == 32) ? static_cast<u32>(args[2].GetImmediateU64()) : args[2].GetImmediateU64();
++        const auto inv_cond = static_cast<oaknut::Cond>(static_cast<u32>(cond) ^ 1u);
++        if ((t == 1 && e == 0) || (t == 0 && e == 1)) {
++            auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++            RegAlloc::Realize(Rresult);
++            EnsureHostNzcvForCond(code, ctx, cond);
++            code.CSET(*Rresult, t == 1 ? host_cond : inv_cond);
++            return;
++        }
++        if ((t == all_ones && e == 0) || (t == 0 && e == all_ones)) {
++            auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++            RegAlloc::Realize(Rresult);
++            EnsureHostNzcvForCond(code, ctx, cond);
++            code.CSETM(*Rresult, t == all_ones ? host_cond : inv_cond);
++            return;
++        }
++    }
+ 
+-template<>
+-void EmitIR<IR::Opcode::ConditionalSelect64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    const IR::Cond cond = args[0].GetImmediateCond();
++    if (args[2].IsImmediate() && args[2].GetImmediateU64() == 0) {
++        auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++        auto Rthen = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++        RegAlloc::Realize(Rresult, Rthen);
++        EnsureHostNzcvForCond(code, ctx, cond);
++        code.CSEL(*Rresult, *Rthen, Rzr<bitsize>(), host_cond);
++        return;
++    }
+ 
+-    if (args[1].IsInFpr() && args[2].IsInFpr()) {
+-        auto Dresult = ctx.reg_alloc.WriteD(inst);
+-        auto Dthen = ctx.reg_alloc.ReadD(args[1]);
+-        auto Delse = ctx.reg_alloc.ReadD(args[2]);
+-        RegAlloc::Realize(Dresult, Dthen, Delse);
++    if (args[1].IsImmediate() && args[1].GetImmediateU64() == 0) {
++        auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++        auto Relse = ctx.reg_alloc.ReadReg<bitsize>(args[2]);
++        RegAlloc::Realize(Rresult, Relse);
+         EnsureHostNzcvForCond(code, ctx, cond);
+-        code.FCSEL(Dresult, Dthen, Delse, static_cast<oaknut::Cond>(cond));
++        code.CSEL(*Rresult, Rzr<bitsize>(), *Relse, host_cond);
+         return;
+     }
+ 
+-    auto Xresult = ctx.reg_alloc.WriteX(inst);
+-    auto Xthen = ctx.reg_alloc.ReadX(args[1]);
+-    auto Xelse = ctx.reg_alloc.ReadX(args[2]);
+-    RegAlloc::Realize(Xresult, Xthen, Xelse);
++    auto Rresult = ctx.reg_alloc.WriteReg<bitsize>(inst);
++    auto Rthen = ctx.reg_alloc.ReadReg<bitsize>(args[1]);
++    auto Relse = ctx.reg_alloc.ReadReg<bitsize>(args[2]);
++    RegAlloc::Realize(Rresult, Rthen, Relse);
+     EnsureHostNzcvForCond(code, ctx, cond);
+-    code.CSEL(Xresult, Xthen, Xelse, static_cast<oaknut::Cond>(cond));
++    code.CSEL(*Rresult, *Rthen, *Relse, host_cond);
++}
++
++template<>
++void EmitIR<IR::Opcode::ConditionalSelect32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitConditionalSelect<32>(code, ctx, inst);
++}
++
++template<>
++void EmitIR<IR::Opcode::ConditionalSelect64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitConditionalSelect<64>(code, ctx, inst);
+ }
+ 
+ template<>

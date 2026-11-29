@@ -10,6 +10,7 @@ import android.graphics.Canvas;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.os.Build;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -81,7 +82,7 @@ final class ApkExporter {
         if (pkgInfo == null) {
             throw new IOException("Cannot parse imported plugin package info");
         }
-        long longVer = pkgInfo.getLongVersionCode();
+        long longVer = longVersionCode(pkgInfo);
         int versionCode = longVer > 0 && longVer <= Integer.MAX_VALUE ? (int) longVer : 1;
         String versionName = (record.versionName != null && !record.versionName.isEmpty())
                 ? record.versionName
@@ -119,8 +120,9 @@ final class ApkExporter {
 
             try (ZipFile templateZip = new ZipFile(selfApkPath);
                  ZipFile sourceZip = new ZipFile(record.apk());
-                 ZipOutputStream zos = new ZipOutputStream(
-                         new BufferedOutputStream(new FileOutputStream(unsignedApk), IO_BUFFER_SIZE))) {
+                 CountingOutputStream countingOut = new CountingOutputStream(
+                         new BufferedOutputStream(new FileOutputStream(unsignedApk), IO_BUFFER_SIZE));
+                 ZipOutputStream zos = new ZipOutputStream(countingOut)) {
                 ZipEntry standaloneLibEntry = templateZip.getEntry(STANDALONE_LIB_ASSET);
                 Set<String> writtenNames = new HashSet<>();
 
@@ -138,11 +140,11 @@ final class ApkExporter {
                     if ("AndroidManifest.xml".equals(name)) {
                         writeDeflatedBytes(zos, name, patchedManifest);
                     } else if (replacementIcons.containsKey(name)) {
-                        writeStoredBytes(zos, name, replacementIcons.get(name));
+                        writeStoredBytes(zos, countingOut, name, replacementIcons.get(name));
                     } else if ("lib/arm64-v8a/libzbridge.so".equals(name) && standaloneLibEntry != null) {
-                        copyStoredEntry(templateZip, standaloneLibEntry, name, zos, buf);
+                        copyStoredEntry(templateZip, standaloneLibEntry, name, zos, countingOut, buf);
                     } else if (entry.getMethod() == ZipEntry.STORED) {
-                        copyStoredEntry(templateZip, entry, name, zos, buf);
+                        copyStoredEntry(templateZip, entry, name, zos, countingOut, buf);
                     } else {
                         copyDeflatedEntry(templateZip, entry, name, zos, buf);
                     }
@@ -152,8 +154,9 @@ final class ApkExporter {
                 File slimApkFile = new File(workDir, "slim-base.apk");
                 ZipEntry obbEntry = null;
                 try {
-                    try (ZipOutputStream slimOut = new ZipOutputStream(
-                            new BufferedOutputStream(new FileOutputStream(slimApkFile), IO_BUFFER_SIZE))) {
+                    try (CountingOutputStream slimCounter = new CountingOutputStream(
+                                 new BufferedOutputStream(new FileOutputStream(slimApkFile), IO_BUFFER_SIZE));
+                         ZipOutputStream slimOut = new ZipOutputStream(slimCounter)) {
                         Enumeration<? extends ZipEntry> srcEntries = sourceZip.entries();
                         Set<String> slimNames = new HashSet<>();
                         while (srcEntries.hasMoreElements()) {
@@ -173,7 +176,7 @@ final class ApkExporter {
                             }
                             if (!slimNames.add(name)) continue;
                             if (se.getMethod() == ZipEntry.STORED) {
-                                copyStoredEntry(sourceZip, se, name, slimOut, buf);
+                                copyStoredEntry(sourceZip, se, name, slimOut, slimCounter, buf);
                             } else {
                                 copyDeflatedEntry(sourceZip, se, name, slimOut, buf);
                             }
@@ -181,31 +184,58 @@ final class ApkExporter {
                     }
 
                     List<String> hashManifestLines = new ArrayList<>();
-                    FileDigest slimDigest = writeStoredFile(slimApkFile, "assets/bundled/base.apk", zos, buf);
+                    FileDigest slimDigest = writeStoredFile(slimApkFile, "assets/bundled/base.apk", zos, countingOut, buf);
                     hashManifestLines.add(slimDigest.sha256Hex + " base.apk");
                     slimApkFile.delete();
 
-                    // 3. Stream assets/obb -> assets/bundled/patch.obb if present.
-                    long obbSize = 0;
-                    if (obbEntry != null && obbEntry.getSize() > 0) {
-                        obbSize = obbEntry.getSize();
-                        if (obbEntry.getMethod() == ZipEntry.STORED && obbEntry.getCrc() >= 0) {
-                            String obbSha = copyStoredEntryWithSha(
-                                    sourceZip, obbEntry, "assets/bundled/patch.obb", zos, buf);
-                            hashManifestLines.add(obbSha + " patch.obb");
-                        } else {
-                            File tempObb = new File(workDir, "patch.obb");
-                            try {
-                                try (InputStream in = sourceZip.getInputStream(obbEntry);
-                                     OutputStream out = new BufferedOutputStream(new FileOutputStream(tempObb), IO_BUFFER_SIZE)) {
-                                    copyStream(in, out, buf);
-                                }
-                                FileDigest obbDigest = writeStoredFile(tempObb, "assets/bundled/patch.obb", zos, buf);
-                                obbSize = tempObb.length();
-                                hashManifestLines.add(obbDigest.sha256Hex + " patch.obb");
-                            } finally {
-                                tempObb.delete();
+                    // 3. Stream all imported/XAPK OBBs from PluginStore.obbRoot plus any legacy assets/obb.
+                    List<String> bundledObbNames = new ArrayList<>();
+                    Map<String, Long> bundledObbSizes = new HashMap<>();
+                    Set<String> packedObbNames = new HashSet<>();
+                    File obbRoot = PluginStore.obbRoot(context);
+                    if (obbRoot != null) {
+                        for (String rawName : record.obbNames) {
+                            if (rawName == null || rawName.isEmpty()
+                                    || !PluginFiles.safeRelativePath(rawName) || rawName.indexOf('/') >= 0) {
+                                continue;
                             }
+                            File obbFile = new File(obbRoot, rawName);
+                            if (!obbFile.isFile() || obbFile.length() <= 0) continue;
+                            String packedName = rewriteObbPackageName(rawName, exportPackage);
+                            if (!packedObbNames.add(packedName)) continue;
+                            FileDigest obbDigest = writeStoredFile(
+                                    obbFile, "assets/bundled/obb/" + packedName, zos, countingOut, buf);
+                            bundledObbNames.add(packedName);
+                            bundledObbSizes.put(packedName, obbFile.length());
+                            hashManifestLines.add(obbDigest.sha256Hex + " obb/" + packedName);
+                        }
+                    }
+                    if (obbEntry != null && obbEntry.getSize() > 0) {
+                        long effectiveVerCode = longVer > 0 ? longVer : versionCode;
+                        String legacyObbName = PluginFiles.obbFileName("patch", effectiveVerCode, exportPackage);
+                        if (packedObbNames.add(legacyObbName)) {
+                            String assetPath = "assets/bundled/obb/" + legacyObbName;
+                            long legacySize = obbEntry.getSize();
+                            if (obbEntry.getMethod() == ZipEntry.STORED && obbEntry.getCrc() >= 0) {
+                                String obbSha = copyStoredEntryWithSha(
+                                        sourceZip, obbEntry, assetPath, zos, countingOut, buf);
+                                hashManifestLines.add(obbSha + " obb/" + legacyObbName);
+                            } else {
+                                File tempObb = new File(workDir, legacyObbName);
+                                try {
+                                    try (InputStream in = sourceZip.getInputStream(obbEntry);
+                                         OutputStream out = new BufferedOutputStream(new FileOutputStream(tempObb), IO_BUFFER_SIZE)) {
+                                        copyStream(in, out, buf);
+                                    }
+                                    FileDigest obbDigest = writeStoredFile(tempObb, assetPath, zos, countingOut, buf);
+                                    legacySize = tempObb.length();
+                                    hashManifestLines.add(obbDigest.sha256Hex + " obb/" + legacyObbName);
+                                } finally {
+                                    tempObb.delete();
+                                }
+                            }
+                            bundledObbNames.add(legacyObbName);
+                            bundledObbSizes.put(legacyObbName, legacySize);
                         }
                     }
 
@@ -216,7 +246,7 @@ final class ApkExporter {
                         Arrays.sort(libs, (a, b) -> a.getName().compareTo(b.getName()));
                         for (File lib : libs) {
                             if (!lib.isFile()) continue;
-                            FileDigest d = writeStoredFile(lib, "assets/bundled/lib/" + lib.getName(), zos, buf);
+                            FileDigest d = writeStoredFile(lib, "assets/bundled/lib/" + lib.getName(), zos, countingOut, buf);
                             libNames.add(lib.getName());
                             hashManifestLines.add(d.sha256Hex + " " + lib.getName());
                         }
@@ -230,14 +260,13 @@ final class ApkExporter {
                     String launcherClass = (record.launcherActivity != null && !record.launcherActivity.isEmpty())
                             ? record.launcherActivity
                             : "com.unity3d.player.UnityPlayerActivity";
-                    String appClass = (record.application != null && !record.application.isEmpty())
-                            ? record.application
-                            : android.app.Application.class.getName();
                     java.util.Properties props = new java.util.Properties();
                     props.setProperty("version", bundleVersion);
                     props.setProperty("package", record.packageName);
                     props.setProperty("launcher", launcherClass);
-                    props.setProperty("application", appClass);
+                    if (record.application != null && !record.application.isEmpty()) {
+                        props.setProperty("application", record.application);
+                    }
                     props.setProperty("versionName", versionName);
                     props.setProperty("versionCode", String.valueOf(longVer > 0 ? longVer : versionCode));
                     props.setProperty("targetSdk", String.valueOf(record.targetSdk > 0 ? record.targetSdk : 30));
@@ -248,7 +277,15 @@ final class ApkExporter {
                     props.setProperty("diagnostics", String.valueOf(record.diagnostics));
                     props.setProperty("unsafeFp", String.valueOf(record.unsafeFp));
                     props.setProperty("unityMt", String.valueOf(record.unityMt));
-                    props.setProperty("obbSize", String.valueOf(obbSize));
+                    if (!bundledObbNames.isEmpty()) {
+                        props.setProperty("obbs", String.join(",", bundledObbNames));
+                        for (String obbName : bundledObbNames) {
+                            Long obbSz = bundledObbSizes.get(obbName);
+                            if (obbSz != null && obbSz > 0) {
+                                props.setProperty("obbSize." + obbName, String.valueOf(obbSz));
+                            }
+                        }
+                    }
                     props.setProperty("libs", String.join(",", libNames));
                     ByteArrayOutputStream propsOut = new ByteArrayOutputStream();
                     try (java.io.OutputStreamWriter writer = new java.io.OutputStreamWriter(propsOut, StandardCharsets.UTF_8)) {
@@ -266,7 +303,7 @@ final class ApkExporter {
 
             if (progress != null) progress.onStage("Saving exported APK...");
             try (InputStream in = new BufferedInputStream(new FileInputStream(signedApk), IO_BUFFER_SIZE);
-                 OutputStream out = context.getContentResolver().openOutputStream(destinationUri)) {
+                 OutputStream out = context.getContentResolver().openOutputStream(destinationUri, "wt")) {
                 if (out == null) {
                     throw new IOException("Cannot open destination URI: " + destinationUri);
                 }
@@ -275,6 +312,22 @@ final class ApkExporter {
         } finally {
             PluginFiles.deleteRecursive(workDir);
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static long longVersionCode(PackageInfo info) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? info.getLongVersionCode()
+                : info.versionCode;
+    }
+
+    private static String rewriteObbPackageName(String name, String targetPackage) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(main|patch|extras)\\.([0-9]+)\\.(.+)\\.obb$").matcher(name);
+        if (m.matches() && targetPackage != null && !targetPackage.isEmpty()) {
+            return m.group(1) + "." + m.group(2) + "." + targetPackage + ".obb";
+        }
+        return name;
     }
 
     private static Map<String, byte[]> buildReplacementIcons(
@@ -395,7 +448,57 @@ final class ApkExporter {
         }
     }
 
-    private static FileDigest writeStoredFile(File file, String entryName, ZipOutputStream zos, byte[] buf)
+    /** Tracks exact byte count emitted by {@link ZipOutputStream} so STORED entries can be aligned. */
+    private static final class CountingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private long count;
+
+        CountingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        long bytesWritten() {
+            return count;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            delegate.write(b);
+            count++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            delegate.write(b, off, len);
+            count += len;
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+    }
+
+    private static void alignStoredEntry(
+            ZipOutputStream zos, CountingOutputStream counter, ZipEntry outEntry) throws IOException {
+        if (counter == null) return;
+        zos.flush();
+        String name = outEntry.getName();
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        int alignment = PluginFiles.zipStoredEntryAlignment(name);
+        int pad = PluginFiles.zipAlignmentPadding(counter.bytesWritten(), nameBytes.length, alignment);
+        if (pad > 0) {
+            outEntry.setExtra(new byte[pad]);
+        }
+    }
+
+    private static FileDigest writeStoredFile(
+            File file, String entryName, ZipOutputStream zos, CountingOutputStream counter, byte[] buf)
             throws IOException {
         CRC32 crc = new CRC32();
         MessageDigest sha = newSha256();
@@ -413,6 +516,7 @@ final class ApkExporter {
         outEntry.setSize(size);
         outEntry.setCompressedSize(size);
         outEntry.setCrc(crc.getValue());
+        alignStoredEntry(zos, counter, outEntry);
         zos.putNextEntry(outEntry);
         try (InputStream in = new BufferedInputStream(new FileInputStream(file), IO_BUFFER_SIZE)) {
             copyStream(in, zos, buf);
@@ -422,12 +526,14 @@ final class ApkExporter {
     }
 
     private static String copyStoredEntryWithSha(
-            ZipFile zf, ZipEntry srcEntry, String dstName, ZipOutputStream zos, byte[] buf) throws IOException {
+            ZipFile zf, ZipEntry srcEntry, String dstName, ZipOutputStream zos,
+            CountingOutputStream counter, byte[] buf) throws IOException {
         ZipEntry outEntry = new ZipEntry(dstName);
         outEntry.setMethod(ZipEntry.STORED);
         outEntry.setSize(srcEntry.getSize());
         outEntry.setCompressedSize(srcEntry.getSize());
         outEntry.setCrc(srcEntry.getCrc());
+        alignStoredEntry(zos, counter, outEntry);
         zos.putNextEntry(outEntry);
         MessageDigest sha = newSha256();
         try (InputStream in = zf.getInputStream(srcEntry)) {
@@ -442,12 +548,13 @@ final class ApkExporter {
     }
 
     private static void copyStoredEntry(
-            ZipFile zf, ZipEntry srcEntry, String dstName, ZipOutputStream zos, byte[] buf) throws IOException {
+            ZipFile zf, ZipEntry srcEntry, String dstName, ZipOutputStream zos,
+            CountingOutputStream counter, byte[] buf) throws IOException {
         long size = srcEntry.getSize();
         long crc = srcEntry.getCrc();
         if (size < 0 || crc < 0) {
             byte[] data = readZipEntryBytes(zf, srcEntry, 64 << 20);
-            writeStoredBytes(zos, dstName, data);
+            writeStoredBytes(zos, counter, dstName, data);
             return;
         }
         ZipEntry outEntry = new ZipEntry(dstName);
@@ -455,6 +562,7 @@ final class ApkExporter {
         outEntry.setSize(size);
         outEntry.setCompressedSize(size);
         outEntry.setCrc(crc);
+        alignStoredEntry(zos, counter, outEntry);
         zos.putNextEntry(outEntry);
         try (InputStream in = zf.getInputStream(srcEntry)) {
             copyStream(in, zos, buf);
@@ -473,7 +581,8 @@ final class ApkExporter {
         zos.closeEntry();
     }
 
-    private static void writeStoredBytes(ZipOutputStream zos, String name, byte[] data) throws IOException {
+    private static void writeStoredBytes(
+            ZipOutputStream zos, CountingOutputStream counter, String name, byte[] data) throws IOException {
         CRC32 crc = new CRC32();
         crc.update(data);
         ZipEntry outEntry = new ZipEntry(name);
@@ -481,6 +590,7 @@ final class ApkExporter {
         outEntry.setSize(data.length);
         outEntry.setCompressedSize(data.length);
         outEntry.setCrc(crc.getValue());
+        alignStoredEntry(zos, counter, outEntry);
         zos.putNextEntry(outEntry);
         zos.write(data);
         zos.closeEntry();

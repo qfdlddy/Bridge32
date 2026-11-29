@@ -46,7 +46,13 @@ public:
     // sees a normal error instead of a crash.
     static constexpr std::uint32_t kSuccess = 0;
     static constexpr std::uint32_t kParameterInvalid = 2;
+    static constexpr std::uint32_t kBufferInsufficient = 0x07;
     static constexpr std::uint32_t kFeatureUnsupported = 0x0c;
+
+    // True when backed by a real-time platform audio mixer where HostOpenSl should decouple the
+    // platform RT callback from guest JIT execution via a lock-free PCM ring buffer and async pump.
+    // Synchronous unit-test mocks leave this false so deterministic callback tests remain exact.
+    virtual bool supports_async_decoupling() const { return false; }
 
     // SLDataFormat_PCM: pointer-free, so a guest struct is copied field by field.
     struct PcmFormat {

@@ -231,7 +231,10 @@ JNIEXPORT jint JNICALL Java_com_zettabridge_core_ZBridge_onProxyLoaded(JNIEnv* e
 JNIEXPORT jboolean JNICALL Java_com_zettabridge_core_ZBridge_onNativeActivityCreated(
     JNIEnv* env, jclass, jlong activity, jlong saved_state, jlong saved_state_size, jstring proxy_path) {
     const std::optional<std::string> path = to_string(env, proxy_path);
-    if (!path) return JNI_FALSE;
+    if (!path) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return JNI_FALSE;
+    }
     const bool ok = zb::GuestJniRuntime::get(env).proxies().on_native_activity_created(
         to_env(env), static_cast<std::uint64_t>(activity), static_cast<std::uint64_t>(saved_state),
         static_cast<std::uint64_t>(saved_state_size), *path);
@@ -309,13 +312,16 @@ JNIEXPORT jstring JNICALL Java_com_zettabridge_core_ZBridge_fixGuestLibrary(JNIE
 JNIEXPORT jobjectArray JNICALL Java_com_zettabridge_core_ZBridge_missingGuestSymbols(
         JNIEnv* env, jclass, jstring lib_dir, jstring guest_lib_dir, jstring sysroot_lib_dir) {
     const std::optional<std::string> libs = to_string(env, lib_dir);
+    if (env->ExceptionCheck()) return nullptr;
     if (!libs) {
         throw_new(env, "java/lang/NullPointerException", "libDir");
         return nullptr;
     }
     std::vector<std::string> providers;
     if (const auto guest = to_string(env, guest_lib_dir)) providers.push_back(*guest);
+    if (env->ExceptionCheck()) return nullptr;
     if (const auto sysroot = to_string(env, sysroot_lib_dir)) providers.push_back(*sysroot);
+    if (env->ExceptionCheck()) return nullptr;
 
     const zb::GuestSymbolPrecheck check = zb::precheck_guest_libraries(*libs, providers);
     jclass string_class = env->FindClass("java/lang/String");

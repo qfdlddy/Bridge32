@@ -9,6 +9,7 @@
 namespace zb {
 
 class Process;
+class GuestThread;
 
 // Hang diagnostics: a guest that stops making progress (gray screen, no crash) leaves nothing
 // in the crash report, because nothing crashed. This records, per guest thread, the last thing
@@ -26,7 +27,8 @@ enum class ThreadActivityKind : std::uint8_t {
 // call (`id` = host-call index). Lock-free, allocation-free, safe from any thread: called on
 // every syscall and every host call, so it must stay cheap.
 #if defined(ZB_NO_TELEMETRY)
-inline void record_thread_activity(std::int32_t, ThreadActivityKind, std::uint32_t) {}
+inline void record_thread_activity(std::int32_t, ThreadActivityKind, std::uint32_t, std::uint32_t = 0,
+                                   std::uint32_t = 0) {}
 inline void record_thread_activity_done(std::int32_t) {}
 inline void release_thread_activity(std::int32_t) {}
 inline void record_render_thread(std::int32_t) {}
@@ -35,7 +37,13 @@ inline void record_render_thread(std::int32_t) {}
 // guest is still drawing, and it is reported even when idle workers fill the general list.
 void record_render_thread(std::int32_t host_tid);
 
-void record_thread_activity(std::int32_t tid, ThreadActivityKind kind, std::uint32_t id);
+// Records that guest thread `tid` just performed a syscall (`id` = syscall number) or a host
+// call (`id` = host-call index). `pc` is the guest address of that call site, which is the only
+// thing that names where a guest that never leaves translated code is spinning: the register
+// snapshot of such a thread is stale, so without this a stuck spinner shows `pc=0`. `caller` is
+// the return address that entered the call, which names the function that made it.
+void record_thread_activity(std::int32_t tid, ThreadActivityKind kind, std::uint32_t id,
+                            std::uint32_t pc = 0, std::uint32_t caller = 0);
 
 // The host call recorded last for this thread has returned. A thread whose last recorded event is
 // still in progress is blocked inside our own code, which reads very differently from a guest
@@ -93,11 +101,19 @@ struct ThreadActivitySample {
     // sample and the short form of the image it falls in ("libunity.so+0x1a2b3"). A thread that
     // blocks inside a syscall would otherwise only ever be described as that syscall.
     std::uint32_t pc = 0;
+    // The return address that entered the last syscall or host call, which names the function
+    // that made it even when `pc` only points at a libc wrapper.
+    std::uint32_t caller = 0;
     std::string where;
 };
 
 // A snapshot of every guest thread slot touched so far.
 std::vector<ThreadActivitySample> snapshot_thread_activity();
+
+// The GuestThread that recorded activity for `tid`, or nullptr. A slot names a live object: the
+// tid is cleared (and this pointer dropped) before the thread is unlisted and freed. Used only
+// when the registered thread lists do not name the host thread that is running guest code.
+GuestThread* activity_thread(std::int32_t tid);
 
 // snapshot_thread_activity() plus the live guest PC of every thread that is still a guest thread.
 std::vector<ThreadActivitySample> snapshot_thread_activity_with_pc(Process& process);
@@ -153,6 +169,11 @@ public:
     // history; the watch-current line is kept up to date on every pass regardless of that budget.
     bool sample(Clock::time_point now);
 
+    // True when the last sample found at least one thread that stopped advancing. The history
+    // budget can be spent long before a freeze starts, so the caller uses this to keep dumping
+    // guest stacks for a stuck run anyway.
+    bool has_stuck() const { return stuck_now_; }
+
     // Runs sample() every kInterval, forever, on the calling thread.
     [[noreturn]] void run_forever();
 
@@ -187,16 +208,20 @@ private:
     std::string last_current_identity_;
     Clock::time_point current_written_at_{};
     bool current_written_ = false;
+    bool stuck_now_ = false;
 };
 
-// Starts the watchdog on a detached background thread, once per process. GuestJniEngine calls
-// this when the runtime starts; the runtime is process-lifetime, so there is no shutdown path.
-// With a process, each sample also records every guest thread's PC and a short stack chain
-// ("stack-<tid>" notes), which is what names the caller of a thread blocked inside a syscall.
+// Starts the watchdog on a background thread, once per process. GuestJniEngine calls this when
+// the runtime starts; stop_hang_watchdog() joins and shuts it down (called from Process::~Process()
+// when started for that Process). With a process, each sample also records every guest thread's PC
+// and a short stack chain ("stack-<tid>" notes), which is what names the caller of a thread blocked
+// inside a syscall.
 #if defined(ZB_NO_TELEMETRY)
 inline void start_hang_watchdog(Process* = nullptr) {}
+inline void stop_hang_watchdog(Process* = nullptr) {}
 #else
 void start_hang_watchdog(Process* process = nullptr);
+void stop_hang_watchdog(Process* process = nullptr);
 #endif
 
 }  // namespace zb

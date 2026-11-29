@@ -21,9 +21,23 @@ namespace zb {
 
 // EGL_NONE terminates every EGL attribute list.
 inline constexpr EGLint kEglNone = 0x3038;
+inline constexpr EGLint kEglBadConfig = 0x3005;
+inline constexpr EGLint kEglBadMatch = 0x3009;
 inline constexpr EGLint kEglBadNativeWindow = 0x300b;
 inline constexpr EGLint kEglBadAlloc = 0x3003;
 inline constexpr EGLint kEglBadAccess = 0x3002;
+
+// Process-wide EGL share-group tracking used by HostGl to isolate buffer mappings, EBO shadows,
+// and buffer size tables across unshared contexts while sharing them across shared contexts.
+std::uint64_t egl_share_group_for(std::uintptr_t egl_ctx);
+// Monotonically incremented whenever the process-wide EGL share-group map changes
+// (context creation or destruction), allowing per-thread share-group caches to validate
+// with one acquire atomic load instead of locking EglShareRegistry::mutex.
+std::uint64_t egl_share_group_epoch();
+bool egl_forget_context_share_group(std::uintptr_t egl_ctx, std::uint64_t& share_group_out,
+                                    bool& group_empty_out);
+// Returns the EGLContext last made current on the calling host thread via HostEgl, or 0 if none.
+std::uintptr_t egl_thread_bound_context();
 
 // The four EGL object classes that cross to the guest as 32-bit handles. The class picks the
 // EGL_BAD_* error an unknown or mistyped handle is rejected with; it cannot come from the C++
@@ -151,8 +165,34 @@ public:
     const void* window_for(std::uint32_t handle) const {
         return windows_ ? windows_(handle) : nullptr;
     }
+
+    // The OpenGL ES version a successfully created context asked for through
+    // EGL_CONTEXT_CLIENT_VERSION / EGL_CONTEXT_MINOR_VERSION. HostGl uses the highest one ever
+    // seen as the floor of the version it reports: the bridge clamps the driver's version down to
+    // what it serves, but never below what the guest's own context supports. It is process-wide,
+    // not per context, because the driver's capability does not vary by context and a guest asks
+    // about the device: Unity 5.3 compares 10 * major + minor against 30 and exits with
+    // "GPU not supported" when a 3.1 build is told 3.0 on any of its contexts.
+    void note_client_version(const void* context, int major, int minor);
+    void forget_client_version(const void* context);
+    std::optional<std::pair<int, int>> client_version_of(const void* context) const;
+    std::optional<std::pair<int, int>> max_client_version() const;
+
+    void note_context_created(const void* display, const void* context, std::uint32_t handle,
+                              const void* share_context);
+    void note_surface_created(const void* display, const void* surface, std::uint32_t handle);
+    void note_surface_destroyed(const void* display, const void* surface);
+    void note_context_destroyed(const void* display, const void* context);
+    void note_context_made_current(const void* context);
+    void forget_display_objects(const void* display);
+
     std::uint32_t stub_address(const std::string& name);
     std::optional<std::uint32_t> allocate_guest(std::size_t size);
+    std::optional<std::uint32_t> cached_query_string(std::uint32_t display_handle, EGLint name) const;
+    void cache_query_string(std::uint32_t display_handle, EGLint name, std::uint32_t address);
+    std::optional<std::uint32_t> interned_query_string(const std::string& text) const;
+    void remember_query_string(const std::string& text, std::uint32_t address);
+    void clear_query_strings(std::uint32_t display_handle);
 
 private:
     bool dispatch(Call& call);  // core/src/gen/egl_dispatch.inc
@@ -164,10 +204,18 @@ private:
     StubResolver stubs_;
     GlobalHandles objects_{HandleKind::Global};
     mutable std::mutex mutex_;
+    mutable std::mutex version_mutex_;
+    std::unordered_map<const void*, std::pair<int, int>> client_versions_;
+    std::optional<std::pair<int, int>> max_client_version_;
     std::unordered_map<const void*, std::uint32_t> by_value_;
     std::unordered_map<std::uint32_t, EglObject> kinds_;
+    std::unordered_map<std::uint64_t, std::uint32_t> query_string_cache_;
+    std::unordered_map<std::string, std::uint32_t> query_string_pool_;
+    std::unordered_map<const void*, std::unordered_map<const void*, std::uint32_t>> display_contexts_;
+    std::unordered_map<const void*, std::unordered_map<const void*, std::uint32_t>> display_surfaces_;
     std::uint32_t libegl_ = 0;
     std::uint32_t libgles_ = 0;
+    std::uint32_t libgles1_ = 0;
 };
 
 }  // namespace zb

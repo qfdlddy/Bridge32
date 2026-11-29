@@ -23,7 +23,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.zettabridge.launcher"
+        applicationId = "com.bridge32.launcher"
         minSdk = 26
         targetSdk = 35
         versionCode = 2
@@ -40,7 +40,6 @@ android {
         create("launcher") {
             dimension = "mode"
             buildConfigField("boolean", "STANDALONE_MODE", "false")
-            buildConfigField("boolean", "DISABLE_DIAGNOSTICS", "false")
         }
     }
 
@@ -55,13 +54,24 @@ android {
                 storePassword = signingProps.getProperty("storePassword")
                 keyAlias = signingProps.getProperty("keyAlias")
                 keyPassword = signingProps.getProperty("keyPassword")
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
     buildTypes {
+        debug {
+            // Every diagnostic stays compiled in and reachable: this is the bring-up build.
+            buildConfigField("boolean", "DISABLE_DIAGNOSTICS", "false")
+        }
         release {
             isDebuggable = false
             isMinifyEnabled = false
+            // The shipped build drops the launcher-side diagnostics; the core is built with
+            // ZB_DISABLE_TELEMETRY (gl census, frame probe, watchdog sampling, logging) by
+            // tools/build_release_core.sh, whose output is the bundle this type consumes.
+            buildConfigField("boolean", "DISABLE_DIAGNOSTICS", "true")
             signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else null
         }
     }
@@ -70,9 +80,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     sourceSets {
-        getByName("launcher") {
+        // Each build type consumes its own bundle so the native core matches the Java flags:
+        // build/launcher is the diagnostic tree (tools/make_launcher_bundle.sh) and
+        // build/launcher-release is the telemetry-free tree (tools/build_release_core.sh).
+        getByName("debug") {
             assets.srcDir(rootProject.file("../../build/launcher/assets"))
             jniLibs.srcDir(rootProject.file("../../build/launcher/jniLibs"))
+        }
+        getByName("release") {
+            assets.srcDir(rootProject.file("../../build/launcher-release/assets"))
+            jniLibs.srcDir(rootProject.file("../../build/launcher-release/jniLibs"))
         }
     }
 }

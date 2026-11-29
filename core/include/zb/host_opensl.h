@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -49,6 +50,9 @@ public:
 
     // Serves ZB_OPENSL_HC_* indices (579-594); false for any other index.
     bool handle_host_call(std::uint32_t index, GuestThread& thread);
+    // Synchronous in-JIT fast path for hot RT audio buffer-queue calls (Enqueue, Queue::GetState)
+    // that never allocate guest memory, block on guest code, or invoke call_on_current.
+    bool handle_fast_host_call(std::uint32_t index, GuestThread& thread);
 
     // True once slCreateEngine has run, i.e. the vtable address is known.
     bool ready() const;
@@ -68,12 +72,50 @@ private:
         ObjectInterface = 10,
     };
 
+    struct DecoupledStream;
+
     // One OpenSL object (engine, output mix, audio player). Interfaces are entries in
     // `interfaces`, keyed by the Kind of the interface object the guest holds.
     struct Entry {
+        Kind kind = Kind::EngineObject;
         void* object = nullptr;
+        bool destroying = false;
+        std::uint32_t in_flight = 0;
         std::unordered_map<std::uint32_t, void*> interfaces;
         std::vector<std::uint32_t> guest_structs;
+        std::shared_ptr<DecoupledStream> decoupled;
+    };
+
+    // Keeps an Entry's underlying host OpenSL object alive across an interface call so a
+    // concurrent Destroy waits until in_flight == 0 before calling backend_.destroy().
+    class InFlightGuard {
+    public:
+        InFlightGuard() = default;
+        InFlightGuard(HostOpenSl* host, std::shared_ptr<Entry> entry)
+            : host_(host), entry_(std::move(entry)) {}
+        ~InFlightGuard() { reset(); }
+        InFlightGuard(const InFlightGuard&) = delete;
+        InFlightGuard& operator=(const InFlightGuard&) = delete;
+        InFlightGuard(InFlightGuard&& other) noexcept
+            : host_(other.host_), entry_(std::move(other.entry_)) {
+            other.host_ = nullptr;
+        }
+        InFlightGuard& operator=(InFlightGuard&& other) noexcept {
+            if (this != &other) {
+                reset();
+                host_ = other.host_;
+                entry_ = std::move(other.entry_);
+                other.host_ = nullptr;
+            }
+            return *this;
+        }
+        void reset();
+        Entry* get() const { return entry_.get(); }
+        explicit operator bool() const { return entry_ != nullptr; }
+
+    private:
+        HostOpenSl* host_ = nullptr;
+        std::shared_ptr<Entry> entry_;
     };
 
     struct CallbackContext {
@@ -114,6 +156,7 @@ private:
 
     std::optional<std::uint32_t> allocate_guest(std::size_t size);
     void free_guest(std::uint32_t address);
+    bool is_known_vtable(std::uint32_t vtable) const;
     // Reads the {vtable, handle, kind} struct the guest points at.
     bool read_guest_struct(std::uint32_t address, std::uint32_t& handle, Kind& kind);
     // Allocates and fills a new guest struct for `handle`.
@@ -124,9 +167,31 @@ private:
     // Reads a guest struct of `words` 32-bit words into `out`; false if unreadable.
     bool read_words(std::uint32_t address, std::uint32_t* out, std::size_t words);
 
-    bool register_queue_callback(Call& call, std::uint32_t handle, std::uint32_t queue_struct);
+    InFlightGuard acquire_object(std::uint32_t handle, void*& object_out);
+    InFlightGuard acquire_interface(std::uint32_t handle, Kind interface_kind, void*& interface_out);
+
+    bool register_queue_callback(Call& call, void* queue, std::uint32_t queue_struct);
     void drop_queue_callback(std::uint32_t queue_struct);
     static void buffer_callback(void* context);
+    static void decoupled_rt_callback(void* context);
+
+    bool should_decouple_player(const OpenSlBackend::PcmFormat& pcm) const;
+    void stop_decoupled_stream(const std::shared_ptr<DecoupledStream>& stream);
+    void note_decoupled_status(const DecoupledStream& stream);
+    std::uint32_t decoupled_enqueue(const std::shared_ptr<DecoupledStream>& stream,
+                                    const std::uint8_t* data, std::uint32_t size);
+    std::uint32_t decoupled_clear(const std::shared_ptr<DecoupledStream>& stream, void* real_queue);
+    void decoupled_get_state(const std::shared_ptr<DecoupledStream>& stream, std::uint32_t& count,
+                             std::uint32_t& index);
+    std::uint32_t decoupled_register_callback(const std::shared_ptr<DecoupledStream>& stream,
+                                              void* real_queue, std::uint32_t queue_struct,
+                                              std::uint32_t guest_callback,
+                                              std::uint32_t guest_context);
+    std::uint32_t decoupled_set_play_state(const std::shared_ptr<DecoupledStream>& stream,
+                                           void* real_play, std::uint32_t state);
+    GuestResult invoke_guest_with_carrier(std::unique_ptr<LibraryRuntime::Carrier>& carrier,
+                                          std::uint32_t function, std::uint32_t a0,
+                                          std::uint32_t a1);
 
     GuestResult invoke_guest(std::uint32_t function, std::uint32_t a0, std::uint32_t a1);
     void note_failure(const char* operation, std::uint32_t result);
@@ -154,24 +219,23 @@ private:
     GuestInvoker invoker_;
 
     mutable std::mutex mutex_;
+    std::condition_variable destroy_cv_;
     // Every vtable this bridge has accepted. The guest stub library can be loaded again after a
     // full teardown (FMOD does exactly that when the audio route changes), and a second load
     // relocates the table, so the address is not a stable identity across engine lifetimes.
     // `vtable_` is the most recently accepted one, written into new guest structs.
     static constexpr std::size_t kMaxVtables = 4;
-    std::uint32_t vtables_[kMaxVtables] = {};
-    std::size_t vtable_count_ = 0;
+    std::atomic<std::uint32_t> vtables_[kMaxVtables]{};
+    std::atomic<std::size_t> vtable_count_{0};
     std::uint32_t vtable_ = 0;
     std::uint32_t next_handle_ = 1;
-    std::unordered_map<std::uint32_t, Entry> objects_;
+    std::unordered_map<std::uint32_t, std::shared_ptr<Entry>> objects_;
     // Keyed by the guest queue struct address, so a fired callback finds its registration.
     std::unordered_map<std::uint32_t, std::shared_ptr<CallbackContext>> callbacks_;
     // Retired contexts remain alive until HostOpenSl destruction so buffer_callback can read
     // context->active lock-free without acquiring mutex_ on the RT audio thread.
     std::vector<std::shared_ptr<CallbackContext>> retired_callbacks_;
-    std::size_t active_queue_objects_ = 0;
-    std::atomic<std::uint32_t> fast_queue_handle_{0};
-    std::atomic<void*> fast_queue_ptr_{nullptr};
+    std::vector<std::shared_ptr<DecoupledStream>> retired_decoupled_;
 
     // Bounded diagnostics: the device log is the only place a missing sound card shows up.
     std::atomic<bool> logged_engine_{false};

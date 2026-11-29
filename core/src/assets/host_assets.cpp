@@ -20,6 +20,20 @@ namespace {
 
 constexpr std::uint64_t kMaxFilenameLength = 4096;
 
+// Remaining AAsset* host-call indices in the 142-159 range (from core/src/gen/hostcalls.inc)
+// that are not implemented by AssetBackend and must return ABI-correct failure values rather than
+// falling through to the default unhandled r0 = 0 path.
+constexpr std::uint32_t kAssetHcAAssetDirClose = 142u;
+constexpr std::uint32_t kAssetHcAAssetDirGetNextFileName = 143u;
+constexpr std::uint32_t kAssetHcAAssetDirRewind = 144u;
+constexpr std::uint32_t kAssetHcAAssetManagerOpenDir = 147u;
+constexpr std::uint32_t kAssetHcAAssetGetRemainingLength = 152u;
+constexpr std::uint32_t kAssetHcAAssetGetRemainingLength64 = 153u;
+constexpr std::uint32_t kAssetHcAAssetIsAllocated = 154u;
+constexpr std::uint32_t kAssetHcAAssetOpenFileDescriptor64 = 156u;
+constexpr std::uint32_t kAssetHcAAssetSeek = 158u;
+constexpr std::uint32_t kAssetHcAAssetSeek64 = 159u;
+
 // Reads a NUL-terminated guest string, page by page like HostJni::Impl::read_string. ok is false
 // for an unreadable address or a string longer than kMaxFilenameLength.
 std::string read_guest_string(GuestMemory& memory, std::uint32_t address, bool& ok) {
@@ -53,12 +67,44 @@ std::uint64_t HostAssets::require_asset(std::uint32_t handle) const {
     return assets_.get(handle).value_or(0);
 }
 
-std::uint32_t HostAssets::asset_buffer(std::uint32_t asset_handle, std::uint64_t asset) {
+std::uint32_t HostAssets::asset_buffer(std::uint32_t asset_handle) {
+    std::uint64_t asset = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closing_assets_.count(asset_handle) != 0) return 0;
+        const std::optional<std::uint64_t> live = assets_.get(asset_handle);
+        if (!live || *live == 0) return 0;
         const auto cached = asset_buffers_.find(asset_handle);
         if (cached != asset_buffers_.end()) return cached->second.guest_addr;
+        asset = *live;
+        ++in_flight_buffers_[asset_handle];
     }
+
+    auto unpin_locked = [&]() {
+        const auto it = in_flight_buffers_.find(asset_handle);
+        if (it != in_flight_buffers_.end()) {
+            if (--it->second == 0) {
+                in_flight_buffers_.erase(it);
+                buffer_cv_.notify_all();
+            }
+        }
+    };
+    struct PinGuard {
+        HostAssets* self;
+        std::uint32_t handle;
+        bool active = true;
+        ~PinGuard() {
+            if (!active) return;
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            const auto it = self->in_flight_buffers_.find(handle);
+            if (it != self->in_flight_buffers_.end()) {
+                if (--it->second == 0) {
+                    self->in_flight_buffers_.erase(it);
+                    self->buffer_cv_.notify_all();
+                }
+            }
+        }
+    } pin_guard{this, asset_handle, true};
 
     const std::int64_t length = backend_.length(asset);
     const void* host = backend_.buffer(asset);
@@ -98,17 +144,26 @@ std::uint32_t HostAssets::asset_buffer(std::uint32_t asset_handle, std::uint64_t
     bool discard = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto existing = asset_buffers_.find(asset_handle);
-        if (existing != asset_buffers_.end()) {
-            result_addr = existing->second.guest_addr;
+        const bool still_live =
+            closing_assets_.count(asset_handle) == 0 && assets_.get(asset_handle).value_or(0) != 0;
+        if (!still_live) {
             discard = true;
-        } else if (size > kMaxBufferedBytes || buffered_bytes_ + size > kMaxBufferedBytes) {
-            discard = true;
+            result_addr = 0;
         } else {
-            asset_buffers_.emplace(asset_handle, BufferedAsset{guest_addr, size});
-            buffered_bytes_ += size;
-            result_addr = guest_addr;
+            const auto existing = asset_buffers_.find(asset_handle);
+            if (existing != asset_buffers_.end()) {
+                result_addr = existing->second.guest_addr;
+                discard = true;
+            } else if (size > kMaxBufferedBytes || buffered_bytes_ + size > kMaxBufferedBytes) {
+                discard = true;
+            } else {
+                asset_buffers_.emplace(asset_handle, BufferedAsset{guest_addr, size});
+                buffered_bytes_ += size;
+                result_addr = guest_addr;
+            }
         }
+        unpin_locked();
+        pin_guard.active = false;
     }
     if (discard) {
         GuestCall free_args;
@@ -220,15 +275,23 @@ bool HostAssets::handle_host_call(std::uint32_t index, GuestThread& thread) {
     }
     case ZB_ASSET_HC_AAsset_close: {
         const std::uint32_t handle = regs[0];
-        const std::optional<std::uint64_t> asset = assets_.remove(handle);
+        std::optional<std::uint64_t> asset;
         std::uint32_t guest_buf = 0;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto buf_it = asset_buffers_.find(handle);
-            if (buf_it != asset_buffers_.end()) {
-                guest_buf = buf_it->second.guest_addr;
-                if (buffered_bytes_ >= buf_it->second.size) buffered_bytes_ -= buf_it->second.size;
-                asset_buffers_.erase(buf_it);
+            std::unique_lock<std::mutex> lock(mutex_);
+            asset = assets_.remove(handle);
+            if (asset) {
+                closing_assets_.insert(handle);
+                buffer_cv_.wait(lock, [&] {
+                    return in_flight_buffers_.find(handle) == in_flight_buffers_.end();
+                });
+                const auto buf_it = asset_buffers_.find(handle);
+                if (buf_it != asset_buffers_.end()) {
+                    guest_buf = buf_it->second.guest_addr;
+                    if (buffered_bytes_ >= buf_it->second.size) buffered_bytes_ -= buf_it->second.size;
+                    asset_buffers_.erase(buf_it);
+                }
+                closing_assets_.erase(handle);
             }
         }
         if (guest_buf != 0) {
@@ -244,10 +307,9 @@ bool HostAssets::handle_host_call(std::uint32_t index, GuestThread& thread) {
         const std::uint64_t asset = require_asset(regs[0]);
         std::int64_t length = asset != 0 ? backend_.length(asset) : -1;
         if (length > std::numeric_limits<std::int32_t>::max()) {
-            if (!logged_overflow_) {
+            if (!logged_overflow_.exchange(true, std::memory_order_relaxed)) {
                 log("AAsset_getLength: asset length %lld exceeds INT32_MAX; returning -1",
                     static_cast<long long>(length));
-                logged_overflow_ = true;
             }
             length = -1;
         }
@@ -281,9 +343,7 @@ bool HostAssets::handle_host_call(std::uint32_t index, GuestThread& thread) {
         return true;
     }
     case ZB_ASSET_HC_AAsset_getBuffer: {
-        const std::uint32_t handle = regs[0];
-        const std::uint64_t asset = require_asset(handle);
-        regs[0] = asset != 0 ? asset_buffer(handle, asset) : 0;
+        regs[0] = asset_buffer(regs[0]);
         return true;
     }
     case ZB_ASSET_HC_AAsset_openFileDescriptor: {
@@ -314,6 +374,25 @@ bool HostAssets::handle_host_call(std::uint32_t index, GuestThread& thread) {
         regs[0] = static_cast<std::uint32_t>(fd);
         return true;
     }
+    case kAssetHcAAssetOpenFileDescriptor64:
+    case kAssetHcAAssetSeek:
+    case kAssetHcAAssetGetRemainingLength:
+        regs[0] = 0xFFFFFFFFu;
+        regs[1] = 0;
+        return true;
+    case kAssetHcAAssetSeek64:
+    case kAssetHcAAssetGetRemainingLength64:
+        regs[0] = 0xFFFFFFFFu;
+        regs[1] = 0xFFFFFFFFu;
+        return true;
+    case kAssetHcAAssetManagerOpenDir:
+    case kAssetHcAAssetDirGetNextFileName:
+    case kAssetHcAAssetIsAllocated:
+    case kAssetHcAAssetDirRewind:
+    case kAssetHcAAssetDirClose:
+        regs[0] = 0;
+        regs[1] = 0;
+        return true;
     default:
         return false;
     }

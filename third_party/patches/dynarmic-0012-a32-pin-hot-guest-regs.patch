@@ -1,0 +1,38 @@
+From: ZettaBridge Optimization
+Subject: [PATCH] backend/arm64: pin hot A32 guest GPRs in fixed callee-saved host registers
+
+Pin the hottest ARM32 guest GPRs across basic blocks in AAPCS64 callee-saved
+host registers to eliminate per-block A32JitState::regs memory round-trips and
+cross-block store-to-load forwarding stalls:
+
+- r0 -> W19, r1 -> W20, r2 -> W21, r3 -> W22, sp (r13) -> W23
+- lr (r14) -> W24 (reusing Xpagetable when page_table == nullptr)
+- r4 -> W26 (reusing Xticks when !enable_cycle_counting)
+- r15 (PC) is never pinned.
+
+1. Add A32::UserConfig::pin_hot_guest_regs (default true; disabled if
+   very_verbose_debugging_output is set) and EmitConfig::a32_pinned_gprs.
+2. Exclude pinned host GPR indices from RegAlloc's gpr_order in EmitArm64.
+3. Add RegAlloc::DefineAsPinnedGpr, IsInGpr, EvictPinnedGpr, SpillPinnedGprs:
+   - A32GetRegister on a pinned register binds directly to the fixed host
+     register with 0 instructions emitted.
+   - A32SetRegister on a pinned register evicts any still-live alias of the
+     previous value and emits MOV Wpin, Wval / MOV Wpin, #imm (or 0 insns
+     for a self-write); non-pinned immediate writes use WZR/Wscratch0 without
+     consuming a GPR.
+4. Load pinned registers via paired LDP/LDR on run_code/step_code entry (using
+   Xscratch2 for entry_point) and store back via paired STP/STR at the top of
+   return_from_run_code.
+5. Spill live pinned aliases and flush/reload pinned registers around callbacks
+   that may read or mutate A32JitState::regs (CallSVC, ExceptionRaised, ISB,
+   Coprocessor callbacks, CallHostFunction).
+---
+ src/dynarmic/interface/A32/config.h                      |  4 ++
+ src/dynarmic/backend/arm64/a32_address_space.cpp         | 34 +++++++++++-
+ src/dynarmic/backend/arm64/emit_arm64.h                  |  6 +++
+ src/dynarmic/backend/arm64/emit_arm64.cpp                | 15 +++++-
+ src/dynarmic/backend/arm64/emit_arm64_a32.cpp            | 84 +++++++++++++++++++++++++++----
+ src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp|  4 ++
+ src/dynarmic/backend/arm64/reg_alloc.h                   |  4 ++
+ src/dynarmic/backend/arm64/reg_alloc.cpp                 | 41 +++++++++++++++
+ 8 files changed, 182 insertions(+), 10 deletions(-)

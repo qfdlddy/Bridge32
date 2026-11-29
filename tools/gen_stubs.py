@@ -74,6 +74,42 @@ def gles_ext_names():
     return names
 
 
+# GLES 3.1 program-interface queries, curated rather than the whole 3.1 core surface.
+#
+# libunity.so (Unity 5.3.6f1) resolves its GL entry points with dlsym against the guest
+# libGLESv2 and stores them in a fixed 80-slot table; a slot the library does not export stays
+# NULL and the engine calls it without a check. On a device whose driver reports ES 3.2 the
+# engine also marks itself compute-capable, and WitchSpring 2 then reaches
+#   glGetProgramInterfaceiv(program, GL_ATOMIC_COUNTER_BUFFER, GL_ACTIVE_RESOURCES, &count)
+# at slot 64 (libunity.so+0x4b0a48 is the `blx r7` with r7 = 0). The real driver can answer
+# that query - it is the ES 3.1 API, not an emulation - and the count it returns is then used
+# as a loop bound, so a program with no atomic counter buffers ends the branch immediately.
+# The other two are the rest of that branch: they are only called for a nonzero count, and
+# exporting them keeps a shader that does use atomic counters from hitting a NULL slot.
+#
+# Appended as a new libGLESv2 entry at the END of LIBRARIES: every established host-call index
+# keeps its value and these get the next free block.
+GLES31_NAMES = [
+    "glGetProgramInterfaceiv",
+    "glGetProgramResourceName",
+    "glGetProgramResourceiv",
+]
+
+
+def gles31_names():
+    """The curated GLES 3.1 names, checked against the NDK's GLES3/gl31.h."""
+    text = open(os.path.join(INCLUDE, "GLES3", "gl31.h")).read()
+    declared = set(re.findall(r"GL_APICALL\s+[^;]*?GL_APIENTRY\s+(gl\w+)\s*\(", text))
+    missing = [name for name in GLES31_NAMES if name not in declared]
+    if missing:
+        sys.exit("GLES31_NAMES not declared by GLES3/gl31.h: " + ", ".join(missing))
+    already = set(gles2_names()) | set(gles3_names()) | set(gles_ext_names())
+    repeated = [name for name in GLES31_NAMES if name in already]
+    if repeated:
+        sys.exit("GLES31_NAMES already exported by an earlier group: " + ", ".join(repeated))
+    return list(GLES31_NAMES)
+
+
 # GLES 1.x extension entry points, taken from the NDK's GLES/glext.h rather than from what one
 # game happens to import: Android links guests with BIND_NOW, so one unresolved name stops the
 # whole library from loading (Punch Quest and Topsoil both died on the framebuffer-object (OES)
@@ -319,22 +355,62 @@ CACHED_GLES_WRAPPERS = frozenset({
     "glVertexAttribIPointer",
     "glUniform1i",
     "glUniform2i",
+    "glUniform3i",
+    "glUniform4i",
+    "glUniform1iv",
+    "glUniform1f",
+    "glUniform2f",
+    "glUniform3f",
+    "glUniform4f",
     "glUniform1fv",
     "glUniform2fv",
     "glUniform3fv",
     "glUniform4fv",
+    "glUniformMatrix2fv",
     "glUniformMatrix3fv",
     "glUniformMatrix4fv",
     "glDrawElements",
     "glDrawArrays",
+    "glDrawArraysInstanced",
+    "glDrawElementsInstanced",
+    "glVertexAttribDivisor",
     "glClear",
     "glPolygonOffset",
+    "glBlendColor",
+    "glLineWidth",
     "glVertexAttrib4fv",
     "glInvalidateFramebuffer",
     "glBindSampler",
     "glBufferSubData",
     "glClearStencil",
     "glTexParameteri",
+    "glTexParameterf",
+})
+
+# GLES 1.1 entry points wrapped by guest/stubs/libGLESv1_CM_cache.c inside libGLESv1_CM.so.
+CACHED_GLES1_WRAPPERS = frozenset({
+    "glPushMatrix",
+    "glPopMatrix",
+    "glLoadIdentity",
+    "glMatrixMode",
+    "glMultMatrixf",
+    "glLoadMatrixf",
+    "glTranslatef",
+    "glScalef",
+    "glRotatef",
+    "glEnableClientState",
+    "glDisableClientState",
+    "glColor4f",
+    "glColor4ub",
+    "glClientActiveTexture",
+    "glVertexPointer",
+    "glColorPointer",
+    "glTexCoordPointer",
+    "glNormalPointer",
+    "glBindTexture",
+    "glEnable",
+    "glDisable",
+    "glClear",
 })
 
 
@@ -417,6 +493,10 @@ LIBRARIES = [
     # What eglGetProcAddress answers for a name this bridge does not implement, appended after
     # every established index (714). See unsupported_entry_names().
     ("libEGL", unsupported_entry_names),
+    # GLES 3.1 program-interface queries (gles31_names), after 714 for the same append-only
+    # reason: a guest that resolves one of these through dlsym must find a real entry point
+    # rather than a NULL slot it will call without checking.
+    ("libGLESv2", gles31_names),
 ]
 
 
@@ -481,7 +561,9 @@ def main():
                     ".Lzb_arg_%s:" % name,
                     "    .word %s - .Lzb_arg_%s_pc - 8" % (guest_data, name),
                 ]
-            sym = "__zb_svc_" + name if (lib == "libGLESv2" and name in CACHED_GLES_WRAPPERS) else name
+            wrapped = (lib == "libGLESv2" and name in CACHED_GLES_WRAPPERS) or (
+                lib == "libGLESv1_CM" and name in CACHED_GLES1_WRAPPERS)
+            sym = "__zb_svc_" + name if wrapped else name
             lines += [
                 ".global %s" % sym,
             ]

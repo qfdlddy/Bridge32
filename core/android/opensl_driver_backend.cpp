@@ -19,6 +19,19 @@ SLAndroidConfigurationItf as_config(void* value) {
 
 }  // namespace
 
+AndroidOpenSlBackend::~AndroidOpenSlBackend() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [queue_ptr, bridge] : bridges_) {
+        (void)queue_ptr;
+        if (bridge) bridge->active.store(false, std::memory_order_release);
+    }
+    for (auto& bridge : retired_) {
+        if (bridge) bridge->active.store(false, std::memory_order_release);
+    }
+    bridges_.clear();
+    retired_.clear();
+}
+
 bool AndroidOpenSlBackend::available() { return true; }
 
 std::uint32_t AndroidOpenSlBackend::create_engine(void** object) {
@@ -58,6 +71,8 @@ std::uint32_t AndroidOpenSlBackend::create_player(void* engine_interface, void* 
     SLDataLocator_OutputMix output = {SL_DATALOCATOR_OUTPUTMIX, mix};
     SLDataSink sink = {&output, nullptr};
 
+    // Request SL_IID_ANDROIDSIMPLEBUFFERQUEUE (also backs guest SL_IID_BUFFERQUEUE requests)
+    // and SL_IID_ANDROIDCONFIGURATION for playback stream-type configuration.
     const SLInterfaceID ids[2] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE, SL_IID_ANDROIDCONFIGURATION};
     const SLboolean required[2] = {SL_BOOLEAN_TRUE, SL_BOOLEAN_TRUE};
 
@@ -118,9 +133,10 @@ std::uint32_t AndroidOpenSlBackend::get_interface(void* object, Interface interf
         id = SL_IID_VOLUME;
         break;
     case Interface::BufferQueue:
-        id = SL_IID_BUFFERQUEUE;
-        break;
     case Interface::AndroidSimpleBufferQueue:
+        // create_player always constructs the player with SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE
+        // and SL_IID_ANDROIDSIMPLEBUFFERQUEUE, and all queue methods cast to
+        // SLAndroidSimpleBufferQueueItf. Map SL_IID_BUFFERQUEUE onto that interface directly.
         id = SL_IID_ANDROIDSIMPLEBUFFERQUEUE;
         break;
     case Interface::AndroidConfiguration:
@@ -191,11 +207,14 @@ std::uint32_t AndroidOpenSlBackend::set_buffer_callback(void* queue_interface,
 
     if (callback == nullptr) {
         const SLresult rc = (*queue)->RegisterCallback(queue, nullptr, nullptr);
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto existing = bridges_.find(queue_interface);
-        if (existing != bridges_.end()) {
-            retired_.push_back(std::move(existing->second));
-            bridges_.erase(existing);
+        if (rc == SL_RESULT_SUCCESS) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto existing = bridges_.find(queue_interface);
+            if (existing != bridges_.end()) {
+                existing->second->active.store(false, std::memory_order_release);
+                retired_.push_back(std::move(existing->second));
+                bridges_.erase(existing);
+            }
         }
         return rc;
     }
@@ -204,23 +223,30 @@ std::uint32_t AndroidOpenSlBackend::set_buffer_callback(void* queue_interface,
     bridge->callback = callback;
     bridge->context = context;
     CallbackBridge* raw = bridge.get();
-    {
+    // Register outside mutex_ so a callback that re-enters RegisterCallback cannot deadlock,
+    // and only replace/retire the previous bridge after RegisterCallback succeeds.
+    const SLresult rc = (*queue)->RegisterCallback(queue, &AndroidOpenSlBackend::buffer_trampoline, raw);
+    if (rc == SL_RESULT_SUCCESS) {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto existing = bridges_.find(queue_interface);
         if (existing != bridges_.end()) {
+            existing->second->active.store(false, std::memory_order_release);
             retired_.push_back(std::move(existing->second));
-            bridges_.erase(existing);
         }
         bridges_[queue_interface] = std::move(bridge);
+    } else {
+        bridge->active.store(false, std::memory_order_release);
     }
-    // Register outside mutex_ so a callback that re-enters RegisterCallback cannot deadlock.
-    return (*queue)->RegisterCallback(queue, &AndroidOpenSlBackend::buffer_trampoline, raw);
+    return rc;
 }
 
 void AndroidOpenSlBackend::buffer_trampoline(SLAndroidSimpleBufferQueueItf queue, void* context) {
     (void)queue;
     auto* bridge = static_cast<CallbackBridge*>(context);
-    if (bridge == nullptr || bridge->callback == nullptr) return;
+    if (bridge == nullptr || !bridge->active.load(std::memory_order_acquire) ||
+        bridge->callback == nullptr) {
+        return;
+    }
     bridge->callback(bridge->context);
 }
 
