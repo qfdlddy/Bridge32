@@ -559,6 +559,11 @@ void HostJni::release_global_ref(JniBackend::Env env, JniBackend::Ref ref) {
     impl_->backend.delete_global_ref(env, ref);
 }
 
+bool HostJni::is_same_object(JniBackend::Env env, JniBackend::Ref a, JniBackend::Ref b) {
+    if (env == 0) return a == b;
+    return impl_->backend.is_same_object(env, a, b);
+}
+
 std::uint32_t HostJni::ensure_guest_env_for_current(JniBackend::Env env) {
     Impl& jni = *impl_;
     if (!jni.ready.load()) return 0;

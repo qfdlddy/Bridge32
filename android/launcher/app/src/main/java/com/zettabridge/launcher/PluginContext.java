@@ -466,6 +466,34 @@ final class PluginContext extends ContextWrapper {
     }
 
     @Override
+    public int checkSelfPermission(String permission) {
+        if (isLegacyStorageGrantedByAllFiles(permission)) {
+            return PackageManager.PERMISSION_GRANTED;
+        }
+        return super.checkSelfPermission(permission);
+    }
+
+    @Override
+    public int checkPermission(String permission, int pid, int uid) {
+        if (pid == android.os.Process.myPid() && uid == android.os.Process.myUid()
+                && isLegacyStorageGrantedByAllFiles(permission)) {
+            return PackageManager.PERMISSION_GRANTED;
+        }
+        return super.checkPermission(permission, pid, uid);
+    }
+
+    static boolean isLegacyStorageGrantedByAllFiles(String permission) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R || permission == null) {
+            return false;
+        }
+        if (!android.Manifest.permission.READ_EXTERNAL_STORAGE.equals(permission)
+                && !android.Manifest.permission.WRITE_EXTERNAL_STORAGE.equals(permission)) {
+            return false;
+        }
+        return android.os.Environment.isExternalStorageManager();
+    }
+
+    @Override
     public File[] getObbDirs() {
         return new File[] {getObbDir()};
     }

@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 import com.zettabridge.core.ZBridge;
@@ -40,8 +41,21 @@ final class LoadedPlugin {
     final Map<String, ProviderInfo> providerInfos = new HashMap<>();
     /** The parsed archive (version, meta-data). */
     PackageInfo info;
+    /** An in-process plugin ContentProvider paired with its parsed ProviderInfo. */
+    static final class LocalProvider {
+        final ContentProvider provider;
+        final ProviderInfo info;
+
+        LocalProvider(ContentProvider provider, ProviderInfo info) {
+            this.provider = provider;
+            this.info = info;
+        }
+    }
+
     /** Content providers started in-process (kept alive for the process lifetime). */
     final List<ContentProvider> providers = new ArrayList<>();
+    /** Started plugin providers indexed by authority for in-process ContentResolver lookup. */
+    final Map<String, LocalProvider> providersByAuthority = new ConcurrentHashMap<>();
     Application application;
 
     private LoadedPlugin(PluginRecord record, ApplicationInfo appInfo, Resources resources, ClassLoader classLoader) {
@@ -191,8 +205,9 @@ final class LoadedPlugin {
 
     /**
      * Instantiates the plugin's content providers in-process so auto-init providers (AndroidX
-     * Startup, Firebase, WorkManager) run before Application.onCreate. They are not registered
-     * with the system: resolving their authorities through ContentResolver does not work yet.
+     * Startup, Firebase, WorkManager) run before Application.onCreate, and indexes their
+     * authorities so in-process ContentResolver queries resolve via {@link GuestCompat} and
+     * {@link PackageManagerHook}.
      */
     private static void installProviders(Application host, LoadedPlugin p, PackageInfo info, ApplicationInfo ai) {
         if (info.providers == null) return;
@@ -203,6 +218,15 @@ final class LoadedPlugin {
                         .getDeclaredConstructor().newInstance();
                 provider.attachInfo(p.application, pi);
                 p.providers.add(provider);
+                if (pi.authority != null) {
+                    LocalProvider local = new LocalProvider(provider, pi);
+                    for (String raw : pi.authority.split(";")) {
+                        String authority = raw.trim();
+                        if (!authority.isEmpty()) {
+                            p.providersByAuthority.put(authority, local);
+                        }
+                    }
+                }
                 if (!BuildConfig.DISABLE_DIAGNOSTICS) {
                     Log.i(TAG, "plugin " + p.packageName + ": provider " + pi.name + " started");
                 }

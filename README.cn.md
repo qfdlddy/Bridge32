@@ -30,12 +30,12 @@
   - 新增 ARM32 `libOpenSLES.so` 桩库（含 `SL_IID_*` 导出）、`HostOpenSl` / `AndroidOpenSlBackend` 及 `Enqueue`/`GetState` JIT 内联快速路径。
   - 新增**宿主机解耦播放管线（`HostOpenSl::DecoupledStream`）**：128 KiB 无锁 SPSC PCM 环形缓冲、独立高优先级异步 `zb-audio-pump` 线程与预借 `Carrier`、硬件节拍平滑自适应抗抖动垫层（默认 `96 ms` → 卡顿时最高平滑扩至 `220 ms`）、极端欠载 3 ms 线性防爆音微淡入/淡出、底层硬件队列保底 `≥6` 块且保留 Android FastTrack 实时调度、音频线程阶梯 `setpriority`（`-19 -> -8`，含 `SCHED_FIFO` `EPERM` 自动降级）与慢音频回调期非阻塞 ADPF 提频。
 - **核心运行时、系统调用与宿主加速**
-  - 引入 JIT 内联快速系统调用（`clock_gettime`、`gettid`、`futex` 唤醒与非阻塞 `-EAGAIN`、缓存 `read`/`pread64`、`prctl(PR_SET_VMA)`、非执行私有 `madvise`）、用户态 APK/OBB I/O 缓存、宿主原生加速 `libc`（`zbcompat.c`）、零 SVC 的 ARMv8 单指令 `libm` 封装（`floor`/`ceil`/`trunc`/`round`/`rint`/`nearbyint`/`sqrt`/`fabs` `f32`/`f64`）、宿主 `libm`（`host_math`）与 `libz`（`host_zlib`）。
+  - 引入 JIT 内联快速系统调用（`clock_gettime`、`gettid`、`futex` 唤醒与非阻塞 `-EAGAIN`、缓存 `read`/`pread64`、`prctl(PR_SET_VMA)`、非执行私有 `madvise`）、用户态 APK/OBB I/O 缓存、宿主原生加速 `libc`（`zbcompat.c`）、零 SVC 的 ARMv8 单指令 `libm` 封装（`floor`/`ceil`/`trunc`/`round`/`rint`/`nearbyint`/`sqrt`/`fabs` `f32`/`f64`）、宿主 `libm`（`host_math`）与 `libz`（`host_zlib`，含 `RTLD_LOCAL` 安全的 `crc32`/`adler32`），以及完整的 `libjnigraphics.so`（`AndroidBitmap_*`）宿主桥接（支持 ARM64 TBI/Scudo 标签指针安全的可写范围校验）。
   - 新增 O(1) `GuestMemory::find_free()`、双向 64 KiB `PROT_NONE` fastmem 保护页、Android ADPF 性能调度提示、ThinLTO 与 `-moutline-atomics`、16 KiB ELF 对齐，以及 `ZB_DISABLE_TELEMETRY=ON` 零诊断开销 Release 构建（跳过 JIT 退出期诊断寄存器发布）。
   - 增强 ELF 加载器（兼容加壳/伪造 `e_phentsize`、重叠 `PT_LOAD` 修复与导入前符号预检）以及卡死看门狗与运行报告。
 - **启动器、兼容性增强与设备端独立 APK 导出**
   - 新增设备端 **独立 ARM64 APK 导出器（Standalone APK Exporter）**，支持在手机端直接将 32 位 Guest APK、多 OBB 扩展包与 ARM64 运行时封装并签名（基于 `apksig`）为可独立安装的 64 位 APK。
-  - 新增 XAPK 与 OBB 导入支持、Android API 26–35 兼容修复、单应用独立开关（`Fast FP`、`Unity MT`、`Hide ads`、`Precise faults`、`GL diagnostics`、自定义 `Application` 覆盖）、`PlayLicensingShim` 以及老旧 Android 界面/菜单/通知兼容层。
+  - 新增 XAPK 与 OBB 导入支持、Android API 26–35 兼容修复、单应用独立开关（`Fast FP`、`Unity MT`、`Hide ads`、`Precise faults`、`GL diagnostics`、自定义 `Application` 覆盖）、进程内插件 `ContentProvider` 解析（拦截 `IActivityManager.getContentProvider*` 与 `PackageManager.resolveContentProvider`）、Android 10+ `TelephonyManager` 设备标识符降级（`GuestDeviceIdCompat`）、API 30+ `MANAGE_EXTERNAL_STORAGE` 映射旧版存储权限、`PlayLicensingShim` 以及老旧 Android 界面/菜单/通知兼容层。
 
 ---
 

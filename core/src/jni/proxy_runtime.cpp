@@ -400,7 +400,8 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
                                AssetBackend* asset_backend, EglBackend* egl_backend, NativeWindowBackend* window_backend,
                                AndroidLooperBackend* looper_backend, InputBackend* input_backend,
                                ConfigurationBackend* configuration_backend,
-                               OpenSlBackend* opensl_backend, Gl1Backend* gl1_backend)
+                               OpenSlBackend* opensl_backend, Gl1Backend* gl1_backend,
+                               JniGraphicsBackend* jnigraphics_backend)
     : backend_(backend),
       runtime_(new LibraryRuntime()),
       host_jni_(new HostJni(*runtime_, backend)),
@@ -534,6 +535,9 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
         // HostOpenSl's default invoker posts the guest callback to the service thread.
         host_opensl_ = new HostOpenSl(*runtime_, *opensl_backend);
     }
+    if (jnigraphics_backend != nullptr) {
+        host_jnigraphics_ = new HostJniGraphics(*runtime_, *host_jni_, *jnigraphics_backend);
+    }
     HostJni* host_jni = host_jni_;
     HostGl* host_gl = host_gl_;
     HostAssets* host_assets = host_assets_;
@@ -544,6 +548,7 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
     HostInput* host_input = host_input_;
     HostConfiguration* host_configuration = host_configuration_;
     HostPlatformCompat* host_compat = host_compat_;
+    HostJniGraphics* host_jnigraphics = host_jnigraphics_;
     HostOpenSl* host_opensl = host_opensl_;
     // Core ranges never overlap; build an O(1) dispatch table so OpenSL/Input/Sensors/Config do
     // not pay a linear scan of unrelated subsystems on every call, while JNI goes direct.
@@ -558,6 +563,7 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
         Input,
         Config,
         Compat,
+        JniGraphics,
         OpenSl,
     };
     static constexpr std::size_t kDispatchTableSize = ZB_COMPAT_HC_UnsupportedEntryPoint + 1u;
@@ -584,8 +590,10 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
         fill_range(142u, 159u, HostCallTarget::Assets);
         fill_range(160u, 167u, HostCallTarget::Windows);
         fill_range(kEglHostCallFirst, kEglHostCallLast, HostCallTarget::Egl);
-        fill_range(ZB_COMPAT_HC_ANativeWindow_lock, ZB_COMPAT_HC_AndroidBitmap_unlockPixels,
+        fill_range(ZB_COMPAT_HC_ANativeWindow_lock, ZB_COMPAT_HC_glEGLImageTargetTexture2DOES,
                    HostCallTarget::Compat);
+        fill_range(ZB_COMPAT_HC_AndroidBitmap_getInfo, ZB_COMPAT_HC_AndroidBitmap_unlockPixels,
+                   HostCallTarget::JniGraphics);
         fill_range(ZB_COMPAT_HC_ALooper_acquire, ZB_COMPAT_HC_ALooper_wake, HostCallTarget::Looper);
         fill_range(kGlHostCall3First, kGlHostCallExtLast, HostCallTarget::Gl);
         fill_range(kGl1HostCallFirst, kGl1HostCallLast, HostCallTarget::Gl);
@@ -599,7 +607,7 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
     }();
     runtime_->set_host_call_handler([host_jni, host_gl, host_assets, host_windows, host_egl,
                                      host_looper, host_sensors, host_input, host_configuration,
-                                     host_compat, host_opensl](std::uint32_t index, GuestThread& thread) {
+                                     host_compat, host_jnigraphics, host_opensl](std::uint32_t index, GuestThread& thread) {
         if (index == ZB_GL_BATCH_FLUSH_INDEX) {
             if (host_gl != nullptr) host_gl->flush_batch(thread);
             return true;
@@ -627,6 +635,11 @@ GuestJniEngine::GuestJniEngine(JniBackend& backend, GlBackend* gl_backend, HostG
             case HostCallTarget::Config:
                 return host_configuration != nullptr && host_configuration->handle_host_call(index, thread);
             case HostCallTarget::Compat:
+                return host_compat->handle_host_call(index, thread);
+            case HostCallTarget::JniGraphics:
+                if (host_jnigraphics != nullptr) {
+                    return host_jnigraphics->handle_host_call(index, thread);
+                }
                 return host_compat->handle_host_call(index, thread);
             case HostCallTarget::OpenSl:
                 return host_opensl != nullptr && host_opensl->handle_host_call(index, thread);

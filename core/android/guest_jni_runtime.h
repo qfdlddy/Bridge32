@@ -14,6 +14,7 @@
 #include "gl_driver_backend.h"
 #include "gl1_driver_backend.h"
 #include "jni_env_backend.h"
+#include "jnigraphics_driver_backend.h"
 #include "looper_driver_backend.h"
 #include "native_window_driver_backend.h"
 #include "opensl_driver_backend.h"
@@ -45,10 +46,12 @@ private:
                AssetBackend& asset_backend,
                EglBackend& egl_backend, NativeWindowBackend& window_backend,
                AndroidLooperBackend& looper_backend, InputBackend& input_backend,
-               ConfigurationBackend& configuration_backend, OpenSlBackend& opensl_backend)
+               ConfigurationBackend& configuration_backend, OpenSlBackend& opensl_backend,
+               JniGraphicsBackend& jnigraphics_backend)
             : GuestJniEngine(backend, &gl_backend, gl_egl_context, &asset_backend,
                              &egl_backend, &window_backend, &looper_backend, &input_backend,
-                             &configuration_backend, &opensl_backend, &gl1_backend),
+                             &configuration_backend, &opensl_backend, &gl1_backend,
+                             &jnigraphics_backend),
               jni_backend_(backend) {
             // Opt-in only: the GL instrumentation reads back whole framebuffers and diffs pixels
             // per draw, which is far too expensive for a release run.
@@ -81,6 +84,7 @@ private:
     InputDriverBackend input_backend_;
     ConfigurationDriverBackend configuration_backend_;
     AndroidOpenSlBackend opensl_backend_;
+    AndroidJniGraphicsBackend jnigraphics_backend_;
     Engine engine_;
     // Built after the engine, because it hands the engine's own units to the framework's
     // callbacks; installed into the engine right after construction.

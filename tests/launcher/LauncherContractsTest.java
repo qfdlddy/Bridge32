@@ -439,11 +439,141 @@ public final class LauncherContractsTest {
                 "no plugin directory means no owner");
     }
 
+    private interface FakeTelephonyService extends android.os.IInterface {
+        String getDeviceIdWithFeature(String callingPackage, String featureId);
+        String getImeiForSlot(int slotIndex, String callingPackage, String featureId);
+        String getMeidForSlot(int slotIndex, String callingPackage, String featureId);
+        String getSubscriberIdForSubscriber(int subId, String callingPackage, String featureId);
+        String getIccSerialNumberForSubscriber(int subId, String callingPackage, String featureId);
+        String getLine1NumberForSubscriber(int subId, String callingPackage, String featureId);
+        String getSerialForPackage(String callingPackage, String featureId);
+        String getNetworkOperatorName();
+        String callRestrictedAction();
+        int getPhoneType();
+    }
+
+    private static void testDeviceIdCompat() {
+        String seedA = "android-id-1|app.mware.com.tabletappandroid";
+        String seedB = "android-id-1|com.example.other";
+
+        String imeiA1 = GuestDeviceIdCompat.syntheticImei(seedA);
+        String imeiA2 = GuestDeviceIdCompat.syntheticImei(seedA);
+        String imeiB = GuestDeviceIdCompat.syntheticImei(seedB);
+        check(imeiA1.equals(imeiA2), "synthetic IMEI is deterministic for same seed");
+        check(!imeiA1.equals(imeiB), "different plugins get distinct synthetic IMEIs");
+        check(imeiA1.length() == 15 && imeiA1.startsWith("35"), "synthetic IMEI is 15 digits starting with 35");
+        check(GuestDeviceIdCompat.isValidLuhn(imeiA1), "synthetic IMEI satisfies Luhn check");
+        check(GuestDeviceIdCompat.isValidLuhn(imeiB), "second synthetic IMEI satisfies Luhn check");
+
+        android.os.IBinder fakeBinder = (android.os.IBinder) java.lang.reflect.Proxy.newProxyInstance(
+                android.os.IBinder.class.getClassLoader(),
+                new Class<?>[] {android.os.IBinder.class},
+                (p, m, a) -> {
+                    if ("getInterfaceDescriptor".equals(m.getName())) return "com.android.internal.telephony.ITelephony";
+                    if ("isBinderAlive".equals(m.getName())) return Boolean.TRUE;
+                    if ("queryLocalInterface".equals(m.getName())) return null;
+                    return null;
+                });
+
+        FakeTelephonyService real = new FakeTelephonyService() {
+            @Override
+            public android.os.IBinder asBinder() {
+                return fakeBinder;
+            }
+            @Override
+            public String getDeviceIdWithFeature(String callingPackage, String featureId) {
+                throw new SecurityException("getDeviceId: The uid 10055 does not meet the requirements");
+            }
+            @Override
+            public String getImeiForSlot(int slotIndex, String callingPackage, String featureId) {
+                throw new SecurityException("getImeiForSlot denied");
+            }
+            @Override
+            public String getMeidForSlot(int slotIndex, String callingPackage, String featureId) {
+                throw new SecurityException("getMeidForSlot denied");
+            }
+            @Override
+            public String getSubscriberIdForSubscriber(int subId, String callingPackage, String featureId) {
+                throw new SecurityException("getSubscriberId denied");
+            }
+            @Override
+            public String getIccSerialNumberForSubscriber(int subId, String callingPackage, String featureId) {
+                throw new SecurityException("getIccSerialNumber denied");
+            }
+            @Override
+            public String getLine1NumberForSubscriber(int subId, String callingPackage, String featureId) {
+                throw new SecurityException("getLine1Number denied");
+            }
+            @Override
+            public String getSerialForPackage(String callingPackage, String featureId) {
+                throw new SecurityException("getSerial denied");
+            }
+            @Override
+            public String getNetworkOperatorName() {
+                return "CarrierOK";
+            }
+            @Override
+            public String callRestrictedAction() {
+                throw new SecurityException("unrelated privileged op");
+            }
+            @Override
+            public int getPhoneType() {
+                throw new SecurityException("non-string method");
+            }
+        };
+
+        FakeTelephonyService proxy = (FakeTelephonyService) GuestDeviceIdCompat.wrapService(
+                FakeTelephonyService.class, real, () -> seedA, false);
+
+        check(proxy.asBinder() == fakeBinder, "asBinder() delegates to real IBinder for linkToDeath");
+        check("CarrierOK".equals(proxy.getNetworkOperatorName()), "non-throwing calls pass through");
+        String devId = proxy.getDeviceIdWithFeature("com.bridge32.launcher", null);
+        check(imeiA1.equals(devId), "getDeviceIdWithFeature falls back to deterministic IMEI");
+        check(imeiA1.equals(proxy.getImeiForSlot(0, "com.bridge32.launcher", null)),
+                "getImeiForSlot matches getDeviceId fallback");
+        String meid = proxy.getMeidForSlot(0, "com.bridge32.launcher", null);
+        check(meid != null && meid.length() == 14 && meid.startsWith("A0"), "MEID fallback is 14-char hex");
+        String imsi = proxy.getSubscriberIdForSubscriber(1, "com.bridge32.launcher", null);
+        check(imsi != null && imsi.length() == 15 && imsi.startsWith("310260"), "IMSI fallback is 15 digits");
+        String iccid = proxy.getIccSerialNumberForSubscriber(1, "com.bridge32.launcher", null);
+        check(iccid != null && iccid.length() == 19 && iccid.startsWith("890141"), "ICCID fallback is 19 digits");
+        check("".equals(proxy.getLine1NumberForSubscriber(1, "com.bridge32.launcher", null)),
+                "line1Number fallback is empty string");
+        String serial = proxy.getSerialForPackage("com.bridge32.launcher", null);
+        check(serial != null && serial.length() == 12, "serial fallback is 12 hex chars");
+
+        boolean unrelatedThrown = false;
+        try {
+            proxy.callRestrictedAction();
+        } catch (SecurityException expected) {
+            unrelatedThrown = true;
+        }
+        check(unrelatedThrown, "unrelated SecurityException must not be swallowed");
+
+        boolean nonStringThrown = false;
+        try {
+            proxy.getPhoneType();
+        } catch (SecurityException expected) {
+            nonStringThrown = true;
+        }
+        check(nonStringThrown, "non-String SecurityException must not be swallowed");
+
+        // Verify BinderHook intercepts queryLocalInterface for matching descriptor only.
+        android.os.IBinder wrapped = GuestDeviceIdCompat.wrapBinder(
+                fakeBinder, "com.android.internal.telephony.ITelephony", proxy);
+        check(wrapped.queryLocalInterface("com.android.internal.telephony.ITelephony") == proxy,
+                "BinderHook returns service proxy for matching descriptor");
+        check(wrapped.queryLocalInterface("other.interface") == null,
+                "BinderHook delegates non-matching descriptor");
+        check(wrapped.isBinderAlive(), "BinderHook delegates standard IBinder calls");
+    }
+
     public static void main(String[] args) throws Exception {
         File root = Files.createTempDirectory("zb-launcher-contracts-").toFile();
         try {
             testAbiPriority();
             testNamesAndDelegation();
+            testDeviceIdCompat();
             testXapkArchive(root);
             testExtractionAndMetadata(root);
             testProxy(root);

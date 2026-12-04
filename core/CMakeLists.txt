@@ -9,6 +9,7 @@ option(ZB_ENABLE_LTO "Enable ThinLTO for Android Release builds" ON)
 add_library(zbcore STATIC
     src/android/host_looper.cpp
     src/android/host_native_window.cpp
+    src/android/host_jnigraphics.cpp
     src/android/host_opensl.cpp
     src/android/host_configuration.cpp
     src/android/host_input.cpp
@@ -79,6 +80,7 @@ if (ANDROID)
         android/guest_jni_runtime.cpp android/gl_driver_backend.cpp android/gl1_driver_backend.cpp
         android/asset_driver_backend.cpp
         android/egl_driver_backend.cpp android/native_window_driver_backend.cpp
+        android/jnigraphics_driver_backend.cpp
         android/looper_driver_backend.cpp android/native_activity_glue.cpp
         android/opensl_driver_backend.cpp)
     # GLESv3 for the GLES 3.0 half of GlDriverBackend. On the device both live in the one real
@@ -87,7 +89,7 @@ if (ANDROID)
     # core/src for the generated dispatch and driver .inc files the Android backends include.
     target_include_directories(zbridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(zbridge PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
-    target_link_libraries(zbridge PRIVATE zbcore GLESv2 GLESv3 GLESv1_CM EGL android OpenSLES)
+    target_link_libraries(zbridge PRIVATE zbcore GLESv2 GLESv3 GLESv1_CM EGL android jnigraphics OpenSLES)
     set_target_properties(zbridge PROPERTIES CXX_VISIBILITY_PRESET hidden)
     target_compile_definitions(zbridge PRIVATE ZB_EXPORT_C_API)
     # --exclude-libs keeps the statically linked libc++ and friends from being exported, so

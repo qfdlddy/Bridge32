@@ -66,7 +66,11 @@ std::string hex_head(const std::uint8_t* data, std::size_t size) {
 // write working on a platform whose /proc we cannot read.
 bool host_range_writable(const void* host, std::size_t size) {
     if (host == nullptr || size == 0) return true;
-    std::uint64_t cursor = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(host));
+    // Strip ARM64 TBI / Scudo pointer tag byte (bits 56..63, e.g. 0xb4...) so the address
+    // matches the untagged VMAs reported in /proc/self/maps.
+    constexpr std::uint64_t kUntagMask = (std::uint64_t{1} << 56) - 1;
+    std::uint64_t cursor =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(host)) & kUntagMask;
     std::uint64_t remaining = static_cast<std::uint64_t>(size);
     std::FILE* file = std::fopen("/proc/self/maps", "r");
     if (file == nullptr) return true;

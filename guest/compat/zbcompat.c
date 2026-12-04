@@ -234,13 +234,41 @@ void __aeabi_memclr8(void* dst, size_t n) { (void)memset(dst, 0, n); }
 
 static uint32_t g_zb_inflate_slots[ZB_ZLIB_SLOTS];
 static uint32_t g_zb_inflate_hint = 0u;
+static void* g_zb_libz_handle = NULL;
+static void* g_zb_libm_handle = NULL;
 
-static void* zb_next_sym(void** cache, const char* name) {
+static void* zb_dlopen_cached(void** handle_cache, const char* soname) {
+    void* h = __atomic_load_n(handle_cache, __ATOMIC_ACQUIRE);
+    if (h != NULL) return h;
+    h = dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+    if (h != NULL) __atomic_store_n(handle_cache, h, __ATOMIC_RELEASE);
+    return h;
+}
+
+/* Resolve the underlying symbol from guest libz.so / libm.so.
+ * libzbcompat.so is LD_PRELOADed ahead of guest libraries, while guest plugins typically load
+ * libz.so / libm.so as RTLD_LOCAL dependencies. In Bionic's linker, dlsym(RTLD_NEXT, ...) does
+ * not see RTLD_LOCAL libraries and returns NULL, so fall back to dlopen(soname, RTLD_LOCAL)
+ * which searches that library directly and bypasses LD_PRELOAD. */
+static void* zb_next_sym_lib(void** cache, void** lib_handle, const char* soname,
+                             const char* name) {
     void* fn = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (fn != NULL) return fn;
     fn = dlsym(RTLD_NEXT, name);
+    if (fn == NULL && soname != NULL) {
+        void* h = zb_dlopen_cached(lib_handle, soname);
+        if (h != NULL) fn = dlsym(h, name);
+    }
     if (fn != NULL) __atomic_store_n(cache, fn, __ATOMIC_RELEASE);
     return fn;
+}
+
+static void* zb_next_sym(void** cache, const char* name) {
+    return zb_next_sym_lib(cache, &g_zb_libz_handle, "libz.so", name);
+}
+
+static void* zb_next_math_sym(void** cache, const char* name) {
+    return zb_next_sym_lib(cache, &g_zb_libm_handle, "libm.so", name);
 }
 
 static inline uint32_t* zb_inflate_slot_of(const struct zb_zlib_stream32* strm) {
@@ -280,7 +308,7 @@ __attribute__((target("arm")))
 unsigned long crc32(unsigned long crc, const unsigned char* buf, unsigned int len) {
     if (buf == NULL) return 0ul;
     if (len == 0u) return crc;
-    if (len >= ZB_FAST_ZLIB_HASH_THRESHOLD) {
+    {
         register uint32_t r0 __asm__("r0") = (uint32_t)crc;
         register uint32_t r1 __asm__("r1") = (uint32_t)(uintptr_t)buf;
         register uint32_t r2 __asm__("r2") = (uint32_t)len;
@@ -302,7 +330,7 @@ __attribute__((target("arm")))
 unsigned long adler32(unsigned long adler, const unsigned char* buf, unsigned int len) {
     if (buf == NULL) return 1ul;
     if (len == 0u) return adler;
-    if (len >= ZB_FAST_ZLIB_HASH_THRESHOLD) {
+    {
         register uint32_t r0 __asm__("r0") = (uint32_t)adler;
         register uint32_t r1 __asm__("r1") = (uint32_t)(uintptr_t)buf;
         register uint32_t r2 __asm__("r2") = (uint32_t)len;
@@ -957,7 +985,7 @@ char* strncpy(char* dst, const char* src, size_t n) {
     static __attribute__((noinline, cold, used)) float zb_fb_##name(float x) {   \
         static void* next = NULL;                                                \
         typedef float (*Fn)(float);                                              \
-        Fn fn = (Fn)zb_next_sym(&next, #name);                                   \
+        Fn fn = (Fn)zb_next_math_sym(&next, #name);                              \
         return fn ? fn(x) : 0.0f;                                                \
     }                                                                            \
     __attribute__((naked, target("arm"))) float name(                            \
@@ -977,7 +1005,7 @@ char* strncpy(char* dst, const char* src, size_t n) {
                                                                     float b) {   \
         static void* next = NULL;                                                \
         typedef float (*Fn)(float, float);                                       \
-        Fn fn = (Fn)zb_next_sym(&next, #name);                                   \
+        Fn fn = (Fn)zb_next_math_sym(&next, #name);                              \
         return fn ? fn(a, b) : 0.0f;                                             \
     }                                                                            \
     __attribute__((naked, target("arm"))) float name(                            \
@@ -996,7 +1024,7 @@ char* strncpy(char* dst, const char* src, size_t n) {
     static __attribute__((noinline, cold, used)) double zb_fb_##name(double x) { \
         static void* next = NULL;                                                \
         typedef double (*Fn)(double);                                            \
-        Fn fn = (Fn)zb_next_sym(&next, #name);                                   \
+        Fn fn = (Fn)zb_next_math_sym(&next, #name);                              \
         return fn ? fn(x) : 0.0;                                                 \
     }                                                                            \
     __attribute__((naked, target("arm"))) double name(                           \
@@ -1016,7 +1044,7 @@ char* strncpy(char* dst, const char* src, size_t n) {
                                                                      double b) { \
         static void* next = NULL;                                                \
         typedef double (*Fn)(double, double);                                    \
-        Fn fn = (Fn)zb_next_sym(&next, #name);                                   \
+        Fn fn = (Fn)zb_next_math_sym(&next, #name);                              \
         return fn ? fn(a, b) : 0.0;                                              \
     }                                                                            \
     __attribute__((naked, target("arm"))) double name(                           \
@@ -1056,7 +1084,7 @@ ZB_DEFINE_MATH_F32_2(hypotf, ZB_MATH_F32_HYPOTF)
 static __attribute__((noinline, cold, used)) void zb_fb_sincosf(float x, float* sinp, float* cosp) {
     static void* next = NULL;
     typedef void (*Fn)(float, float*, float*);
-    Fn fn = (Fn)zb_next_sym(&next, "sincosf");
+    Fn fn = (Fn)zb_next_math_sym(&next, "sincosf");
     if (fn) fn(x, sinp, cosp);
 }
 
@@ -1099,7 +1127,7 @@ static __attribute__((noinline, cold, used)) void zb_fb_sincos(double x, double*
                                                                double* cosp) {
     static void* next = NULL;
     typedef void (*Fn)(double, double*, double*);
-    Fn fn = (Fn)zb_next_sym(&next, "sincos");
+    Fn fn = (Fn)zb_next_math_sym(&next, "sincos");
     if (fn) fn(x, sinp, cosp);
 }
 

@@ -79,7 +79,11 @@ final class GuestRuntime {
             installed = true;
             if (!BuildConfig.DISABLE_DIAGNOSTICS) Log.i(TAG, "guest Instrumentation installed");
             PackageManagerHook.install(app, this);
-            GuestCompat.install(app);
+            GuestCompat.install(app, this);
+            GuestDeviceIdCompat.install(app, () -> {
+                LoadedPlugin cur = current;
+                return cur != null ? cur.packageName : null;
+            }, !BuildConfig.DISABLE_DIAGNOSTICS);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.e(TAG, "cannot install the guest Instrumentation; plugins will not launch", e);
         }
@@ -121,6 +125,21 @@ final class GuestRuntime {
     /** The plugin launched most recently; all plugins share the :guest process. */
     LoadedPlugin current() {
         return current;
+    }
+
+    /** An in-process plugin ContentProvider matching an authority, for ContentResolver / PackageManager hooks. */
+    LoadedPlugin.LocalProvider findLocalProvider(String authority) {
+        if (authority == null || authority.isEmpty()) return null;
+        LoadedPlugin cur = current;
+        if (cur != null) {
+            LoadedPlugin.LocalProvider local = cur.providersByAuthority.get(authority);
+            if (local != null) return local;
+        }
+        for (LoadedPlugin p : plugins.values()) {
+            LoadedPlugin.LocalProvider local = p.providersByAuthority.get(authority);
+            if (local != null) return local;
+        }
+        return null;
     }
 
     /** A plugin component by class name, for the IPackageManager method that asks for it. */

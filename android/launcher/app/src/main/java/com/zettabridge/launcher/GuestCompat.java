@@ -2,15 +2,20 @@ package com.zettabridge.launcher;
 
 import android.app.ActivityManager;
 import android.app.PendingIntent;
+import android.content.ContentProvider;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ProviderInfo;
 import android.os.Build;
+import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Compatibility behavior that a pre-API-31 guest needs from the platform.
@@ -38,6 +43,8 @@ final class GuestCompat {
     private static final int FLAG_IMMUTABLE_BIT = PendingIntent.FLAG_IMMUTABLE;
 
     private static boolean installed;
+    private static volatile Field contentProviderHolderLocalField;
+    private static volatile boolean contentProviderHolderLocalChecked;
 
     private GuestCompat() {}
 
@@ -49,18 +56,67 @@ final class GuestCompat {
         return flags;
     }
 
-    /** Installs the guest compatibility hooks once on API 31+; failures are reported and not retried. */
+    /** Strips any leading {@code <userId>@} prefix from an Android ContentProvider authority. */
+    static String stripUserIdFromAuthority(String authority) {
+        if (authority == null) return null;
+        int at = authority.lastIndexOf('@');
+        return at >= 0 ? authority.substring(at + 1) : authority;
+    }
+
+    /**
+     * Extracts the target ContentProvider authority from {@code IActivityManager.getContentProvider*}
+     * across API 26-35 parameter layouts, or returns null for all other methods.
+     */
+    static String extractProviderAuthority(Method method, Object[] args) {
+        if (method == null || args == null || args.length == 0) return null;
+        String name = method.getName();
+        Class<?>[] params = method.getParameterTypes();
+        if ("getContentProvider".equals(name)) {
+            // API 29+: (IApplicationThread caller, String callingPackage, String name, int userId, boolean stable)
+            if (params.length >= 4 && params[1] == String.class && params[2] == String.class
+                    && params[3] == int.class && args[2] instanceof String) {
+                return stripUserIdFromAuthority((String) args[2]);
+            }
+            // API 26-28: (IApplicationThread caller, String name, int userId, boolean stable)
+            if (params.length >= 3 && params[1] == String.class && params[2] == int.class
+                    && args[1] instanceof String) {
+                return stripUserIdFromAuthority((String) args[1]);
+            }
+        } else if ("getContentProviderExternal".equals(name)) {
+            if (params.length >= 2 && params[0] == String.class && params[1] == int.class
+                    && args[0] instanceof String) {
+                return stripUserIdFromAuthority((String) args[0]);
+            }
+        }
+        return null;
+    }
+
+    /** Installs the guest compatibility hooks once using the singleton {@link GuestRuntime}. */
     static synchronized void install(Context context) {
+        install(context, GuestRuntime.get());
+    }
+
+    /**
+     * Installs the IActivityManager hook (in-process plugin ContentProvider resolution on API 26+
+     * and immutable PendingIntent fallback) plus the API 31+ PendingIntent mutability delegate.
+     */
+    static synchronized void install(Context context, GuestRuntime runtime) {
         if (installed) return;
         installed = true;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        boolean amHookInstalled = false;
         try {
-            if (!installActivityManagerHook()) {
+            amHookInstalled = installActivityManagerHook(runtime);
+            if (!amHookInstalled) {
                 Diagnostics.report(context,
-                        "cannot hook IActivityManager for immutable PendingIntent fallback",
+                        "cannot hook IActivityManager for guest compatibility",
                         new IllegalStateException("IActivityManagerSingleton unavailable"), false);
-                return;
             }
+        } catch (Throwable t) {
+            Diagnostics.report(context, "cannot install IActivityManager guest hook", t, false);
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        if (!amHookInstalled) return;
+        try {
             Class<?> compatibility = Class.forName("android.compat.Compatibility");
             Class<?> delegate = Class.forName("android.compat.Compatibility$BehaviorChangeDelegate");
             Object previous = Reflect.method(compatibility, "getBehaviorChangeDelegate").invoke(null);
@@ -68,18 +124,22 @@ final class GuestCompat {
                     new Class<?>[] {delegate}, new GuestDelegate(previous));
             Reflect.method(compatibility, "setBehaviorChangeDelegate", delegate).invoke(null, proxy);
             if (!BuildConfig.DISABLE_DIAGNOSTICS) {
-                android.util.Log.i(TAG, "guest compatibility: legacy PendingIntents default to FLAG_IMMUTABLE");
+                Log.i(TAG, "guest compatibility: legacy PendingIntents default to FLAG_IMMUTABLE");
             }
         } catch (Throwable t) {
             Diagnostics.report(context, "cannot install the guest compatibility delegate", t, false);
         }
     }
 
-    private static boolean installActivityManagerHook() throws Exception {
+    private static boolean installActivityManagerHook(GuestRuntime runtime) throws Exception {
         Object real = Reflect.invoke(Reflect.method(ActivityManager.class, "getService"), null);
         if (real == null) return false;
         if (Proxy.isProxyClass(real.getClass())
                 && Proxy.getInvocationHandler(real) instanceof ActivityManagerHook) {
+            ActivityManagerHook existing = (ActivityManagerHook) Proxy.getInvocationHandler(real);
+            if (existing.runtime == null && runtime != null) {
+                existing.runtime = runtime;
+            }
             return true;
         }
         Class<?> iamType = Class.forName("android.app.IActivityManager");
@@ -87,9 +147,37 @@ final class GuestCompat {
         if (singleton == null) return false;
         Field instanceField = Reflect.field(singleton.getClass(), "mInstance");
         Object proxy = Proxy.newProxyInstance(iamType.getClassLoader(),
-                new Class<?>[] {iamType}, new ActivityManagerHook(real));
+                new Class<?>[] {iamType}, new ActivityManagerHook(real, runtime));
         instanceField.set(singleton, proxy);
         return true;
+    }
+
+    private static Object createLocalProviderHolder(LoadedPlugin.LocalProvider local) throws Exception {
+        Object iProvider = Reflect.method(ContentProvider.class, "getIContentProvider")
+                .invoke(local.provider);
+        if (iProvider == null) return null;
+        Class<?> holderClass = Class.forName("android.app.ContentProviderHolder");
+        Object holder = holderClass.getConstructor(ProviderInfo.class)
+                .newInstance(new ProviderInfo(local.info));
+        Reflect.field(holderClass, "provider").set(holder, iProvider);
+        Reflect.field(holderClass, "noReleaseNeeded").set(holder, Boolean.TRUE);
+        Field localField = resolveHolderLocalField(holderClass);
+        if (localField != null) {
+            localField.set(holder, Boolean.TRUE);
+        }
+        return holder;
+    }
+
+    private static Field resolveHolderLocalField(Class<?> holderClass) {
+        if (!contentProviderHolderLocalChecked) {
+            try {
+                contentProviderHolderLocalField = Reflect.field(holderClass, "mLocal");
+            } catch (NoSuchFieldException ignored) {
+                contentProviderHolderLocalField = null;
+            }
+            contentProviderHolderLocalChecked = true;
+        }
+        return contentProviderHolderLocalField;
     }
 
     private static int findPendingIntentFlagsIndex(Method method) {
@@ -107,9 +195,12 @@ final class GuestCompat {
 
     private static final class ActivityManagerHook implements InvocationHandler {
         private final Object real;
+        private volatile GuestRuntime runtime;
+        private final Set<String> loggedAuthorities = ConcurrentHashMap.newKeySet();
 
-        ActivityManagerHook(Object real) {
+        ActivityManagerHook(Object real, GuestRuntime runtime) {
             this.real = real;
+            this.runtime = runtime;
         }
 
         @Override
@@ -127,6 +218,27 @@ final class GuestCompat {
                 }
             }
             if (args != null) {
+                GuestRuntime rt = runtime;
+                if (rt != null) {
+                    String authority = extractProviderAuthority(method, args);
+                    if (authority != null) {
+                        LoadedPlugin.LocalProvider local = rt.findLocalProvider(authority);
+                        if (local != null) {
+                            try {
+                                Object holder = createLocalProviderHolder(local);
+                                if (holder != null) {
+                                    if (!BuildConfig.DISABLE_DIAGNOSTICS && loggedAuthorities.add(authority)) {
+                                        Log.i(TAG, "resolved in-process plugin provider authority="
+                                                + authority + " -> " + local.info.name);
+                                    }
+                                    return holder;
+                                }
+                            } catch (Throwable t) {
+                                Log.w(TAG, "cannot construct local ContentProviderHolder for " + authority, t);
+                            }
+                        }
+                    }
+                }
                 int flagsIndex = findPendingIntentFlagsIndex(method);
                 if (flagsIndex >= 0 && flagsIndex < args.length && args[flagsIndex] instanceof Integer) {
                     int flags = (Integer) args[flagsIndex];

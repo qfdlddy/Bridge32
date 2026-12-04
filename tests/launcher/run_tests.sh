@@ -27,6 +27,8 @@ case $(uname -s) in
 esac
 
 javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d "$OUT" \
+    "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/Reflect.java" \
+    "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/GuestDeviceIdCompat.java" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginFiles.java" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginClassLoader.java" \
     "$ROOT/android/launcher/app/src/main/java/com/zettabridge/launcher/PluginRecord.java" \

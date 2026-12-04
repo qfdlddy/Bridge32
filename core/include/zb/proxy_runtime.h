@@ -23,9 +23,11 @@
 #include "zb/host_input.h"
 #include "zb/host_sensors.h"
 #include "zb/host_native_window.h"
+#include "zb/host_jnigraphics.h"
 #include "zb/host_opensl.h"
 #include "zb/host_platform_compat.h"
 #include "zb/jni_backend.h"
+#include "zb/jnigraphics_backend.h"
 #include "zb/jni_loader.h"
 #include "zb/library_runtime.h"
 #include "zb/native_window_backend.h"
@@ -191,7 +193,8 @@ public:
                             InputBackend* input_backend = nullptr,
                             ConfigurationBackend* configuration_backend = nullptr,
                             OpenSlBackend* opensl_backend = nullptr,
-                            Gl1Backend* gl1_backend = nullptr);
+                            Gl1Backend* gl1_backend = nullptr,
+                            JniGraphicsBackend* jnigraphics_backend = nullptr);
     ~GuestJniEngine() override;
     GuestJniEngine(const GuestJniEngine&) = delete;
     GuestJniEngine& operator=(const GuestJniEngine&) = delete;
@@ -251,6 +254,7 @@ private:
     HostNativeActivity* host_native_activity_ = nullptr;
     NativeActivityPlatform* native_activity_platform_ = nullptr;
     HostPlatformCompat* host_compat_ = nullptr;
+    HostJniGraphics* host_jnigraphics_ = nullptr;
     HostOpenSl* host_opensl_ = nullptr;
     JniLoader* loader_;
 };

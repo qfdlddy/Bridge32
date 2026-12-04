@@ -131,6 +131,10 @@ final class PackageManagerHook implements InvocationHandler {
                 if (result != null) return result;
                 return pluginActivityResolve(args[0]);
             }
+            case "resolveContentProvider": {
+                if (result != null) return result;
+                return pluginProviderByAuthority(args[0]);
+            }
             case "getApplicationInfo":
                 if (result == null) {
                     return rewriteMissing(name, args);
@@ -168,6 +172,13 @@ final class PackageManagerHook implements InvocationHandler {
                     }
                 }
                 return result;
+            case "checkPermission":
+                if (args.length >= 2 && args[0] instanceof String && args[1] instanceof String
+                        && (hostPackage.equals(args[1]) || isCurrentPluginPackage((String) args[1]))
+                        && PluginContext.isLegacyStorageGrantedByAllFiles((String) args[0])) {
+                    return PackageManager.PERMISSION_GRANTED;
+                }
+                return result;
             default:
                 return result;
         }
@@ -182,6 +193,8 @@ final class PackageManagerHook implements InvocationHandler {
             case "getReceiverInfo":
             case "getProviderInfo":
                 return pluginComponent(name, args[0]);
+            case "resolveContentProvider":
+                return pluginProviderByAuthority(args[0]);
             case "getPackageInfo": {
                 // The plugin package is not installed, so the real query throws. A guest asking
                 // about itself (Unity reads versionCode to build its OBB file name) must be
@@ -234,6 +247,13 @@ final class PackageManagerHook implements InvocationHandler {
         if (info instanceof ActivityInfo) return new ActivityInfo((ActivityInfo) info);
         if (info instanceof ProviderInfo) return new ProviderInfo((ProviderInfo) info);
         return info;
+    }
+
+    private ProviderInfo pluginProviderByAuthority(Object arg) {
+        if (!(arg instanceof String)) return null;
+        String authority = GuestCompat.stripUserIdFromAuthority((String) arg);
+        LoadedPlugin.LocalProvider local = runtime.findLocalProvider(authority);
+        return local != null ? new ProviderInfo(local.info) : null;
     }
 
     /** NativeActivity asks for its own intent's component, which names the plugin's package. */

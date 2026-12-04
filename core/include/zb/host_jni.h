@@ -107,9 +107,10 @@ public:
     std::uint32_t new_global_handle(JniBackend::Ref ref);
     // Removes a guest global handle created by new_global_handle and returns its underlying host ref (or 0).
     JniBackend::Ref remove_global_handle(std::uint32_t handle);
-    // Wraps JniBackend::new_global_ref / delete_global_ref for companion NDK units (e.g. HostNativeWindow).
+    // Wraps JniBackend::new_global_ref / delete_global_ref / is_same_object for companion NDK units.
     JniBackend::Ref retain_global_ref(JniBackend::Env env, JniBackend::Ref ref);
     void release_global_ref(JniBackend::Env env, JniBackend::Ref ref);
+    bool is_same_object(JniBackend::Env env, JniBackend::Ref a, JniBackend::Ref b);
     // Ensures the calling host thread has a guest JNIEnv* allocated and returns its guest address (or 0).
     std::uint32_t ensure_guest_env_for_current(JniBackend::Env env);
 
